@@ -1,0 +1,988 @@
+"""Model registry and checkpoint discovery for Stock_app.
+
+Manages checkpoint resolution, metadata caching, lineage inspection,
+and model promotion.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import shutil
+import sys
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from stock_app.config import (
+    CHAMPION_RUN_ID,
+    DESIGNATED_BEST_CHECKPOINTS,
+    ML_STOCK_CHECKPOINT,
+    ML_STOCK_CHECKPOINTS_DIR,
+    ML_STOCK_DIR,
+)
+
+if str(ML_STOCK_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_STOCK_DIR))
+
+try:
+    from src.losses import compute_backtest_metrics  # noqa: E402
+except Exception:
+    compute_backtest_metrics = None  # type: ignore
+
+logger = logging.getLogger(__name__)
+
+
+def compute_badge_variant(
+    r_id: str,
+    run_tag: str,
+    champ_info: Optional[Dict[str, Any]],
+    milestones: List[int],
+) -> str:
+    """Computes badge_variant: 'champion' | 'm1235' | 'v2' | '3head' | '1head' | 'legacy' | 'default'."""
+    clean_id = (r_id or "").strip()
+    clean_tag = (run_tag or "").strip()
+    if clean_id in ("default", "root", "active_default"):
+        return "default"
+    if "v2" in clean_id.lower() or "headsyncv2" in clean_id.lower() or "v2" in clean_tag.lower():
+        return "v2"
+    if "3head" in clean_id.lower() or "3head" in clean_tag.lower():
+        return "3head"
+    if "1head" in clean_id.lower() or "1head" in clean_tag.lower():
+        return "1head"
+    if (
+        champ_info is not None
+        or clean_id == CHAMPION_RUN_ID
+        or "champion" in clean_id.lower()
+        or "champion" in clean_tag.lower()
+    ):
+        return "champion"
+    if (
+        "m1235" in clean_id.lower()
+        or "m1235" in clean_tag.lower()
+        or milestones == [1, 2, 3, 5]
+    ):
+        return "m1235"
+    if "legacy" in clean_id.lower() or "legacy" in clean_tag.lower():
+        return "legacy"
+    return "default"
+
+
+class ModelRegistry:
+    """Discovers, normalizes, and manages model checkpoints and metadata."""
+
+    def __init__(
+        self,
+        checkpoints_dir: Optional[Path] = None,
+        default_checkpoint: Optional[Path] = None,
+    ) -> None:
+        self.checkpoints_dir: Path = (
+            checkpoints_dir or ML_STOCK_CHECKPOINTS_DIR
+        ).resolve()
+        self.default_checkpoint: Path = (
+            default_checkpoint or ML_STOCK_CHECKPOINT
+        ).resolve()
+
+        self._lock = threading.RLock()
+        self._ckpt_meta_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._npz_summary_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+    def invalidate_caches(self) -> None:
+        """Clears cached checkpoint metadata and npz summaries."""
+        with self._lock:
+            self._ckpt_meta_cache.clear()
+            self._npz_summary_cache.clear()
+
+    def should_prefer_champion_over_root(self) -> bool:
+        """Returns True if root patchtst_best.pt is incomplete and CHAMPION_RUN_ID exists."""
+        champ_dir = self.checkpoints_dir / CHAMPION_RUN_ID
+        if not (champ_dir / "patchtst_best.pt").exists():
+            return False
+        if not self.default_checkpoint.exists():
+            return True
+        try:
+            meta = self.get_cached_ckpt_meta(self.default_checkpoint)
+            if not meta.get("test_metrics") and meta.get("test_loss") is None:
+                return True
+        except Exception:
+            return True
+        return False
+
+    def get_cached_ckpt_meta(self, ckpt_path: Path) -> Dict[str, Any]:
+        """Reads and caches lightweight metadata from a .pt checkpoint without retaining weights."""
+        resolved = ckpt_path.resolve()
+        if not resolved.exists():
+            return {}
+        mtime = resolved.stat().st_mtime
+        key = str(resolved)
+
+        with self._lock:
+            cached = self._ckpt_meta_cache.get(key)
+            if cached and cached[0] == mtime:
+                return cached[1]
+
+        try:
+            ckpt = torch.load(resolved, map_location="cpu", weights_only=False)
+            hp_raw = ckpt.get("hyperparameters", {}) or {}
+            hp_clean = {k: v for k, v in hp_raw.items() if k != "ticker_vocab"}
+            if "ticker_vocab" in hp_raw and hp_raw["ticker_vocab"]:
+                hp_clean["ticker_vocab_size"] = len(hp_raw["ticker_vocab"])
+            meta = {
+                "run_id": ckpt.get("run_id"),
+                "epoch": ckpt.get("epoch"),
+                "best_epoch": ckpt.get("best_epoch", ckpt.get("epoch")),
+                "best_val_loss": ckpt.get("best_val_loss"),
+                "best_checkpoint_metric": ckpt.get("best_checkpoint_metric"),
+                "val_metrics": ckpt.get("val_metrics") or {},
+                "test_loss": ckpt.get("test_loss"),
+                "test_metrics": ckpt.get("test_metrics") or {},
+                "hyperparameters": hp_clean,
+            }
+            with self._lock:
+                self._ckpt_meta_cache[key] = (mtime, meta)
+            return meta
+        except Exception as exc:
+            logger.debug("Could not read checkpoint metadata from %s: %s", resolved, exc)
+            return {}
+
+    def resolve_run_folder(self, run_id: str) -> Path:
+        """Resolves a run_id to its directory inside checkpoints_dir, supporting renamed run folders."""
+        clean_id = (run_id or "").strip()
+        if not clean_id or ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+            raise ValueError(f"Path traversal detected in model run_id: '{run_id}'")
+
+        checkpoints_dir_resolved = self.checkpoints_dir.resolve()
+        direct = (self.checkpoints_dir / clean_id).resolve()
+        try:
+            direct.relative_to(checkpoints_dir_resolved)
+        except ValueError:
+            raise ValueError(f"Path traversal detected in model run_id: '{run_id}'")
+
+        if direct.exists() and direct.is_dir():
+            return direct
+
+        # Check if a folder on disk was renamed with a suffix (e.g. _e65, _.094-2d)
+        if re.match(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_", clean_id) and self.checkpoints_dir.exists():
+            ts_prefix = clean_id[:19]
+            for sub in sorted(self.checkpoints_dir.iterdir(), reverse=True):
+                if not sub.is_dir():
+                    continue
+                if sub.name.startswith(clean_id + "_") or sub.name.startswith(ts_prefix + "_"):
+                    if (sub / "patchtst_best.pt").exists() or (sub / "patchtst_checkpoint.pt").exists():
+                        summary_file = sub / "run_summary.json"
+                        if summary_file.exists():
+                            try:
+                                s_data = json.loads(summary_file.read_text(encoding="utf-8"))
+                                if s_data.get("run_id") == clean_id or sub.name.startswith(clean_id + "_"):
+                                    return sub.resolve()
+                            except Exception:
+                                pass
+                        elif sub.name.startswith(clean_id + "_"):
+                            return sub.resolve()
+
+        raise FileNotFoundError(f"Model checkpoint '{run_id}' not found")
+
+    def resolve_checkpoint_path(self, run_id: Optional[str] = None) -> Path:
+        """Resolves the checkpoint file Path for a given run_id or default."""
+        clean_id = (run_id or "").strip()
+        if not clean_id or clean_id in ("default", "root", "active"):
+            return self.default_checkpoint.resolve()
+
+        if ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+            raise ValueError(f"Path traversal detected in model run_id: '{run_id}'")
+
+        folder = self.resolve_run_folder(clean_id)
+        for fname in ("patchtst_best.pt", "patchtst_checkpoint.pt"):
+            cand = (folder / fname).resolve()
+            if cand.exists() and cand.is_file():
+                return cand
+
+        raise FileNotFoundError(f"Model checkpoint '{run_id}' not found")
+
+    def inspect_test_predictions_npz(
+        self, folder: Path, hp: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Loads summary metadata and backtest metrics from test_predictions.npz."""
+        npz_path = (folder / "test_predictions.npz").resolve()
+        if not npz_path.exists() or not npz_path.is_file():
+            return None
+
+        mtime = npz_path.stat().st_mtime
+        key = str(npz_path)
+
+        with self._lock:
+            cached = self._npz_summary_cache.get(key)
+            if cached and cached[0] == mtime:
+                return cached[1]
+
+        try:
+            with np.load(npz_path, allow_pickle=False) as data:
+                preds = data["preds"]
+                targets = data["targets"]
+                ms = (
+                    [int(x) for x in data["milestones"].tolist()]
+                    if "milestones" in data
+                    else list(hp.get("milestones") or [1, 2, 5, 20])
+                )
+                qs = (
+                    [round(float(x), 2) for x in data["quantiles"].tolist()]
+                    if "quantiles" in data
+                    else [
+                        round(float(x), 2)
+                        for x in (
+                            hp.get("quantiles")
+                            or [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]
+                        )
+                    ]
+                )
+
+                n_total = int(preds.shape[0])
+                n_horizons = int(preds.shape[1]) if preds.ndim >= 2 else len(ms)
+                n_quantiles = int(preds.shape[2]) if preds.ndim >= 3 else len(qs)
+                q_per_date = int(hp.get("queries_per_date") or 128)
+                if n_total > 0 and n_total % q_per_date == 0:
+                    num_dates = n_total // q_per_date
+                elif n_total > 0 and n_total % 128 == 0:
+                    q_per_date = 128
+                    num_dates = n_total // 128
+                elif n_total > 0 and n_total % 63 == 0:
+                    num_dates = 63
+                    q_per_date = n_total // 63
+                else:
+                    num_dates = None
+
+                computed_bt: Optional[Dict[str, float]] = None
+                if (
+                    compute_backtest_metrics is not None
+                    and num_dates is not None
+                    and num_dates >= 5
+                    and preds.ndim == 3
+                    and targets.ndim == 2
+                ):
+                    try:
+                        p_4d = preds.astype(np.float32).reshape(
+                            num_dates, q_per_date, n_horizons, n_quantiles
+                        )
+                        t_3d = targets.astype(np.float32).reshape(
+                            num_dates, q_per_date, n_horizons
+                        )
+                        computed_bt = compute_backtest_metrics(
+                            p_4d, t_3d, quantiles=qs, milestones=ms, top_k=5
+                        )
+                    except Exception as bt_exc:
+                        logger.debug("Backtest synthesis from %s skipped: %s", npz_path, bt_exc)
+
+                info: Dict[str, Any] = {
+                    "exists": True,
+                    "path": str(npz_path),
+                    "file_size_kb": round(npz_path.stat().st_size / 1024.0, 1),
+                    "num_samples": n_total,
+                    "num_dates": num_dates,
+                    "queries_per_date": q_per_date if num_dates is not None else None,
+                    "num_horizons": n_horizons,
+                    "num_quantiles": n_quantiles,
+                    "milestones": ms,
+                    "quantiles": qs,
+                    "preds_shape": list(preds.shape),
+                    "targets_shape": list(targets.shape),
+                    "_computed_bt_metrics": computed_bt,
+                }
+                with self._lock:
+                    self._npz_summary_cache[key] = (mtime, info)
+                return info
+        except Exception as exc:
+            logger.debug("Failed reading test_predictions.npz at %s: %s", npz_path, exc)
+            return None
+
+    def enrich_and_normalize_summary(
+        self,
+        clean_id: str,
+        folder: Path,
+        ckpt_path: Path,
+        raw_summary: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Normalizes run_summary.json + checkpoint metadata + extrapolation.json + test_predictions.npz."""
+        summary_data: Dict[str, Any] = dict(raw_summary) if raw_summary else {}
+        ckpt_meta = self.get_cached_ckpt_meta(ckpt_path) if ckpt_path.exists() else {}
+        ckpt_hp = ckpt_meta.get("hyperparameters") or {}
+        ckpt_tm = ckpt_meta.get("test_metrics") or {}
+        ckpt_vm = ckpt_meta.get("val_metrics") or {}
+
+        if not summary_data and ckpt_meta:
+            summary_data = {
+                "run_id": clean_id,
+                "status": "completed" if ckpt_tm else "running",
+                "architecture": dict(ckpt_hp),
+                "training_hyperparameters": dict(ckpt_hp),
+                "best_val_loss": ckpt_meta.get("best_val_loss"),
+                "best_validation": {
+                    "best_epoch": ckpt_meta.get("best_epoch"),
+                    "val_loss": ckpt_meta.get("best_val_loss"),
+                    **ckpt_vm,
+                }
+                if ckpt_meta.get("best_val_loss") is not None
+                else None,
+                "test_metrics": dict(ckpt_tm) if ckpt_tm else None,
+            }
+
+        train_hp = dict(summary_data.get("training_hyperparameters") or {})
+        if "ticker_vocab" in train_hp:
+            vocab = train_hp.pop("ticker_vocab")
+            if isinstance(vocab, dict):
+                train_hp["ticker_vocab_size"] = len(vocab)
+        for k, v in ckpt_hp.items():
+            if k not in train_hp and v is not None:
+                train_hp[k] = v
+        summary_data["training_hyperparameters"] = train_hp
+
+        arch = dict(summary_data.get("architecture") or {})
+        milestones = (
+            arch.get("milestones")
+            or train_hp.get("milestones")
+            or ckpt_hp.get("milestones")
+            or ([1, 2, 3, 5] if "m1235" in clean_id else [1, 2, 5, 20])
+        )
+        milestones = [int(m) for m in milestones]
+        num_features = (
+            arch.get("num_features")
+            or train_hp.get("num_features")
+            or ckpt_hp.get("num_features")
+            or (20 if "20feat" in clean_id else 16)
+        )
+        market_context_size = (
+            arch.get("market_context_size")
+            or train_hp.get("market_context_size")
+            or ckpt_hp.get("market_context_size")
+            or 128
+        )
+        arch.setdefault("milestones", milestones)
+        arch.setdefault("num_features", int(num_features))
+        arch.setdefault("market_context_size", int(market_context_size))
+        arch.setdefault("seq_len", int(ckpt_hp.get("seq_len", train_hp.get("seq_len", 60))))
+        arch.setdefault("patch_len", int(ckpt_hp.get("patch_len", train_hp.get("patch_len", 8))))
+        arch.setdefault("stride", int(ckpt_hp.get("stride", train_hp.get("stride", 4))))
+        arch.setdefault(
+            "quantiles",
+            ckpt_hp.get("quantiles", train_hp.get("quantiles", [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95])),
+        )
+        short_l = int(arch.get("short_anchor_layers") or ckpt_hp.get("short_anchor_layers") or 1)
+        long_l = int(arch.get("long_anchor_layers") or ckpt_hp.get("long_anchor_layers") or 1)
+        vol_l = int(arch.get("vol_width_layers") or ckpt_hp.get("vol_width_layers") or 1)
+        arch["short_anchor_layers"] = short_l
+        arch["long_anchor_layers"] = long_l
+        arch["vol_width_layers"] = vol_l
+        if "1head" in clean_id:
+            arch.setdefault("head_architecture", "1-Head")
+        else:
+            arch.setdefault("head_architecture", f"3-Head ({short_l}-{long_l}-{vol_l})")
+        summary_data["architecture"] = arch
+
+        best_val = summary_data.get("best_validation") or {}
+        if not isinstance(best_val, dict):
+            best_val = {}
+        best_ep = (
+            summary_data.get("best_epoch")
+            or best_val.get("best_epoch")
+            or ckpt_meta.get("best_epoch")
+            or ckpt_meta.get("epoch")
+        )
+        if best_ep is not None:
+            summary_data["best_epoch"] = int(best_ep)
+            best_val.setdefault("best_epoch", int(best_ep))
+        if best_val:
+            summary_data["best_validation"] = best_val
+
+        npz_info = self.inspect_test_predictions_npz(folder, {**train_hp, **arch})
+        npz_bt = npz_info.get("_computed_bt_metrics") if isinstance(npz_info, dict) else None
+        public_npz_info = (
+            {k: v for k, v in npz_info.items() if not k.startswith("_")}
+            if isinstance(npz_info, dict)
+            else None
+        )
+
+        extrap_data = summary_data.get("extrapolation")
+        extrap_file = folder / "extrapolation.json"
+        if extrap_file.exists():
+            try:
+                extrap_json = json.loads(extrap_file.read_text(encoding="utf-8"))
+                if isinstance(extrap_json, dict):
+                    extrap_data = {
+                        **(extrap_data if isinstance(extrap_data, dict) else {}),
+                        **extrap_json,
+                    }
+            except Exception:
+                pass
+        if extrap_data:
+            summary_data["extrapolation"] = extrap_data
+
+        test_eval = (
+            summary_data.get("test_evaluation") or summary_data.get("test_metrics") or {}
+        )
+        merged_eval: Dict[str, Any] = {}
+        if isinstance(ckpt_tm, dict) and ckpt_tm:
+            merged_eval.update(ckpt_tm)
+        if ckpt_meta.get("test_loss") is not None:
+            merged_eval.setdefault("test_loss", ckpt_meta["test_loss"])
+        if isinstance(test_eval, dict):
+            merged_eval.update(test_eval)
+        if isinstance(summary_data.get("test_metrics"), dict):
+            merged_eval.update(summary_data["test_metrics"])
+        if isinstance(summary_data.get("test_evaluation"), dict):
+            merged_eval.update(summary_data["test_evaluation"])
+
+        alias_map = [
+            ("loss", "test_loss"),
+            ("combined_score", "test_score"),
+            ("score", "test_score"),
+            ("mae_median", "test_mae"),
+            ("mae", "test_mae"),
+            ("directional_accuracy", "test_dir_acc"),
+            ("dir_acc", "test_dir_acc"),
+            ("ic_median", "test_ic"),
+            ("information_coefficient", "test_ic"),
+            ("ic", "test_ic"),
+            ("pinball_loss", "test_pinball"),
+            ("coverage_50pct_band", "test_cov50"),
+            ("coverage_80pct_band", "test_cov80"),
+            ("coverage_90pct_band", "test_cov90"),
+            ("mean_interval_width_50pct", "test_width50"),
+            ("mean_interval_width", "test_width80"),
+            ("mean_interval_width_80pct", "test_width80"),
+            ("mean_interval_width_90pct", "test_width90"),
+            ("calibration_mae", "test_calib_mae"),
+            ("cone_inversion_rate", "test_cone_inv"),
+        ]
+        for long_k, short_k in alias_map:
+            if short_k in summary_data and short_k not in merged_eval and summary_data[short_k] is not None:
+                merged_eval[short_k] = summary_data[short_k]
+            if long_k in summary_data and long_k not in merged_eval and summary_data[long_k] is not None:
+                merged_eval[long_k] = summary_data[long_k]
+            if long_k in merged_eval and merged_eval[long_k] is not None and short_k not in merged_eval:
+                merged_eval[short_k] = merged_eval[long_k]
+            elif short_k in merged_eval and merged_eval[short_k] is not None and long_k not in merged_eval:
+                merged_eval[long_k] = merged_eval[short_k]
+
+        per_horizon: Dict[str, Any] = dict(merged_eval.get("per_horizon") or {})
+        bt_obj: Optional[Dict[str, Any]] = merged_eval.get("backtest")
+        bt_horizons: Dict[str, Any] = (
+            dict(bt_obj.get("horizons") or {}) if isinstance(bt_obj, dict) else {}
+        )
+
+        bt_source = {**(npz_bt or {}), **merged_eval}
+        has_any_h_metrics = bool(per_horizon) or any(
+            f"mae_h{i+1}" in merged_eval or f"ic_h{i+1}" in merged_eval
+            for i in range(len(milestones))
+        )
+        has_any_bt = bool(bt_horizons) or any(
+            f"backtest_actual_return_h{i+1}" in bt_source
+            for i in range(len(milestones))
+        )
+
+        if has_any_h_metrics or has_any_bt:
+            for h_i, m_val in enumerate(milestones):
+                h_key = f"{m_val}d"
+                idx1 = h_i + 1
+                h_entry: Dict[str, Any] = dict(per_horizon.get(h_key) or {})
+
+                def _pick(k_direct: str, k_h: str, src: Dict[str, Any] = merged_eval) -> Any:
+                    if h_entry.get(k_direct) is not None:
+                        return h_entry[k_direct]
+                    return src.get(k_h)
+
+                for field, h_field in [
+                    ("mae", f"mae_h{idx1}"),
+                    ("rmse", f"rmse_h{idx1}"),
+                    ("pinball", f"pinball_h{idx1}"),
+                    ("dir_acc", f"dir_acc_h{idx1}"),
+                    ("ic", f"ic_h{idx1}"),
+                    ("coverage_50", f"coverage_50_h{idx1}"),
+                    ("width_50", f"width_50_h{idx1}"),
+                    ("coverage_80", f"coverage_h{idx1}"),
+                    ("width_80", f"width_h{idx1}"),
+                    ("coverage_90", f"coverage_90_h{idx1}"),
+                    ("width_90", f"width_90_h{idx1}"),
+                ]:
+                    val = _pick(field, h_field)
+                    if val is not None:
+                        h_entry[field] = val
+
+                if has_any_bt:
+                    bt_h: Dict[str, Any] = dict(bt_horizons.get(h_key) or {})
+                    bt_h.setdefault("daily_allocation_fraction", round(1.0 / max(1, int(m_val)), 6))
+                    for bt_k, h_bt_k, per_h_k in [
+                        ("predicted_return", f"backtest_pred_return_h{idx1}", "backtest_pred_return"),
+                        ("actual_return", f"backtest_actual_return_h{idx1}", "backtest_actual_return"),
+                        ("benchmark_return", f"backtest_bench_return_h{idx1}", "backtest_bench_return"),
+                        ("excess_return", f"backtest_excess_return_h{idx1}", "backtest_excess_return"),
+                        ("win_rate", f"backtest_win_rate_h{idx1}", "backtest_win_rate"),
+                        ("mean_predicted_trade_return", f"backtest_mean_pred_trade_h{idx1}", "backtest_mean_pred_trade"),
+                        ("mean_actual_trade_return", f"backtest_mean_actual_trade_h{idx1}", "backtest_mean_actual_trade"),
+                        ("active_days", f"backtest_active_days_h{idx1}", "backtest_active_days"),
+                        ("total_days", f"backtest_total_days_h{idx1}", "backtest_total_days"),
+                    ]:
+                        v_bt = bt_h.get(bt_k)
+                        if v_bt is None:
+                            v_bt = h_entry.get(per_h_k)
+                        if v_bt is None:
+                            v_bt = bt_source.get(h_bt_k)
+                        if v_bt is not None:
+                            if "days" in bt_k:
+                                v_bt = int(round(float(v_bt)))
+                            bt_h[bt_k] = v_bt
+                            h_entry[per_h_k] = v_bt
+                    if bt_h.get("actual_return") is not None or bt_h.get("predicted_return") is not None:
+                        bt_horizons[h_key] = bt_h
+
+                if h_entry:
+                    per_horizon[h_key] = h_entry
+                    for f_short, f_src in [
+                        ("mae", "mae"),
+                        ("rmse", "rmse"),
+                        ("pinball", "pinball"),
+                        ("dir_acc", "dir_acc"),
+                        ("ic", "ic"),
+                        ("cov50", "coverage_50"),
+                        ("width50", "width_50"),
+                        ("cov80", "coverage_80"),
+                        ("width80", "width_80"),
+                        ("cov90", "coverage_90"),
+                        ("width90", "width_90"),
+                        ("backtest_actual_return", "backtest_actual_return"),
+                        ("backtest_excess_return", "backtest_excess_return"),
+                        ("backtest_win_rate", "backtest_win_rate"),
+                    ]:
+                        if h_entry.get(f_src) is not None:
+                            merged_eval.setdefault(f"test_{h_key}_{f_short}", h_entry[f_src])
+                            merged_eval.setdefault(f"{h_key}_{f_short}", h_entry[f_src])
+
+        if per_horizon:
+            merged_eval["per_horizon"] = per_horizon
+        if bt_horizons:
+            bt_top_k = int(
+                (bt_obj.get("top_k") if isinstance(bt_obj, dict) else None)
+                or bt_source.get("backtest_top_k")
+                or 5
+            )
+            merged_eval["backtest"] = {
+                "top_k": bt_top_k,
+                "long_only_positive": True,
+                "compounding": True,
+                "horizons": bt_horizons,
+            }
+
+        if merged_eval:
+            summary_data["test_evaluation"] = merged_eval
+            summary_data["test_metrics"] = merged_eval
+
+        return summary_data, public_npz_info, extrap_data
+
+    def promote_checkpoint_to_root(self, ckpt_path: Path) -> None:
+        """Promotes an existing checkpoint inside checkpoints_dir to root patchtst_best.pt."""
+        src_path = ckpt_path.resolve()
+        try:
+            src_path.relative_to(self.checkpoints_dir.resolve())
+        except ValueError:
+            raise ValueError(f"Cannot promote checkpoint outside checkpoints dir: {src_path}")
+
+        logger.info("Promoting checkpoint %s to %s...", src_path, self.default_checkpoint)
+        if self.default_checkpoint.exists():
+            backup_path = self.default_checkpoint.with_suffix(".pt.bak")
+            shutil.copy2(self.default_checkpoint, backup_path)
+
+        shutil.copy2(src_path, self.default_checkpoint)
+        src_hist = src_path.parent / "history.csv"
+        dst_hist = self.checkpoints_dir / "history.csv"
+        if src_hist.exists():
+            if dst_hist.exists():
+                shutil.copy2(dst_hist, dst_hist.with_suffix(".csv.bak"))
+            shutil.copy2(src_hist, dst_hist)
+
+        with self._lock:
+            root_resolved = str(self.default_checkpoint.resolve())
+            self._ckpt_meta_cache.pop(root_resolved, None)
+            self._ckpt_meta_cache.pop(str(self.default_checkpoint), None)
+
+    def list_available_models(
+        self, active_run_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Lists all available model runs reconciled across checkpoints directory and runs_index.csv."""
+        models: List[Dict[str, Any]] = []
+        runs_index_file = self.checkpoints_dir / "runs_index.csv"
+        index_by_id: Dict[str, Dict[str, str]] = {}
+        index_by_ts: Dict[str, Dict[str, str]] = {}
+
+        if runs_index_file.exists():
+            try:
+                with open(runs_index_file, "r", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    for r in reader:
+                        r_id = (r.get("run_id") or "").strip()
+                        if not r_id:
+                            continue
+                        index_by_id[r_id] = r
+                        if len(r_id) >= 19:
+                            index_by_ts[r_id[:19]] = r
+            except Exception as exc:
+                logger.error("Failed parsing runs_index.csv: %s", exc)
+
+        def _round_opt(val: Any, digits: int = 5) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            try:
+                fval = float(val)
+                return round(fval, digits) if math.isfinite(fval) else None
+            except Exception:
+                return None
+
+        def _build_model_item(
+            r_id: str,
+            folder: Path,
+            ckpt_p: Path,
+            idx_row: Optional[Dict[str, str]] = None,
+        ) -> Dict[str, Any]:
+            raw_sum: Dict[str, Any] = {}
+            summary_path = folder / "run_summary.json"
+            if summary_path.exists():
+                try:
+                    raw_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+                except Exception:
+                    raw_sum = {}
+
+            summary_data, npz_info, extrap_data = self.enrich_and_normalize_summary(
+                r_id, folder, ckpt_p, raw_sum
+            )
+            arch = summary_data.get("architecture") or {}
+            train_hp = summary_data.get("training_hyperparameters") or {}
+            best_val = summary_data.get("best_validation") or {}
+            test_eval = summary_data.get("test_evaluation") or {}
+            idx_r = idx_row or {}
+
+            run_tag = summary_data.get("run_tag") or idx_r.get("run_tag") or r_id
+            status = summary_data.get("status") or idx_r.get("status") or "completed"
+            model_type = arch.get("model_type") or idx_r.get("model_type") or "market_query"
+            d_model = int(arch.get("d_model") or idx_r.get("d_model") or 64)
+            num_l = int(arch.get("num_layers") or idx_r.get("num_layers") or 4)
+            mkt_l = int(arch.get("market_layers") or idx_r.get("market_layers") or 4)
+            short_l = int(arch.get("short_anchor_layers") or idx_r.get("short_layers") or 1)
+            long_l = int(arch.get("long_anchor_layers") or idx_r.get("long_layers") or 1)
+            vol_l = int(arch.get("vol_width_layers") or idx_r.get("vol_layers") or 1)
+            milestones = arch.get("milestones") or [1, 2, 5, 20]
+            num_features = int(arch.get("num_features") or 20)
+            mkt_ctx = int(arch.get("market_context_size") or 128)
+
+            epochs_ran = int(idx_r.get("epochs_ran") or 0)
+            hist_p = folder / "history.csv"
+            if hist_p.exists():
+                try:
+                    with open(hist_p, "r", encoding="utf-8") as hf:
+                        h_rows = list(csv.DictReader(hf))
+                        if len(h_rows) > epochs_ran:
+                            epochs_ran = len(h_rows)
+                except Exception:
+                    pass
+            best_epoch = int(
+                summary_data.get("best_epoch")
+                or best_val.get("best_epoch")
+                or idx_r.get("best_epoch")
+                or max(1, epochs_ran)
+            )
+
+            champ_info = DESIGNATED_BEST_CHECKPOINTS.get(r_id)
+            if "3head" in r_id or "3head" in run_tag:
+                badge = f"3-Head {num_l}L"
+            elif "1head" in r_id or "1head" in run_tag:
+                badge = f"1-Head {num_l}L"
+            elif champ_info:
+                badge = champ_info["short_badge"]
+            elif milestones == [1, 2, 3, 5] or "m1235" in r_id:
+                if short_l > 1 or long_l > 1:
+                    badge = f"2L-Head {num_l}L (m1235)"
+                else:
+                    badge = f"3-Head {num_l}L (m1235)"
+            elif "headsync" in r_id:
+                badge = f"3-Head {num_l}L (m12520)"
+            else:
+                badge = f"{num_l}L"
+
+            val_loss = _round_opt(best_val.get("val_loss") if best_val.get("val_loss") is not None else idx_r.get("val_loss"))
+            val_score = _round_opt(best_val.get("combined_score") if best_val.get("combined_score") is not None else idx_r.get("val_score"))
+            val_dir_acc = _round_opt(best_val.get("directional_accuracy") if best_val.get("directional_accuracy") is not None else idx_r.get("val_dir_acc"))
+            val_ic = _round_opt(best_val.get("ic_median") if best_val.get("ic_median") is not None else idx_r.get("val_ic"))
+
+            test_loss = _round_opt(test_eval.get("test_loss") if test_eval.get("test_loss") is not None else idx_r.get("test_loss"))
+            test_score = _round_opt(test_eval.get("test_score") if test_eval.get("test_score") is not None else idx_r.get("test_score"))
+            test_mae = _round_opt(test_eval.get("test_mae") if test_eval.get("test_mae") is not None else idx_r.get("test_mae"))
+            test_dir_acc = _round_opt(test_eval.get("test_dir_acc") if test_eval.get("test_dir_acc") is not None else idx_r.get("test_dir_acc"))
+            test_ic = _round_opt(test_eval.get("test_ic") if test_eval.get("test_ic") is not None else idx_r.get("test_ic"))
+            test_cov80 = _round_opt(test_eval.get("test_cov80") if test_eval.get("test_cov80") is not None else idx_r.get("test_cov80"))
+            test_calib_mae = _round_opt(test_eval.get("test_calib_mae") if test_eval.get("test_calib_mae") is not None else idx_r.get("test_calib_mae"))
+            test_cone_inv = _round_opt(test_eval.get("test_cone_inv") if test_eval.get("test_cone_inv") is not None else idx_r.get("test_cone_inv"))
+            duration_sec = _round_opt(summary_data.get("duration_sec") or idx_r.get("duration_sec"), 2)
+
+            if test_loss is None and test_score == 0.0 and test_mae == 0.0:
+                test_score = None
+                test_mae = None
+                test_dir_acc = None
+                test_ic = None
+                test_cov80 = None
+                test_calib_mae = None
+
+            bt_data = test_eval.get("backtest")
+            per_h_data = test_eval.get("per_horizon")
+
+            badge_variant = compute_badge_variant(r_id, run_tag, champ_info, milestones)
+
+            res_val = arch.get("resolution") or idx_r.get("resolution")
+            int_val = arch.get("interval") or idx_r.get("interval")
+            if model_type == "dual_market_query" or res_val == "dual_1d_1h":
+                resolution = "dual_1d_1h"
+            elif int_val == "1h" or res_val == "1h":
+                resolution = "1h"
+            else:
+                resolution = "1d"
+            horizon_unit = "h" if resolution == "1h" else "d"
+
+            return {
+                "run_id": r_id,
+                "run_tag": run_tag,
+                "status": status,
+                "model_type": model_type,
+                "d_model": d_model,
+                "num_layers": num_l,
+                "market_layers": mkt_l,
+                "short_layers": short_l,
+                "long_layers": long_l,
+                "vol_layers": vol_l,
+                "num_features": num_features,
+                "market_context_size": mkt_ctx,
+                "milestones": milestones,
+                "quantiles": arch.get("quantiles", [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]),
+                "checkpoint_metric": train_hp.get("checkpoint_metric", "combined_ic"),
+                "best_epoch": best_epoch,
+                "epochs_ran": max(1, epochs_ran),
+                "val_loss": val_loss,
+                "val_score": val_score,
+                "val_dir_acc": val_dir_acc,
+                "val_ic": val_ic,
+                "test_loss": test_loss,
+                "test_score": test_score,
+                "test_mae": test_mae,
+                "test_dir_acc": test_dir_acc,
+                "test_ic": test_ic,
+                "test_cov80": test_cov80,
+                "test_calib_mae": test_calib_mae,
+                "test_cone_inv": test_cone_inv,
+                "duration_sec": duration_sec,
+                "checkpoint_path": str(ckpt_p),
+                "badge_label": badge,
+                "badge_variant": badge_variant,
+                "resolution": resolution,
+                "horizon_unit": horizon_unit,
+                "display_name": f"{badge} • {r_id}",
+                "champion_role": champ_info["role"] if champ_info else None,
+                "champion_description": champ_info["description"] if champ_info else None,
+                "is_recommended": bool(champ_info),
+                "has_test_predictions": bool(npz_info),
+                "has_extrapolation": bool(extrap_data),
+                "backtest": bt_data,
+                "per_horizon": per_h_data,
+                "is_active": (r_id == active_run_id),
+                "exists": ckpt_p.exists(),
+            }
+
+        seen_folders: set[Path] = set()
+        seen_ids: set[str] = set()
+
+        if self.checkpoints_dir.exists():
+            for sub in sorted(self.checkpoints_dir.iterdir()):
+                if not sub.is_dir():
+                    continue
+                best_pt = sub / "patchtst_best.pt"
+                ckpt_pt = sub / "patchtst_checkpoint.pt"
+                pt = best_pt if best_pt.exists() else (ckpt_pt if ckpt_pt.exists() else None)
+                if pt is None:
+                    continue
+
+                seen_folders.add(sub.resolve())
+                seen_ids.add(sub.name)
+                idx_match = index_by_id.get(sub.name) or (
+                    index_by_ts.get(sub.name[:19]) if len(sub.name) >= 19 else None
+                )
+                models.append(_build_model_item(sub.name, sub, pt, idx_match))
+
+        for r_id, r in index_by_id.items():
+            if r_id in seen_ids:
+                continue
+            ckpt_p = Path(
+                r.get("checkpoint_path", str(self.checkpoints_dir / r_id / "patchtst_best.pt"))
+            )
+            if ckpt_p.exists() and ckpt_p.parent.resolve() not in seen_folders:
+                seen_ids.add(r_id)
+                models.append(_build_model_item(r_id, ckpt_p.parent, ckpt_p, r))
+
+        if self.default_checkpoint.exists():
+            root_meta = self.get_cached_ckpt_meta(self.default_checkpoint)
+            root_hp = root_meta.get("hyperparameters") or {}
+            root_ms = [int(m) for m in (root_hp.get("milestones") or [1, 2, 3, 5])]
+            root_mt = root_hp.get("model_type", "active")
+            root_res = root_hp.get("resolution")
+            root_int = root_hp.get("interval")
+            if root_mt == "dual_market_query" or root_res == "dual_1d_1h":
+                root_resolution = "dual_1d_1h"
+            elif root_int == "1h" or root_res == "1h":
+                root_resolution = "1h"
+            else:
+                root_resolution = "1d"
+            root_horizon_unit = "h" if root_resolution == "1h" else "d"
+
+            models.insert(
+                0,
+                {
+                    "run_id": "default",
+                    "run_tag": "active_default",
+                    "status": "completed" if root_meta.get("test_metrics") else "running",
+                    "model_type": root_mt,
+                    "d_model": int(root_hp.get("d_model") or 64),
+                    "num_layers": int(root_hp.get("num_layers") or 6),
+                    "market_layers": int(root_hp.get("market_layers") or 4),
+                    "short_layers": int(root_hp.get("short_anchor_layers") or 1),
+                    "long_layers": int(root_hp.get("long_anchor_layers") or 1),
+                    "vol_layers": int(root_hp.get("vol_width_layers") or 1),
+                    "num_features": int(root_hp.get("num_features") or 20),
+                    "market_context_size": int(root_hp.get("market_context_size") or 256),
+                    "milestones": root_ms,
+                    "quantiles": root_hp.get("quantiles", [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]),
+                    "best_epoch": root_meta.get("best_epoch"),
+                    "val_loss": _round_opt(root_meta.get("best_val_loss")),
+                    "badge_label": "Active Root",
+                    "badge_variant": "default",
+                    "resolution": root_resolution,
+                    "horizon_unit": root_horizon_unit,
+                    "display_name": "Default Root Checkpoint (patchtst_best.pt)",
+                    "checkpoint_path": str(self.default_checkpoint),
+                    "is_active": (active_run_id == "default"),
+                    "exists": True,
+                },
+            )
+
+        return models
+
+    def get_model_detail(
+        self, run_id: str, active_run_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Returns full summary, history, backtest/npz metadata, and report for a model run."""
+        clean_id = (run_id or "").strip()
+        if not clean_id:
+            clean_id = active_run_id or "default"
+
+        if clean_id in ("default", "root"):
+            folder = self.checkpoints_dir
+            ckpt_path = self.default_checkpoint
+        else:
+            if ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+                return {"ok": False, "exists": False, "error": f"Model run '{run_id}' not found"}
+
+            try:
+                folder = self.resolve_run_folder(clean_id)
+            except (FileNotFoundError, ValueError):
+                return {"ok": False, "exists": False, "error": f"Model run '{run_id}' not found"}
+
+            try:
+                ckpt_path = self.resolve_checkpoint_path(clean_id)
+            except (FileNotFoundError, ValueError):
+                ckpt_path = folder / "patchtst_best.pt"
+
+        raw_summary: Dict[str, Any] = {}
+        report_txt = ""
+        history_rows: List[Dict[str, Any]] = []
+
+        summary_path = folder / "run_summary.json"
+        if summary_path.exists():
+            try:
+                with open(summary_path, "r", encoding="utf-8") as f:
+                    raw_summary = json.load(f)
+            except Exception as exc:
+                logger.warning("Failed loading run_summary.json: %s", exc)
+
+        report_path = folder / "report.txt"
+        if report_path.exists():
+            try:
+                report_txt = report_path.read_text(encoding="utf-8")
+            except Exception:
+                pass
+
+        hist_path = folder / "history.csv"
+        if hist_path.exists():
+            try:
+                with open(hist_path, "r", encoding="utf-8") as f:
+                    raw_hist = list(csv.DictReader(f))
+                for r in raw_hist:
+                    row_copy = dict(r)
+                    if not row_copy.get("val_score") and row_copy.get("combined_score"):
+                        row_copy["val_score"] = row_copy["combined_score"]
+                    if not row_copy.get("val_dir_acc") and row_copy.get("directional_accuracy"):
+                        row_copy["val_dir_acc"] = row_copy["directional_accuracy"]
+                    if not row_copy.get("val_ic") and row_copy.get("ic_median"):
+                        row_copy["val_ic"] = row_copy["ic_median"]
+                    if not row_copy.get("val_cov80") and row_copy.get("coverage_80pct"):
+                        row_copy["val_cov80"] = row_copy["coverage_80pct"]
+                    history_rows.append(row_copy)
+            except Exception:
+                pass
+
+        has_checkpoint = ckpt_path.exists()
+        summary_data, npz_info, extrap_data = self.enrich_and_normalize_summary(
+            clean_id, folder, ckpt_path, raw_summary
+        )
+
+        if summary_data.get("best_epoch") is None and history_rows:
+            for hr in history_rows:
+                if str(hr.get("is_best", "")).lower() in ("true", "1") and hr.get("epoch"):
+                    try:
+                        summary_data["best_epoch"] = int(hr["epoch"])
+                    except Exception:
+                        pass
+
+        champ_info = DESIGNATED_BEST_CHECKPOINTS.get(clean_id) or DESIGNATED_BEST_CHECKPOINTS.get(folder.name)
+
+        arch = summary_data.get("architecture") or {}
+        res_val = arch.get("resolution")
+        int_val = arch.get("interval")
+        mt_val = arch.get("model_type")
+        if mt_val == "dual_market_query" or res_val == "dual_1d_1h":
+            resolution = "dual_1d_1h"
+        elif int_val == "1h" or res_val == "1h":
+            resolution = "1h"
+        else:
+            resolution = "1d"
+        horizon_unit = "h" if resolution == "1h" else "d"
+        badge_variant = compute_badge_variant(
+            clean_id, summary_data.get("run_tag", ""), champ_info, arch.get("milestones") or []
+        )
+
+        return {
+            "ok": True,
+            "run_id": clean_id,
+            "checkpoint_path": str(ckpt_path),
+            "exists": has_checkpoint,
+            "is_active": (clean_id == active_run_id),
+            "champion_role": champ_info["role"] if champ_info else None,
+            "champion_description": champ_info["description"] if champ_info else None,
+            "is_recommended": bool(champ_info),
+            "badge_variant": badge_variant,
+            "resolution": resolution,
+            "horizon_unit": horizon_unit,
+            "has_test_predictions": bool(npz_info),
+            "has_extrapolation": bool(extrap_data),
+            "test_predictions_summary": npz_info,
+            "extrapolation": extrap_data,
+            "summary": summary_data,
+            "report_txt": report_txt,
+            "history_rows": history_rows,
+        }

@@ -1,5 +1,6 @@
 /**
  * Interactive Financial & Probability Cone Canvas Chart Engine for Stock_app.
+ * Timeframe- and Step-Unit-Aware: supports daily and intraday (e.g. 1h) candles and cones.
  * Renders:
  *  1) Market OHLCV Chart with Overlaid Historical / Live Prediction Cones
  *  2) Point-in-Time Probability Cone vs. Realized Subsequent Price Trajectory
@@ -29,6 +30,24 @@
     if (r === null || r === undefined || isNaN(r)) return "--";
     const pct = (Math.exp(Number(r)) - 1) * 100;
     return (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%";
+  }
+
+  function getBarKey(b) {
+    return (b && (b.timestamp || b.date)) || "";
+  }
+
+  function formatTimelineLabel(key) {
+    if (!key) return "";
+    const s = String(key);
+    // Intraday timestamp: show MM-DD HH:mm
+    if (s.includes("T") || (s.includes(" ") && s.includes(":"))) {
+      const match = s.match(/(?:^\d{4}-)?(\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+      if (match) {
+        return `${match[1]} ${match[2]}`;
+      }
+    }
+    // Daily bar: show YYYY-MM-DD
+    return s.slice(0, 10);
   }
 
   function drawBandPolygon(ctx, points, xFn, yLowFn, yHighFn, fillStyle, strokeStyle) {
@@ -101,38 +120,41 @@
       return;
     }
 
-    // Slice visible bars, ensuring active prediction's anchor date is included if reasonable
+    // Slice visible bars, ensuring active prediction's anchor date/timestamp is included if reasonable
     let startIdx = Math.max(0, allBars.length - rangeLimit);
-    if (activePred && activePred.anchor_date) {
-      const aIdx = allBars.findIndex((b) => b.date >= activePred.anchor_date);
+    if (activePred && (activePred.anchor_timestamp || activePred.anchor_date)) {
+      const anchorKey = activePred.anchor_timestamp || activePred.anchor_date;
+      const aIdx = allBars.findIndex((b) => getBarKey(b) >= anchorKey);
       if (aIdx !== -1 && aIdx < startIdx) {
         startIdx = Math.max(0, aIdx - 25);
       }
     }
     const visBars = allBars.slice(startIdx);
 
-    // Build unified timeline including any future projected dates from cones
+    // Build unified timeline including any future projected dates/timestamps from cones
     const conesToDraw = showAllCones
       ? allPreds.slice(0, 12)
       : activePred
       ? [activePred]
       : [];
 
-    const timelineDates = visBars.map((b) => b.date);
-    const dateToIndex = new Map();
-    timelineDates.forEach((d, idx) => dateToIndex.set(d, idx));
+    // Timeline keys: keyed by timestamp || date so intraday bars on same date don't collide
+    const timelineKeys = visBars.map(getBarKey);
+    const keyToIndex = new Map();
+    timelineKeys.forEach((k, idx) => keyToIndex.set(k, idx));
 
     conesToDraw.forEach((pred) => {
       const dCone = (pred.cone && pred.cone.daily_cone) || [];
       dCone.forEach((pt) => {
-        if (pt.date > timelineDates[timelineDates.length - 1] && !dateToIndex.has(pt.date)) {
-          dateToIndex.set(pt.date, timelineDates.length);
-          timelineDates.push(pt.date);
+        const ptKey = getBarKey(pt);
+        if (ptKey && ptKey > timelineKeys[timelineKeys.length - 1] && !keyToIndex.has(ptKey)) {
+          keyToIndex.set(ptKey, timelineKeys.length);
+          timelineKeys.push(ptKey);
         }
       });
     });
 
-    const totalSlots = Math.max(1, timelineDates.length);
+    const totalSlots = Math.max(1, timelineKeys.length);
     const pad = { top: 20, right: 68, bottom: 32, left: 14 };
     const plotW = width - pad.left - pad.right;
     const priceH = Math.round((height - pad.top - pad.bottom) * 0.8);
@@ -153,7 +175,8 @@
     conesToDraw.forEach((pred) => {
       const dCone = (pred.cone && pred.cone.daily_cone) || [];
       dCone.forEach((pt) => {
-        if (!dateToIndex.has(pt.date)) return;
+        const ptKey = getBarKey(pt);
+        if (!keyToIndex.has(ptKey)) return;
         const p = pt.prices || {};
         const lo = p.q05 || p.q10 || p.q50;
         const hi = p.q95 || p.q90 || p.q50;
@@ -194,26 +217,27 @@
       ctx.fillText(fmtPrice(pVal), pad.left + plotW + 6, y + 4);
     }
 
-    // Draw X-axis date labels (strictly YYYY-MM-DD)
+    // Draw X-axis date / timestamp labels
     ctx.textAlign = "center";
     const labelCount = Math.min(6, totalSlots);
     const stepSlots = Math.max(1, Math.floor(totalSlots / labelCount));
     for (let s = 0; s < totalSlots; s += stepSlots) {
       const x = xForSlot(s);
       ctx.fillStyle = "#64748b";
-      const dStr = timelineDates[s] ? String(timelineDates[s]).slice(0, 10) : "";
-      ctx.fillText(dStr, x, height - 10);
+      const lbl = formatTimelineLabel(timelineKeys[s]);
+      ctx.fillText(lbl, x, height - 10);
     }
 
     // Draw probability cones (background layer before/around candles)
     conesToDraw.forEach((pred) => {
       const isSelected = activePred && pred.id === activePred.id;
       const dCone = ((pred.cone && pred.cone.daily_cone) || []).filter((pt) =>
-        dateToIndex.has(pt.date)
+        keyToIndex.has(getBarKey(pt))
       );
       if (dCone.length < 2) return;
 
-      const xFn = (pt) => xForSlot(dateToIndex.get(pt.date));
+      const xFn = (pt) => xForSlot(keyToIndex.get(getBarKey(pt)));
+
       // 90% Tail Band [5%-95%]
       const has90 = dCone.some((pt) => pt.prices && Number.isFinite(Number(pt.prices.q05)) && Number.isFinite(Number(pt.prices.q95)));
       if (has90) {
@@ -255,7 +279,8 @@
       }
 
       // Anchor vertical marker
-      const anchorSlot = dateToIndex.get(dCone[0].date);
+      const anchorKey = getBarKey(dCone[0]);
+      const anchorSlot = keyToIndex.get(anchorKey);
       if (anchorSlot !== undefined) {
         const ax = xForSlot(anchorSlot);
         if (Number.isFinite(ax)) {
@@ -319,7 +344,7 @@
       ctx.lineWidth = 1.8;
       ctx.beginPath();
       visBars.forEach((b, i) => {
-        const slot = dateToIndex.get(b.date);
+        const slot = keyToIndex.get(getBarKey(b));
         const x = xForSlot(slot);
         const y = yForPrice(b.close);
         if (i === 0) ctx.moveTo(x, y);
@@ -329,7 +354,7 @@
       ctx.restore();
     } else {
       visBars.forEach((b) => {
-        const slot = dateToIndex.get(b.date);
+        const slot = keyToIndex.get(getBarKey(b));
         const x = xForSlot(slot);
         const isUp = b.close >= b.open;
         const color = isUp ? "#10b981" : "#f43f5e";
@@ -354,7 +379,7 @@
 
     // Volume subplot
     visBars.forEach((b) => {
-      const slot = dateToIndex.get(b.date);
+      const slot = keyToIndex.get(getBarKey(b));
       const x = xForSlot(slot);
       const isUp = b.close >= b.open;
       const vh = ((b.volume || 0) / maxVol) * volH;
@@ -363,15 +388,21 @@
     });
 
     // Save layout metadata for interactive hover crosshair
+    const visBarsByKey = new Map(visBars.map((b) => [getBarKey(b), b]));
+    const activeConeByKey = new Map(
+      ((activePred && activePred.cone && activePred.cone.daily_cone) || []).map((pt) => [
+        getBarKey(pt),
+        pt,
+      ])
+    );
     canvas._chartMeta = {
-      timelineDates,
-      visBarsByDate: new Map(visBars.map((b) => [b.date, b])),
-      activeConeByDate: new Map(
-        ((activePred && activePred.cone && activePred.cone.daily_cone) || []).map((pt) => [
-          pt.date,
-          pt,
-        ])
-      ),
+      timelineKeys,
+      timelineDates: timelineKeys, // Alias for backward compatibility
+      visBarsByKey,
+      visBarsByDate: visBarsByKey, // Alias for backward compatibility
+      activeConeByKey,
+      activeConeByDate: activeConeByKey, // Alias for backward compatibility
+      activePrediction: activePred,
       pad,
       plotW,
       priceH,
@@ -403,8 +434,9 @@
     const anchorClose = Number(pred.anchor_close || 1);
     const dailyCone = pred.cone.daily_cone;
     const ctxBars = pred.context_bars || [];
+    const unit = pred.horizon_unit || pred.cone?.horizon_unit || "d";
 
-    // Take up to 20 trading days before anchor (rel_step < 0) + all cone steps (0..max_horizon)
+    // Take up to 20 trading periods before anchor (rel_step < 0) + all cone steps (0..max_horizon)
     const preBars = ctxBars.filter((b) => b.rel_step < 0).slice(-20);
     const slots = [];
 
@@ -413,6 +445,8 @@
       slots.push({
         step: b.rel_step,
         date: b.date,
+        timestamp: b.timestamp || null,
+        key: getBarKey(b),
         isCone: false,
         actualVal: useReturn ? (Math.exp(logRet) - 1) * 100 : b.close,
         actualHigh: useReturn ? (b.high / anchorClose - 1) * 100 : b.high,
@@ -435,6 +469,8 @@
       slots.push({
         step: pt.step,
         date: pt.date,
+        timestamp: pt.timestamp || null,
+        key: getBarKey(pt),
         isCone: true,
         isMilestone: Boolean(pt.is_milestone),
         q05: conv("q05"),
@@ -517,7 +553,7 @@
       ctx.fillText(lbl, pad.left + plotW + 6, y + 4);
     }
 
-    //Cone points with index in `slots`
+    // Cone points with index in `slots`
     const coneIdxs = [];
     slots.forEach((s, i) => {
       if (s.isCone) coneIdxs.push({ s, i });
@@ -577,7 +613,8 @@
         ctx.fillStyle = "#f59e0b";
         ctx.font = "bold 11px sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText("Prediction Anchor (" + slots[anchorIdx].date + ")", ax, pad.top - 7);
+        const anchorLabel = formatTimelineLabel(slots[anchorIdx].key);
+        ctx.fillText("Prediction Anchor (" + anchorLabel + ")", ax, pad.top - 7);
         ctx.restore();
       }
     }
@@ -663,13 +700,20 @@
     });
     ctx.restore();
 
-    // X-axis step / milestone labels
+    // X-axis step / milestone labels (step unit-aware: unit = 'd' or 'h')
     ctx.fillStyle = "#94a3b8";
     ctx.font = "11px sans-serif";
     ctx.textAlign = "center";
     slots.forEach((s, idx) => {
       if (s.step === 0 || s.isMilestone || s.step === -15 || s.step === -5) {
-        const lbl = s.step === 0 ? "T=0" : (s.step > 0 ? "T+" + s.step + "d" : "T" + s.step + "d");
+        let lbl = "";
+        if (s.step === 0) {
+          lbl = s.isMilestone ? "T+0 (Close)" : "T=0";
+        } else if (s.step > 0) {
+          lbl = "T+" + s.step + unit;
+        } else {
+          lbl = "T" + s.step + unit;
+        }
         ctx.fillText(lbl, xAt(idx), height - 10);
       }
     });
@@ -680,6 +724,7 @@
       plotH,
       totalSlots,
       useReturn,
+      unit,
     };
   }
 
@@ -702,7 +747,7 @@
       mCanvas.addEventListener("mousemove", (e) => {
         const meta = mCanvas._chartMeta;
         const tip = ensureTooltipEl(mCanvas);
-        if (!meta || !meta.timelineDates.length) return;
+        if (!meta || !meta.timelineKeys || !meta.timelineKeys.length) return;
         const rect = mCanvas.getBoundingClientRect();
         const relX = e.clientX - rect.left - meta.pad.left;
         const idx = Math.floor((relX / meta.plotW) * meta.totalSlots);
@@ -710,18 +755,19 @@
           tip.classList.add("hidden");
           return;
         }
-        const d = meta.timelineDates[idx];
-        const b = meta.visBarsByDate.get(d);
-        const c = meta.activeConeByDate.get(d);
-        const parts = [`<strong>${d}</strong>`];
+        const key = meta.timelineKeys[idx];
+        const b = (meta.visBarsByKey || meta.visBarsByDate)?.get(key);
+        const c = (meta.activeConeByKey || meta.activeConeByDate)?.get(key);
+        const parts = [`<strong>${formatTimelineLabel(key)}</strong>`];
         if (b) {
           parts.push(
             `O: ${fmtPrice(b.open)} H: ${fmtPrice(b.high)} L: ${fmtPrice(b.low)} <strong>C: ${fmtPrice(b.close)}</strong>`
           );
         }
         if (c && c.prices) {
+          const unit = meta.activePrediction?.horizon_unit || meta.activePrediction?.cone?.horizon_unit || "d";
           parts.push(
-            `<span style="color:#38bdf8">Cone T+${c.step}d Med: ${fmtPrice(c.prices.q50)}</span> | 50%: [${fmtPrice(c.prices.q25)}–${fmtPrice(c.prices.q75)}] | 80%: [${fmtPrice(c.prices.q10)}–${fmtPrice(c.prices.q90)}]`
+            `<span style="color:#38bdf8">Cone T+${c.step}${unit} Med: ${fmtPrice(c.prices.q50)}</span> | 50%: [${fmtPrice(c.prices.q25)}–${fmtPrice(c.prices.q75)}] | 80%: [${fmtPrice(c.prices.q10)}–${fmtPrice(c.prices.q90)}]`
           );
         }
         tip.innerHTML = parts.join(" &nbsp;•&nbsp; ");
@@ -753,8 +799,17 @@
             : meta.useReturn
             ? (v >= 0 ? "+" : "") + Number(v).toFixed(2) + "%"
             : fmtPrice(v);
-        const stepLbl = s.step === 0 ? "T=0 (Anchor)" : s.step > 0 ? `T+${s.step}d` : `T${s.step}d`;
-        const parts = [`<strong>${s.date} (${stepLbl})</strong>`];
+        const unit = meta.unit || "d";
+        let stepLbl = "";
+        if (s.step === 0) {
+          stepLbl = s.isMilestone ? "T+0 (Close)" : "T=0 (Anchor)";
+        } else if (s.step > 0) {
+          stepLbl = `T+${s.step}${unit}`;
+        } else {
+          stepLbl = `T${s.step}${unit}`;
+        }
+        const timeLbl = formatTimelineLabel(s.key || s.date);
+        const parts = [`<strong>${timeLbl} (${stepLbl})</strong>`];
         if (s.actualVal !== null && s.actualVal !== undefined) {
           parts.push(`<span style="color:#10b981">Actual: ${fmtV(s.actualVal)}</span>`);
         }
@@ -783,5 +838,6 @@
     },
     fmtPrice,
     fmtPctFromLog,
+    formatTimelineLabel,
   };
 })();

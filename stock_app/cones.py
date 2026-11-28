@@ -2,6 +2,7 @@
 
 Formats raw PatchTST quantile forecasts into structured probability cones and
 enriches stored predictions with post-prediction actual market trajectories.
+Supports multi-horizon forecasting (daily 'd', hourly 'h', T+0 intraday milestones).
 """
 
 from __future__ import annotations
@@ -23,6 +24,22 @@ def to_yyyy_mm_dd(val: Any) -> str:
     except Exception:
         s = str(val).strip()
         return s[:10]
+
+
+def to_iso_timestamp(val: Any) -> str:
+    """Standardizes any datetime, timestamp, or string to an ISO 8601 string or empty string."""
+    if val is None or val == "":
+        return ""
+    try:
+        ts = pd.to_datetime(val)
+        return ts.isoformat()
+    except Exception:
+        return str(val).strip()
+
+
+def format_horizon_key(step: int, horizon_unit: str = "d") -> str:
+    """Formats a horizon step and unit into a standard key, e.g. '1d', '5d', '1h', '0d'."""
+    return f"{int(step)}{horizon_unit}"
 
 
 def resolve_quantile_indices(quantiles: List[float]) -> Dict[str, Optional[int]]:
@@ -108,16 +125,20 @@ def build_cone_and_summary(
     quantiles: List[float],
     pred_cum_returns: np.ndarray,
     sample_std: Optional[np.ndarray] = None,
+    horizon_unit: str = "d",
+    anchor_timestamp: Optional[str] = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     """Builds the structured cone and summary dicts from cumulative log-return predictions.
 
     Args:
         anchor_date: YYYY-MM-DD date string of the last input bar.
         anchor_close: Closing price at anchor_date.
-        milestones: List of horizon steps in trading days (e.g. [1, 2, 5, 20]).
+        milestones: List of horizon steps (e.g. [1, 2, 5, 20] or [0, 1, 2, 3, 5]).
         quantiles: List of quantile levels (e.g. [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]).
         pred_cum_returns: Array of shape [len(milestones), len(quantiles)] with cumulative log returns.
         sample_std: Optional array of shape [len(milestones), len(quantiles)] with ensemble std.
+        horizon_unit: Unit of horizon ("d" for days, "h" for hours).
+        anchor_timestamp: Optional full ISO timestamp string for high-resolution forecasting.
     """
     anchor_date_clean = to_yyyy_mm_dd(anchor_date)
     q_idx = resolve_quantile_indices(quantiles)
@@ -205,8 +226,12 @@ def build_cone_and_summary(
         up_diff = max(1e-6, r90 - r50)
         skew = round(up_diff / down_diff, 4)
 
+        h_key = format_horizon_key(int(m), horizon_unit)
         entry = {
-            "horizon_days": int(m),
+            "step": int(m),
+            "horizon_days": int(m),  # backwards compatibility
+            "horizon_unit": horizon_unit,
+            "horizon_key": h_key,
             "returns": q_ret_map,
             "prices": q_price_map,
             "stds": q_std_map,
@@ -216,7 +241,10 @@ def build_cone_and_summary(
             "skew": skew,
         }
         milestone_entries.append(entry)
-        summary_by_horizon[f"{m}d"] = {
+        summary_by_horizon[h_key] = {
+            "step": int(m),
+            "horizon_unit": horizon_unit,
+            "horizon_key": h_key,
             "ret_50": r50,
             "ret_10": r10,
             "ret_90": r90,
@@ -237,79 +265,155 @@ def build_cone_and_summary(
             "skew": skew,
         }
 
-    cone = {
+    cone: Dict[str, Any] = {
         "anchor_date": anchor_date_clean,
+        "anchor_timestamp": anchor_timestamp,
         "anchor_close": round(float(anchor_close), 4),
+        "horizon_unit": horizon_unit,
         "milestones": milestone_entries,
     }
 
-    d1 = summary_by_horizon.get("1d")
-    d2 = summary_by_horizon.get("2d")
-    d3 = summary_by_horizon.get("3d")
-    d5 = summary_by_horizon.get("5d")
-    d20 = summary_by_horizon.get("20d")
+    if horizon_unit == "d":
+        d1 = summary_by_horizon.get("1d")
+        d2 = summary_by_horizon.get("2d")
+        d3 = summary_by_horizon.get("3d")
+        d5 = summary_by_horizon.get("5d")
+        d20 = summary_by_horizon.get("20d")
 
-    summary = {
-        "day1_ret_10": d1.get("ret_10") if d1 else None,
-        "day1_ret_50": d1.get("ret_50", 0.0) if d1 else None,
-        "day1_ret_90": d1.get("ret_90") if d1 else None,
-        "price_1d_10": d1.get("price_10") if d1 else None,
-        "day1_price_50": d1.get("price_50", anchor_close) if d1 else None,
-        "price_1d_50": d1.get("price_50", anchor_close) if d1 else None,
-        "price_1d_90": d1.get("price_90") if d1 else None,
-        "volatility_spread_1d": d1.get("spread_80") if d1 else None,
-        "skew_1d": d1.get("skew") if d1 else None,
-        "cum2d_ret_10": d2.get("ret_10", 0.0) if d2 else None,
-        "cum2d_ret_25": d2.get("ret_25", 0.0) if d2 else None,
-        "cum2d_ret_50": d2.get("ret_50", 0.0) if d2 else None,
-        "cum2d_ret_75": d2.get("ret_75", 0.0) if d2 else None,
-        "cum2d_ret_90": d2.get("ret_90", 0.0) if d2 else None,
-        "price_2d_10": d2.get("price_10", anchor_close) if d2 else None,
-        "price_2d_25": d2.get("price_25", anchor_close) if d2 else None,
-        "price_2d_50": d2.get("price_50", anchor_close) if d2 else None,
-        "price_2d_75": d2.get("price_75", anchor_close) if d2 else None,
-        "price_2d_90": d2.get("price_90", anchor_close) if d2 else None,
-        "volatility_spread_2d": d2.get("spread_80", 0.0) if d2 else None,
-        "skew_2d": d2.get("skew", 1.0) if d2 else None,
-        "cum3d_ret_10": d3.get("ret_10") if d3 else None,
-        "cum3d_ret_25": d3.get("ret_25") if d3 else None,
-        "cum3d_ret_50": d3.get("ret_50") if d3 else None,
-        "cum3d_ret_75": d3.get("ret_75") if d3 else None,
-        "cum3d_ret_90": d3.get("ret_90") if d3 else None,
-        "price_3d_10": d3.get("price_10") if d3 else None,
-        "price_3d_25": d3.get("price_25") if d3 else None,
-        "price_3d_50": d3.get("price_50") if d3 else None,
-        "price_3d_75": d3.get("price_75") if d3 else None,
-        "price_3d_90": d3.get("price_90") if d3 else None,
-        "volatility_spread_3d": d3.get("spread_80") if d3 else None,
-        "skew_3d": d3.get("skew") if d3 else None,
-        "cum5d_ret_10": d5.get("ret_10") if d5 else None,
-        "cum5d_ret_25": d5.get("ret_25") if d5 else None,
-        "cum5d_ret_50": d5.get("ret_50") if d5 else None,
-        "cum5d_ret_75": d5.get("ret_75") if d5 else None,
-        "cum5d_ret_90": d5.get("ret_90") if d5 else None,
-        "price_5d_10": d5.get("price_10") if d5 else None,
-        "price_5d_25": d5.get("price_25") if d5 else None,
-        "price_5d_50": d5.get("price_50") if d5 else None,
-        "price_5d_75": d5.get("price_75") if d5 else None,
-        "price_5d_90": d5.get("price_90") if d5 else None,
-        "volatility_spread_5d": d5.get("spread_80") if d5 else None,
-        "skew_5d": d5.get("skew") if d5 else None,
-        "cum20d_ret_10": d20.get("ret_10") if d20 else None,
-        "cum20d_ret_25": d20.get("ret_25") if d20 else None,
-        "cum20d_ret_50": d20.get("ret_50") if d20 else None,
-        "cum20d_ret_75": d20.get("ret_75") if d20 else None,
-        "cum20d_ret_90": d20.get("ret_90") if d20 else None,
-        "price_20d_10": d20.get("price_10") if d20 else None,
-        "price_20d_25": d20.get("price_25") if d20 else None,
-        "price_20d_50": d20.get("price_50") if d20 else None,
-        "price_20d_75": d20.get("price_75") if d20 else None,
-        "price_20d_90": d20.get("price_90") if d20 else None,
-        "volatility_spread_20d": d20.get("spread_80") if d20 else None,
-        "skew_20d": d20.get("skew") if d20 else None,
-        "horizons": summary_by_horizon,
-    }
+        summary: Dict[str, Any] = {
+            "day1_ret_10": d1.get("ret_10") if d1 else None,
+            "day1_ret_50": d1.get("ret_50", 0.0) if d1 else None,
+            "day1_ret_90": d1.get("ret_90") if d1 else None,
+            "price_1d_10": d1.get("price_10") if d1 else None,
+            "day1_price_50": d1.get("price_50", anchor_close) if d1 else None,
+            "price_1d_50": d1.get("price_50", anchor_close) if d1 else None,
+            "price_1d_90": d1.get("price_90") if d1 else None,
+            "volatility_spread_1d": d1.get("spread_80") if d1 else None,
+            "skew_1d": d1.get("skew") if d1 else None,
+            "cum2d_ret_10": d2.get("ret_10", 0.0) if d2 else None,
+            "cum2d_ret_25": d2.get("ret_25", 0.0) if d2 else None,
+            "cum2d_ret_50": d2.get("ret_50", 0.0) if d2 else None,
+            "cum2d_ret_75": d2.get("ret_75", 0.0) if d2 else None,
+            "cum2d_ret_90": d2.get("ret_90", 0.0) if d2 else None,
+            "price_2d_10": d2.get("price_10", anchor_close) if d2 else None,
+            "price_2d_25": d2.get("price_25", anchor_close) if d2 else None,
+            "price_2d_50": d2.get("price_50", anchor_close) if d2 else None,
+            "price_2d_75": d2.get("price_75", anchor_close) if d2 else None,
+            "price_2d_90": d2.get("price_90", anchor_close) if d2 else None,
+            "volatility_spread_2d": d2.get("spread_80", 0.0) if d2 else None,
+            "skew_2d": d2.get("skew", 1.0) if d2 else None,
+            "cum3d_ret_10": d3.get("ret_10") if d3 else None,
+            "cum3d_ret_25": d3.get("ret_25") if d3 else None,
+            "cum3d_ret_50": d3.get("ret_50") if d3 else None,
+            "cum3d_ret_75": d3.get("ret_75") if d3 else None,
+            "cum3d_ret_90": d3.get("ret_90") if d3 else None,
+            "price_3d_10": d3.get("price_10") if d3 else None,
+            "price_3d_25": d3.get("price_25") if d3 else None,
+            "price_3d_50": d3.get("price_50") if d3 else None,
+            "price_3d_75": d3.get("price_75") if d3 else None,
+            "price_3d_90": d3.get("price_90") if d3 else None,
+            "volatility_spread_3d": d3.get("spread_80") if d3 else None,
+            "skew_3d": d3.get("skew") if d3 else None,
+            "cum5d_ret_10": d5.get("ret_10") if d5 else None,
+            "cum5d_ret_25": d5.get("ret_25") if d5 else None,
+            "cum5d_ret_50": d5.get("ret_50") if d5 else None,
+            "cum5d_ret_75": d5.get("ret_75") if d5 else None,
+            "cum5d_ret_90": d5.get("ret_90") if d5 else None,
+            "price_5d_10": d5.get("price_10") if d5 else None,
+            "price_5d_25": d5.get("price_25") if d5 else None,
+            "price_5d_50": d5.get("price_50") if d5 else None,
+            "price_5d_75": d5.get("price_75") if d5 else None,
+            "price_5d_90": d5.get("price_90") if d5 else None,
+            "volatility_spread_5d": d5.get("spread_80") if d5 else None,
+            "skew_5d": d5.get("skew") if d5 else None,
+            "cum20d_ret_10": d20.get("ret_10") if d20 else None,
+            "cum20d_ret_25": d20.get("ret_25") if d20 else None,
+            "cum20d_ret_50": d20.get("ret_50") if d20 else None,
+            "cum20d_ret_75": d20.get("ret_75") if d20 else None,
+            "cum20d_ret_90": d20.get("ret_90") if d20 else None,
+            "price_20d_10": d20.get("price_10") if d20 else None,
+            "price_20d_25": d20.get("price_25") if d20 else None,
+            "price_20d_50": d20.get("price_50") if d20 else None,
+            "price_20d_75": d20.get("price_75") if d20 else None,
+            "price_20d_90": d20.get("price_90") if d20 else None,
+            "volatility_spread_20d": d20.get("spread_80") if d20 else None,
+            "skew_20d": d20.get("skew") if d20 else None,
+            "horizon_unit": horizon_unit,
+            "horizons": summary_by_horizon,
+        }
+    else:
+        # Non-daily horizons (e.g. hourly): daily flat keys evaluate to None
+        summary = {
+            "day1_ret_10": None,
+            "day1_ret_50": None,
+            "day1_ret_90": None,
+            "price_1d_10": None,
+            "day1_price_50": None,
+            "price_1d_50": None,
+            "price_1d_90": None,
+            "volatility_spread_1d": None,
+            "skew_1d": None,
+            "cum2d_ret_10": None,
+            "cum2d_ret_25": None,
+            "cum2d_ret_50": None,
+            "cum2d_ret_75": None,
+            "cum2d_ret_90": None,
+            "price_2d_10": None,
+            "price_2d_25": None,
+            "price_2d_50": None,
+            "price_2d_75": None,
+            "price_2d_90": None,
+            "volatility_spread_2d": None,
+            "skew_2d": None,
+            "cum3d_ret_10": None,
+            "cum3d_ret_25": None,
+            "cum3d_ret_50": None,
+            "cum3d_ret_75": None,
+            "cum3d_ret_90": None,
+            "price_3d_10": None,
+            "price_3d_25": None,
+            "price_3d_50": None,
+            "price_3d_75": None,
+            "price_3d_90": None,
+            "volatility_spread_3d": None,
+            "skew_3d": None,
+            "cum5d_ret_10": None,
+            "cum5d_ret_25": None,
+            "cum5d_ret_50": None,
+            "cum5d_ret_75": None,
+            "cum5d_ret_90": None,
+            "price_5d_10": None,
+            "price_5d_25": None,
+            "price_5d_50": None,
+            "price_5d_75": None,
+            "price_5d_90": None,
+            "volatility_spread_5d": None,
+            "skew_5d": None,
+            "cum20d_ret_10": None,
+            "cum20d_ret_25": None,
+            "cum20d_ret_50": None,
+            "cum20d_ret_75": None,
+            "cum20d_ret_90": None,
+            "price_20d_10": None,
+            "price_20d_25": None,
+            "price_20d_50": None,
+            "price_20d_75": None,
+            "price_20d_90": None,
+            "volatility_spread_20d": None,
+            "skew_20d": None,
+            "horizon_unit": horizon_unit,
+            "horizons": summary_by_horizon,
+        }
+
     return cone, summary
+
+
+def _normalize_ts_for_compare(ts: Any) -> pd.Timestamp:
+    """Normalizes any timestamp/datetime to a timezone-naive UTC timestamp for comparison."""
+    t = pd.to_datetime(ts)
+    if t.tzinfo is not None:
+        return t.tz_convert("UTC").tz_localize(None)
+    return t
 
 
 def enrich_prediction_with_realized(
@@ -317,12 +421,22 @@ def enrich_prediction_with_realized(
     df: pd.DataFrame,
     context_before: int = 35,
     context_after_extra: int = 10,
+    lightweight: bool = False,
 ) -> Dict[str, Any]:
-    """Enriches a stored prediction with daily interpolated cone points and realized price performance."""
+    """Enriches a stored prediction with interpolated cone points and realized price performance.
+
+    Supports:
+    - Daily ('d') and hourly ('h') prediction horizons.
+    - T+0 milestone interpolation fix (avoids duplicate step 0 when 0 is in milestones).
+    - Lightweight mode (computes milestone outcomes and realized summary, leaving context_bars empty).
+    """
     enriched = dict(pred)
     cone = dict(pred.get("cone", {}))
     milestone_list = cone.get("milestones", [])
+    horizon_unit = str(pred.get("horizon_unit") or cone.get("horizon_unit") or "d")
     anchor_date_str = to_yyyy_mm_dd(pred.get("anchor_date"))
+    anchor_timestamp_raw = pred.get("anchor_timestamp") or cone.get("anchor_timestamp")
+    anchor_timestamp = to_iso_timestamp(anchor_timestamp_raw) if anchor_timestamp_raw else None
     raw_anchor_close = pred.get("anchor_close", cone.get("anchor_close", 0.0))
     anchor_close = float(raw_anchor_close) if raw_anchor_close is not None else 0.0
 
@@ -336,54 +450,82 @@ def enrich_prediction_with_realized(
         enriched["realized"] = {"has_data": False, "elapsed_trading_days": 0}
         return enriched
 
-    # Map DataFrame dates to YYYY-MM-DD strings
+    total_bars = len(df)
     date_strs = [to_yyyy_mm_dd(ts) for ts in df.index]
+    ts_strs = [to_iso_timestamp(ts) for ts in df.index]
     open_col = "Open" if "Open" in df.columns else close_col
     high_col = "High" if "High" in df.columns else close_col
     low_col = "Low" if "Low" in df.columns else close_col
 
-    # Locate anchor index (exact match or latest bar <= anchor_date)
+    # Locate anchor index
     anchor_idx: Optional[int] = None
-    for idx, d_str in enumerate(date_strs):
-        if d_str == anchor_date_str:
-            anchor_idx = idx
-            break
-        if d_str < anchor_date_str:
-            anchor_idx = idx
-        else:
-            break
+    if horizon_unit == "h" and anchor_timestamp:
+        anchor_comp = _normalize_ts_for_compare(anchor_timestamp)
+        df_comps = [_normalize_ts_for_compare(ts) for ts in df.index]
+        for idx, t_comp in enumerate(df_comps):
+            if t_comp == anchor_comp:
+                anchor_idx = idx
+                break
+            if t_comp < anchor_comp:
+                anchor_idx = idx
+            else:
+                break
+    else:
+        for idx, d_str in enumerate(date_strs):
+            if d_str == anchor_date_str:
+                anchor_idx = idx
+                break
+            if d_str < anchor_date_str:
+                anchor_idx = idx
+            else:
+                break
 
     if anchor_idx is None:
         enriched["realized"] = {"has_data": False, "elapsed_trading_days": 0}
         return enriched
 
-    total_bars = len(df)
-    elapsed_days = max(0, (total_bars - 1) - anchor_idx)
-    max_horizon = max(int(m["horizon_days"]) for m in milestone_list)
+    elapsed_steps = max(0, (total_bars - 1) - anchor_idx)
+    milestone_steps = [int(m.get("step", m.get("horizon_days", 0))) for m in milestone_list]
+    max_horizon = max(milestone_steps) if milestone_steps else 0
 
-    # Generate projected business days beyond the last date in df if needed
-    last_df_date = pd.to_datetime(date_strs[-1])
-    needed_future_days = max(0, (anchor_idx + max_horizon) - (total_bars - 1))
+    # Project future steps beyond df
+    last_df_idx_val = df.index[-1]
+    last_df_date = pd.to_datetime(to_yyyy_mm_dd(last_df_idx_val))
+    needed_future_steps = max(0, (anchor_idx + max_horizon) - (total_bars - 1))
+
     future_bdates: List[str] = []
-    if needed_future_days > 0:
-        bdr = pd.bdate_range(start=last_df_date + pd.Timedelta(days=1), periods=needed_future_days + 5)
+    if horizon_unit == "d" and needed_future_steps > 0:
+        bdr = pd.bdate_range(start=last_df_date + pd.Timedelta(days=1), periods=needed_future_steps + 5)
         future_bdates = [to_yyyy_mm_dd(d) for d in bdr]
 
-    def get_trading_date_for_step(step: int) -> tuple[str, bool, Optional[int]]:
+    def get_trading_point_for_step(step: int) -> tuple[str, str, bool, Optional[int]]:
         target_idx = anchor_idx + step
         if target_idx < total_bars:
-            return date_strs[target_idx], True, target_idx
+            return date_strs[target_idx], ts_strs[target_idx], True, target_idx
         future_offset = target_idx - total_bars
-        if future_offset < len(future_bdates):
-            return future_bdates[future_offset], False, None
-        fallback_d = last_df_date + pd.Timedelta(days=int((future_offset + 1) * 1.45))
-        return to_yyyy_mm_dd(fallback_d), False, None
+        if horizon_unit == "h":
+            last_ts = pd.to_datetime(last_df_idx_val)
+            future_ts = last_ts + pd.Timedelta(hours=future_offset + 1)
+            return to_yyyy_mm_dd(future_ts), to_iso_timestamp(future_ts), False, None
+        else:
+            if future_offset < len(future_bdates):
+                d = future_bdates[future_offset]
+                return d, to_iso_timestamp(d), False, None
+            fallback_d = last_df_date + pd.Timedelta(days=int((future_offset + 1) * 1.45))
+            d_fallback = to_yyyy_mm_dd(fallback_d)
+            return d_fallback, to_iso_timestamp(d_fallback), False, None
 
-    # Build keyframe nodes for interpolation: day 0 -> each milestone
+    # Build keyframes for interpolation
+    # CRITICAL FIX for T+0 milestone: if 0 is already in milestone steps, do not prepend 0
     q_keys = ["q05", "q10", "q25", "q50", "q75", "q90", "q95"]
-    keyframes_days = [0] + [int(m["horizon_days"]) for m in milestone_list]
-    keyframes_rets: Dict[str, List[float]] = {k: [0.0] for k in q_keys}
-    milestone_day_set = set(int(m["horizon_days"]) for m in milestone_list)
+    has_zero_milestone = (0 in milestone_steps)
+
+    if has_zero_milestone:
+        keyframes_steps = list(milestone_steps)
+        keyframes_rets: Dict[str, List[float]] = {k: [] for k in q_keys}
+    else:
+        keyframes_steps = [0] + list(milestone_steps)
+        keyframes_rets = {k: [0.0] for k in q_keys}
 
     for m in milestone_list:
         rets_m = m.get("returns", {})
@@ -412,14 +554,16 @@ def enrich_prediction_with_realized(
                     ret_f = fallback_val
             keyframes_rets[k].append(ret_f)
 
-    # Interpolate daily cone steps 0..max_horizon
+    # Interpolate cone steps 0..max_horizon
+    milestone_step_set = set(milestone_steps)
     daily_cone: List[Dict[str, Any]] = []
+
     for step in range(0, max_horizon + 1):
-        d_str, is_realized, df_idx = get_trading_date_for_step(step)
+        d_str, ts_str, is_realized, df_idx = get_trading_point_for_step(step)
         step_rets: Dict[str, float] = {}
         step_prices: Dict[str, float] = {}
         for k in q_keys:
-            interp_r = float(np.interp(step, keyframes_days, keyframes_rets[k]))
+            interp_r = float(np.interp(step, keyframes_steps, keyframes_rets[k]))
             step_rets[k] = round(interp_r, 6)
             step_prices[k] = round(float(anchor_close * np.exp(interp_r)), 4)
 
@@ -451,7 +595,8 @@ def enrich_prediction_with_realized(
             {
                 "step": step,
                 "date": d_str,
-                "is_milestone": step in milestone_day_set,
+                "timestamp": ts_str,
+                "is_milestone": step in milestone_step_set,
                 "is_realized": is_realized,
                 "prices": step_prices,
                 "returns": step_rets,
@@ -466,13 +611,14 @@ def enrich_prediction_with_realized(
     # Evaluate milestone outcomes
     milestone_outcomes: List[Dict[str, Any]] = []
     for m in milestone_list:
-        h_days = int(m.get("horizon_days", 0))
-        d_str, is_realized, df_idx = get_trading_date_for_step(h_days)
+        step_val = int(m.get("step", m.get("horizon_days", 0)))
+        d_str, ts_str, is_realized, df_idx = get_trading_point_for_step(step_val)
         p_map = m.get("prices") or {}
         r_map = m.get("returns") or {}
         outcome: Dict[str, Any] = {
             **m,
             "target_date": d_str,
+            "target_timestamp": ts_str,
             "is_realized": is_realized,
             "actual_close": None,
             "actual_return": None,
@@ -523,33 +669,35 @@ def enrich_prediction_with_realized(
             )
         milestone_outcomes.append(outcome)
 
-    # Context bars around the prediction anchor date for focused inspection
-    start_ctx = max(0, anchor_idx - context_before)
-    end_ctx = min(total_bars, anchor_idx + max_horizon + context_after_extra + 1)
+    # Context bars around the prediction anchor date
     context_bars: List[Dict[str, Any]] = []
-    for i in range(start_ctx, end_ctx):
-        c_raw = df[close_col].iloc[i]
-        c_val = float(c_raw)
+    if not lightweight:
+        start_ctx = max(0, anchor_idx - context_before)
+        end_ctx = min(total_bars, anchor_idx + max_horizon + context_after_extra + 1)
+        for i in range(start_ctx, end_ctx):
+            c_raw = df[close_col].iloc[i]
+            c_val = float(c_raw)
 
-        o_raw = df[open_col].iloc[i]
-        o_val = float(o_raw) if (pd.notna(o_raw) and math.isfinite(float(o_raw))) else c_val
+            o_raw = df[open_col].iloc[i]
+            o_val = float(o_raw) if (pd.notna(o_raw) and math.isfinite(float(o_raw))) else c_val
 
-        h_raw = df[high_col].iloc[i]
-        h_val = float(h_raw) if (pd.notna(h_raw) and math.isfinite(float(h_raw))) else max(o_val, c_val)
+            h_raw = df[high_col].iloc[i]
+            h_val = float(h_raw) if (pd.notna(h_raw) and math.isfinite(float(h_raw))) else max(o_val, c_val)
 
-        l_raw = df[low_col].iloc[i]
-        l_val = float(l_raw) if (pd.notna(l_raw) and math.isfinite(float(l_raw))) else min(o_val, c_val)
+            l_raw = df[low_col].iloc[i]
+            l_val = float(l_raw) if (pd.notna(l_raw) and math.isfinite(float(l_raw))) else min(o_val, c_val)
 
-        context_bars.append(
-            {
-                "date": date_strs[i],
-                "open": round(float(o_val), 4),
-                "high": round(float(h_val), 4),
-                "low": round(float(l_val), 4),
-                "close": round(float(c_val), 4),
-                "rel_step": int(i - anchor_idx),
-            }
-        )
+            context_bars.append(
+                {
+                    "date": date_strs[i],
+                    "timestamp": ts_strs[i],
+                    "open": round(float(o_val), 4),
+                    "high": round(float(h_val), 4),
+                    "low": round(float(l_val), 4),
+                    "close": round(float(c_val), 4),
+                    "rel_step": int(i - anchor_idx),
+                }
+            )
 
     c_last = df[close_col].iloc[-1]
     latest_close = float(c_last) if (pd.notna(c_last) and math.isfinite(float(c_last))) else float(anchor_close)
@@ -560,10 +708,11 @@ def enrich_prediction_with_realized(
     enriched["cone"] = cone
     enriched["context_bars"] = context_bars
     enriched["realized"] = {
-        "has_data": elapsed_days > 0,
-        "elapsed_trading_days": int(elapsed_days),
+        "has_data": elapsed_steps > 0,
+        "elapsed_trading_days": int(elapsed_steps),
         "max_horizon_days": int(max_horizon),
         "latest_date": date_strs[-1],
+        "latest_timestamp": ts_strs[-1],
         "latest_close": round(latest_close, 4),
         "latest_return_since_anchor": round(latest_ret, 6),
     }

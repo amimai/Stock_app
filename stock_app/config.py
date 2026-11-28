@@ -10,8 +10,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# Base directory of Stock_app
-APP_DIR: Path = Path(__file__).resolve().parent
+# Base directory of Stock_app (repo root)
+APP_DIR: Path = Path(__file__).resolve().parent.parent
+
+# Static frontend assets directory
+STATIC_DIR: Path = APP_DIR / "static"
 
 # Path to the external ML_stock repository
 ML_STOCK_DIR: Path = Path(
@@ -45,7 +48,7 @@ ML_STOCK_CHECKPOINTS_DIR: Path = Path(
 
 # Stock_app internal database path
 DATA_DIR: Path = APP_DIR / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+# DO NOT call DATA_DIR.mkdir(...) at module import time!
 DB_PATH: Path = Path(
     os.environ.get("STOCK_APP_DB_PATH", str(DATA_DIR / "stock_app.db"))
 ).resolve()
@@ -56,6 +59,9 @@ PORT: int = int(os.environ.get("STOCK_APP_PORT", "8050"))
 
 # Compute device preference ("auto", "cuda", or "cpu")
 STOCK_APP_DEVICE: str = os.environ.get("STOCK_APP_DEVICE", "auto").strip().lower()
+
+# Maximum number of models to cache in GPU memory concurrently
+STOCK_APP_MAX_GPU_MODELS: int = int(os.environ.get("STOCK_APP_MAX_GPU_MODELS", "3"))
 
 # Designated best completed checkpoints in ML_stock
 CHAMPION_RUN_ID: str = os.environ.get(

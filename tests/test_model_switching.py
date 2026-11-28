@@ -19,16 +19,15 @@ import time
 from typing import Any, Dict
 import unittest
 import urllib.request
-from unittest.mock import patch, MagicMock
 
 # Ensure Stock_app root is in sys.path
 APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from app import StockAppRequestHandler, bridge, db
-from database import StockAppDatabase
-from ml_bridge import MLStockBridge
+from stock_app.bridge import MLStockBridge
+from stock_app.db import StockAppDatabase
+from stock_app.server import StockAppRequestHandler, create_server
 
 
 class TestDatabaseModelLineage(unittest.TestCase):
@@ -43,16 +42,13 @@ class TestDatabaseModelLineage(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_app_settings_get_and_set(self) -> None:
-        # Initial default value
         val = self.test_db.get_setting("active_run_id", "default")
         self.assertEqual(val, "default")
 
-        # Set new setting
         self.test_db.set_setting("active_run_id", "2026-10-19_16-37-33_mq_4L_m4_3head_1-1-1")
         val2 = self.test_db.get_setting("active_run_id")
         self.assertEqual(val2, "2026-10-19_16-37-33_mq_4L_m4_3head_1-1-1")
 
-        # Overwrite setting
         self.test_db.set_setting("active_run_id", "default")
         val3 = self.test_db.get_setting("active_run_id")
         self.assertEqual(val3, "default")
@@ -105,31 +101,25 @@ class TestDatabaseModelLineage(unittest.TestCase):
             run_id="run_beta",
         )
 
-        # Unfiltered history should contain all 3
         all_preds = self.test_db.get_prediction_history(model_run="all")
         self.assertEqual(len(all_preds), 3)
 
-        # Filtered by run_alpha
         alpha_preds = self.test_db.get_prediction_history(model_run="run_alpha")
         self.assertEqual(len(alpha_preds), 1)
         self.assertEqual(alpha_preds[0]["id"], p2["id"])
         self.assertEqual(alpha_preds[0]["run_id"], "run_alpha")
 
-        # Filtered by run_beta
         beta_preds = self.test_db.get_prediction_history(model_run="run_beta")
         self.assertEqual(len(beta_preds), 1)
         self.assertEqual(beta_preds[0]["ticker"], "MSFT")
 
-        # Tracked stocks: "all" should return AAPL and MSFT
         tracked_all = self.test_db.get_tracked_stocks(model_run="all")
         self.assertEqual(len(tracked_all), 2)
 
-        # Tracked stocks: run_beta should return only MSFT
         tracked_beta = self.test_db.get_tracked_stocks(model_run="run_beta")
         self.assertEqual(len(tracked_beta), 1)
         self.assertEqual(tracked_beta[0]["ticker"], "MSFT")
 
-        # Counts by model_run
         counts_all = self.test_db.get_counts(model_run="all")
         self.assertEqual(counts_all["total_predictions"], 3)
         self.assertEqual(counts_all["tracked_stocks"], 2)
@@ -180,22 +170,25 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bridge = bridge
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_bridge.db")
+        cls.bridge = MLStockBridge(cls.test_db)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temp_dir.cleanup()
 
     def test_list_available_models(self) -> None:
         models = self.bridge.list_available_models()
         self.assertTrue(len(models) >= 1)
 
-        # First model should be default root
         default_model = models[0]
         self.assertEqual(default_model["run_id"], "default")
         self.assertEqual(default_model["badge_label"], "Active Root")
 
-        # Check for archived runs from runs_index.csv
         run_ids = [m["run_id"] for m in models]
         self.assertIn("2026-10-19_16-37-33_mq_4L_m4_3head_1-1-1", run_ids)
 
-        # Inspect the 3-head model metadata
         m_3head = next(m for m in models if m["run_id"] == "2026-10-19_16-37-33_mq_4L_m4_3head_1-1-1")
         self.assertEqual(m_3head["badge_label"], "3-Head 4L")
         self.assertEqual(m_3head["num_layers"], 4)
@@ -212,8 +205,6 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
         self.assertIn("summary", detail)
         self.assertIn("report_txt", detail)
         self.assertIn("history_rows", detail)
-
-        # Check that report_txt or summary has valid data
         self.assertTrue(len(detail["report_txt"]) > 0 or len(detail["summary"]) > 0)
 
     def test_set_active_model_and_revert(self) -> None:
@@ -225,11 +216,9 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
         self.assertEqual(self.bridge.active_run_id, target_run)
         self.assertIn(target_run, str(self.bridge.checkpoint_path))
 
-        # Check persistence in database
         saved_db_setting = self.bridge.db.get_setting("active_run_id")
         self.assertEqual(saved_db_setting, target_run)
 
-        # Revert back to original (or "default")
         revert_id = original_active if original_active else "default"
         res_revert = self.bridge.set_active_model(revert_id, promote_to_root=False)
         self.assertTrue(res_revert["ok"])
@@ -248,16 +237,16 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
         ]
         for attempt in traversal_attempts:
             with self.assertRaises(ValueError):
-                self.bridge._resolve_checkpoint_path(attempt)
+                self.bridge.resolve_checkpoint_path(attempt)
             with self.assertRaises(ValueError):
                 self.bridge.set_active_model(attempt)
 
     def test_unknown_run_id_handling(self) -> None:
         unknown_id = "non_existent_run_99999"
         with self.assertRaises(FileNotFoundError):
-            self.bridge._resolve_checkpoint_path(unknown_id)
+            self.bridge.resolve_checkpoint_path(unknown_id)
         with self.assertRaises(FileNotFoundError):
-            self.bridge._resolve_screener_and_run_id(unknown_id)
+            self.bridge.resolve_screener_and_run_id(unknown_id)
 
         detail = self.bridge.get_model_detail(unknown_id)
         self.assertFalse(detail["ok"])
@@ -266,22 +255,21 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
 
     def test_market_pool_cache_cleared_on_switch(self) -> None:
         import numpy as np
-        # Populate market pool cache with mock data
-        self.bridge._market_pool_cache = [("MOCK", np.zeros((60, 16), dtype=np.float32))]
-        self.assertEqual(len(self.bridge._market_pool_cache), 1)
+        self.bridge.market_data._market_pool_cache = [("MOCK", np.zeros((60, 16), dtype=np.float32))]
+        self.assertEqual(len(self.bridge.market_data._market_pool_cache), 1)
 
-        # Switch model
         target_run = "2026-10-19_16-37-33_mq_4L_m4_3head_1-1-1"
         self.bridge.set_active_model(target_run, promote_to_root=False)
         self.assertTrue(
-            self.bridge._market_pool_cache is None or len(self.bridge._market_pool_cache) == 0
+            self.bridge.market_data._market_pool_cache is None
+            or len(self.bridge.market_data._market_pool_cache) == 0
         )
 
-        # Switch back to default
-        self.bridge._market_pool_cache = [("MOCK", np.zeros((60, 16), dtype=np.float32))]
+        self.bridge.market_data._market_pool_cache = [("MOCK", np.zeros((60, 16), dtype=np.float32))]
         self.bridge.set_active_model("default", promote_to_root=False)
         self.assertTrue(
-            self.bridge._market_pool_cache is None or len(self.bridge._market_pool_cache) == 0
+            self.bridge.market_data._market_pool_cache is None
+            or len(self.bridge.market_data._market_pool_cache) == 0
         )
 
     def test_normalized_model_detail_metrics(self) -> None:
@@ -293,7 +281,6 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
         self.assertIn("test_metrics", summary)
         te = summary["test_evaluation"]
         tm = summary["test_metrics"]
-        # Both should have aliases populated
         if "test_cov50" in tm:
             self.assertIn("coverage_50pct_band", te)
             self.assertEqual(tm["test_cov50"], te["coverage_50pct_band"])
@@ -307,10 +294,10 @@ class TestHttpModelSwitchingEndpoints(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from http.server import ThreadingHTTPServer
-
-        # Bind to port 0 for an OS-assigned ephemeral port to prevent collisions
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), StockAppRequestHandler)
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_model_switching.db")
+        cls.test_bridge = MLStockBridge(cls.test_db)
+        cls.server = create_server("127.0.0.1", 0, db=cls.test_db, bridge=cls.test_bridge)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -320,6 +307,7 @@ class TestHttpModelSwitchingEndpoints(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
         cls.server.server_close()
+        cls.temp_dir.cleanup()
 
     def test_get_api_models(self) -> None:
         url = f"http://127.0.0.1:{self.port}/api/models"

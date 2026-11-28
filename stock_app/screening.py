@@ -1,0 +1,398 @@
+"""Market screening service for Stock_app.
+
+Manages market-wide screening execution under inference locks,
+out-of-memory fallback, dynamic ranking, and hit prediction reconstruction.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+from stock_app.cones import (
+    build_cone_and_summary,
+    to_iso_timestamp,
+    to_yyyy_mm_dd,
+)
+from stock_app.config import ML_STOCK_DIR
+from stock_app.inference import is_cuda_oom
+
+if str(ML_STOCK_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_STOCK_DIR))
+
+from src.models.market_query import MarketQueryPatchTST  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+
+class ScreeningService:
+    """Executes MarketScreener passes and reconstructs saved screening runs and cones."""
+
+    def __init__(
+        self,
+        registry: Any,
+        market_data: Any,
+        inference_engine: Any,
+    ) -> None:
+        self.registry = registry
+        self.market_data = market_data
+        self.inference_engine = inference_engine
+
+    def screen_row_to_prediction_payload(
+        self,
+        row: Dict[str, Any],
+        milestones: List[int],
+        quantiles: List[float],
+        screen_category: str,
+        model_type: str,
+        lookback: int,
+        horizon_unit: str = "d",
+    ) -> Dict[str, Any]:
+        """Reconstructs full probability cone and summary from a MarketScreener result row."""
+        anchor_date = to_yyyy_mm_dd(row["last_date"])
+        anchor_close = float(row["last_close"])
+        anchor_ts = (
+            to_iso_timestamp(row["last_date"]) if horizon_unit != "d" else None
+        )
+        is_legacy = milestones == [1, 2] and "ret_1d_50" not in row
+
+        q_round = [round(float(q), 2) for q in quantiles]
+        pred_mat = np.zeros((len(milestones), len(quantiles)), dtype=np.float64)
+
+        def _interp_quantile(q: float, v10: float, v50: float, v90: float) -> float:
+            min_spread = 0.002
+            if v90 - v10 < min_spread:
+                v10 = min(v10, v50 - min_spread / 2)
+                v90 = max(v90, v50 + min_spread / 2)
+            if v50 < v10:
+                v50 = 0.5 * (v10 + v90)
+            if v50 > v90:
+                v50 = 0.5 * (v10 + v90)
+
+            if q <= 0.10:
+                return v10 - (v50 - v10) * ((0.10 - q) / 0.40)
+            elif q <= 0.50:
+                return v10 + (v50 - v10) * ((q - 0.10) / 0.40)
+            elif q <= 0.90:
+                return v50 + (v90 - v50) * ((q - 0.50) / 0.40)
+            else:
+                return v90 + (v90 - v50) * ((q - 0.90) / 0.40)
+
+        if is_legacy:
+            r1_50 = float(row.get("day1_ret_50") or 0.0)
+            c2_10 = float(row.get("cum2d_ret_10") or 0.0)
+            c2_50 = float(row.get("cum2d_ret_50") or 0.0)
+            c2_90 = float(row.get("cum2d_ret_90") or 0.0)
+            half_sp = 0.5 * (c2_90 - c2_10)
+            if half_sp <= 0.001:
+                half_sp = max(0.5 * abs(float(row.get("volatility_spread") or 0.0)), 0.005)
+            r1_10 = float(row.get("day1_ret_10", r1_50 - half_sp * 0.6))
+            r1_90 = float(row.get("day1_ret_90", r1_50 + half_sp * 0.6))
+            for q_i, q_val in enumerate(q_round):
+                pred_mat[0, q_i] = _interp_quantile(q_val, r1_10, r1_50, r1_90)
+                pred_mat[1, q_i] = _interp_quantile(q_val, c2_10, c2_50, c2_90)
+        else:
+            for h_i, m in enumerate(milestones):
+                r10 = float(row.get(f"ret_{m}d_10") or row.get(f"ret_{m}h_10") or 0.0)
+                r50 = float(row.get(f"ret_{m}d_50") or row.get(f"ret_{m}h_50") or 0.0)
+                r90 = float(row.get(f"ret_{m}d_90") or row.get(f"ret_{m}h_90") or 0.0)
+                if r10 == 0.0 and r90 == 0.0:
+                    if m == 1 and "day1_ret_50" in row and row.get("day1_ret_50") is not None:
+                        r50 = float(row.get("day1_ret_50") or 0.0)
+                        r10 = float(row.get("day1_ret_10") or (r50 - 0.01))
+                        r90 = float(row.get("day1_ret_90") or (r50 + 0.01))
+                    elif m == 2 and "cum2d_ret_50" in row and row.get("cum2d_ret_50") is not None:
+                        r50 = float(row.get("cum2d_ret_50") or 0.0)
+                        r10 = float(row.get("cum2d_ret_10") or (r50 - 0.01))
+                        r90 = float(row.get("cum2d_ret_90") or (r50 + 0.01))
+
+                r25 = row.get(f"ret_{m}d_25") or row.get(f"ret_{m}h_25")
+                r75 = row.get(f"ret_{m}d_75") or row.get(f"ret_{m}h_75")
+                r05 = row.get(f"ret_{m}d_05") or row.get(f"ret_{m}h_05")
+                r95 = row.get(f"ret_{m}d_95") or row.get(f"ret_{m}h_95")
+
+                for q_i, q_val in enumerate(q_round):
+                    if q_val == 0.10:
+                        pred_mat[h_i, q_i] = r10
+                    elif q_val == 0.50:
+                        pred_mat[h_i, q_i] = r50
+                    elif q_val == 0.90:
+                        pred_mat[h_i, q_i] = r90
+                    elif q_val == 0.25 and r25 is not None:
+                        pred_mat[h_i, q_i] = float(r25)
+                    elif q_val == 0.75 and r75 is not None:
+                        pred_mat[h_i, q_i] = float(r75)
+                    elif q_val == 0.05 and r05 is not None:
+                        pred_mat[h_i, q_i] = float(r05)
+                    elif q_val == 0.95 and r95 is not None:
+                        pred_mat[h_i, q_i] = float(r95)
+                    else:
+                        pred_mat[h_i, q_i] = _interp_quantile(q_val, r10, r50, r90)
+
+        try:
+            cone, summary = build_cone_and_summary(
+                anchor_date=anchor_date,
+                anchor_close=anchor_close,
+                milestones=milestones,
+                quantiles=quantiles,
+                pred_cum_returns=pred_mat,
+                horizon_unit=horizon_unit,
+                anchor_timestamp=anchor_ts,
+            )
+        except TypeError:
+            cone, summary = build_cone_and_summary(
+                anchor_date=anchor_date,
+                anchor_close=anchor_close,
+                milestones=milestones,
+                quantiles=quantiles,
+                pred_cum_returns=pred_mat,
+            )
+
+        return {
+            "ticker": str(row["ticker"]).upper().strip(),
+            "name": str(row.get("name") or row["ticker"]),
+            "sector": str(row.get("sector") or "Equities"),
+            "universe": str(row.get("universe") or "custom"),
+            "is_index": bool(row.get("is_index", False)),
+            "anchor_date": anchor_date,
+            "anchor_close": anchor_close,
+            "screen_category": screen_category,
+            "model_type": model_type,
+            "lookback": lookback,
+            "milestones": milestones,
+            "quantiles": quantiles,
+            "cone": cone,
+            "summary": summary,
+        }
+
+    def run_market_screening(
+        self,
+        db: Any,
+        universe: str = "all",
+        top_n: int = 10,
+        min_price: float = 5.0,
+        interval: str = "1d",
+        batch_size: int = 128,
+        refresh_data: bool = False,
+        save_all_screened: bool = False,
+        model_run: Optional[str] = None,
+        active_run_id: str = "default",
+    ) -> Dict[str, Any]:
+        """Executes MarketScreener under thread-safe locks and saves results to DB."""
+        t0 = time.time()
+        screener, used_path, used_run_id = self.inference_engine.resolve_screener_and_run_id(
+            model_run, active_run_id=active_run_id
+        )
+        u_clean = universe.lower().strip() or "all"
+        top_n = max(1, min(100, int(top_n)))
+        min_price = max(0.0, float(min_price))
+
+        tickers = screener.resolve_tickers(u_clean)
+        if not tickers:
+            raise ValueError(f"No tickers resolved for universe '{u_clean}'.")
+
+        if refresh_data:
+            self.market_data.loader.fetch_multiple(
+                tickers=tickers, interval=interval, force_refresh=False
+            )
+            self.market_data.invalidate_caches()
+
+        with self.inference_engine.inference_lock:
+            try:
+                df_results = screener.screen(
+                    tickers=tickers,
+                    interval=interval,
+                    batch_size=int(batch_size),
+                    min_price=min_price,
+                )
+            except Exception as exc:
+                if is_cuda_oom(exc) and screener.device.type != "cpu":
+                    self.inference_engine.switch_to_cpu_on_oom()
+                    screener.device = self.inference_engine.device
+                    screener.model.to(self.inference_engine.device)
+                    df_results = screener.screen(
+                        tickers=tickers,
+                        interval=interval,
+                        batch_size=int(batch_size),
+                        min_price=min_price,
+                    )
+                else:
+                    raise
+
+        if df_results.empty:
+            raise ValueError(
+                f"Screening produced no valid records for universe '{u_clean}'."
+            )
+
+        milestones = [int(m) for m in screener.hp.get("milestones", [1, 2])]
+        quantiles = [float(q) for q in screener.quantiles]
+        has_20d = 20 in milestones
+        has_3d = 3 in milestones
+        has_5d = 5 in milestones
+
+        stocks_df = df_results[~df_results["is_index"]].copy()
+        idx_df = df_results[df_results["is_index"]].copy()
+
+        # Dynamically pick primary directional sort column
+        if "cum2d_ret_50" in stocks_df.columns:
+            primary_sort_col = "cum2d_ret_50"
+        else:
+            ret_cols = [c for c in stocks_df.columns if re.match(r"^ret_\d+[dh]_50$", c)]
+            if ret_cols:
+                primary_sort_col = ret_cols[0]
+            elif "day1_ret_50" in stocks_df.columns:
+                primary_sort_col = "day1_ret_50"
+            else:
+                num_cols = stocks_df.select_dtypes(include=[np.number]).columns
+                primary_sort_col = num_cols[0] if len(num_cols) > 0 else stocks_df.columns[0]
+
+        if not stocks_df.empty and primary_sort_col in stocks_df.columns:
+            top_bull_df = stocks_df.sort_values(by=primary_sort_col, ascending=False).head(top_n)
+            top_bear_df = stocks_df.sort_values(by=primary_sort_col, ascending=True).head(top_n)
+        else:
+            top_bull_df = stocks_df.head(top_n)
+            top_bear_df = stocks_df.head(top_n)
+
+        if not stocks_df.empty and "volatility_spread" in stocks_df.columns:
+            top_vol_df = stocks_df.sort_values(by="volatility_spread", ascending=False).head(top_n)
+        else:
+            top_vol_df = stocks_df.head(top_n)
+
+        benchmark_order = [
+            "^GSPC", "^DJI", "^IXIC", "^NDX", "^RUT", "^FTSE",
+            "^GDAXI", "^FCHI", "^STOXX50E", "^N225", "^KS11", "^KS200", "^VIX",
+        ]
+        if not idx_df.empty:
+            idx_df = idx_df.assign(
+                _order=idx_df["ticker"].apply(
+                    lambda s: benchmark_order.index(s) if s in benchmark_order else 99
+                )
+            ).sort_values(by="_order").drop(columns=["_order"])
+
+        def clean_records(sub_df: pd.DataFrame) -> List[Dict[str, Any]]:
+            if sub_df.empty:
+                return []
+            recs = sub_df.to_dict(orient="records")
+            cleaned_recs: List[Dict[str, Any]] = []
+            for r in recs:
+                c_r: Dict[str, Any] = {}
+                for k, v in r.items():
+                    if isinstance(v, (np.floating, float)):
+                        c_r[k] = round(float(v), 6) if not np.isnan(v) else 0.0
+                    elif isinstance(v, (np.integer, int)):
+                        c_r[k] = int(v)
+                    elif isinstance(v, (np.bool_, bool)):
+                        c_r[k] = bool(v)
+                    else:
+                        c_r[k] = v
+
+                if has_3d and "ret_3d_50" in c_r:
+                    c_r["cum3d_ret_50"] = c_r.get("ret_3d_50")
+                    c_r["cum3d_ret_10"] = c_r.get("ret_3d_10")
+                    c_r["cum3d_ret_90"] = c_r.get("ret_3d_90")
+                    c_r["price_3d_50"] = c_r.get("price_3d_50")
+                if has_5d and "ret_5d_50" in c_r:
+                    c_r["cum5d_ret_50"] = c_r.get("ret_5d_50")
+                    c_r["cum5d_ret_10"] = c_r.get("ret_5d_10")
+                    c_r["cum5d_ret_90"] = c_r.get("ret_5d_90")
+                    c_r["price_5d_50"] = c_r.get("price_5d_50")
+
+                if not has_20d:
+                    c_r["cum20d_ret_50"] = None
+                    c_r["price_20d_10"] = None
+                    c_r["price_20d_50"] = None
+                    c_r["price_20d_90"] = None
+
+                cleaned_recs.append(c_r)
+            return cleaned_recs
+
+        bull_list = clean_records(top_bull_df)
+        bear_list = clean_records(top_bear_df)
+        vol_list = clean_records(top_vol_df)
+        idx_list = clean_records(idx_df)
+
+        is_mq = (
+            MarketQueryPatchTST is not None
+            and isinstance(screener.model, MarketQueryPatchTST)
+        )
+        model_type = "market_query" if is_mq else "patchtst"
+        lookback = int(screener.lookback)
+        horizon_unit = "h" if interval == "1h" else "d"
+
+        hit_map: Dict[str, Dict[str, Any]] = {}
+        category_tags: Dict[str, List[str]] = {}
+
+        def register_hits(rows: List[Dict[str, Any]], cat_label: str) -> None:
+            for r in rows:
+                sym = str(r["ticker"]).upper().strip()
+                category_tags.setdefault(sym, [])
+                if cat_label not in category_tags[sym]:
+                    category_tags[sym].append(cat_label)
+                if sym not in hit_map:
+                    hit_map[sym] = r
+
+        register_hits(bull_list, "bullish")
+        register_hits(bear_list, "bearish")
+        register_hits(vol_list, "volatility")
+        register_hits(idx_list, "index")
+
+        if save_all_screened:
+            register_hits(clean_records(stocks_df), "screened")
+
+        hit_predictions: List[Dict[str, Any]] = []
+        for sym, r in hit_map.items():
+            cat_str = ",".join(category_tags.get(sym, ["screen"]))
+            hit_predictions.append(
+                self.screen_row_to_prediction_payload(
+                    row=r,
+                    milestones=milestones,
+                    quantiles=quantiles,
+                    screen_category=cat_str,
+                    model_type=model_type,
+                    lookback=lookback,
+                    horizon_unit=horizon_unit,
+                )
+            )
+
+        duration = round(time.time() - t0, 3)
+        results_payload = {
+            "top_bullish": bull_list,
+            "top_bearish": bear_list,
+            "top_volatility": vol_list,
+            "indexes": idx_list,
+            "milestones": milestones,
+            "quantiles": quantiles,
+        }
+
+        save_kwargs = dict(
+            universe=u_clean,
+            top_n=top_n,
+            min_price=min_price,
+            interval=interval,
+            total_candidates=len(tickers),
+            total_screened=len(df_results),
+            checkpoint_path=str(used_path),
+            duration_sec=duration,
+            results_payload=results_payload,
+            hit_predictions=hit_predictions,
+            run_id=used_run_id,
+        )
+
+        try:
+            saved_run = db.save_screening_run(
+                **save_kwargs,
+                resolution=interval,
+                horizon_unit=horizon_unit,
+            )
+        except TypeError:
+            saved_run = db.save_screening_run(**save_kwargs)
+
+        return saved_run

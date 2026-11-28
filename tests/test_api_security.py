@@ -12,10 +12,10 @@ Verifies:
 from __future__ import annotations
 
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Dict
@@ -30,7 +30,9 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from app import StockAppRequestHandler, bridge, db
+from stock_app.bridge import MLStockBridge
+from stock_app.db import StockAppDatabase
+from stock_app.server import StockAppRequestHandler, create_server
 
 
 class TestApiSecurityAndValidation(unittest.TestCase):
@@ -38,7 +40,11 @@ class TestApiSecurityAndValidation(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), StockAppRequestHandler)
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = Path(cls.temp_dir.name) / "test_api_sec.db"
+        cls.db = StockAppDatabase(cls.db_path)
+        cls.bridge = MLStockBridge(cls.db)
+        cls.server = create_server("127.0.0.1", 0, db=cls.db, bridge=cls.bridge)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -48,6 +54,7 @@ class TestApiSecurityAndValidation(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
         cls.server.server_close()
+        cls.temp_dir.cleanup()
 
     def _make_request(
         self,
@@ -143,7 +150,6 @@ class TestApiSecurityAndValidation(unittest.TestCase):
         self.assertIn("not found", data["error"])
 
     def test_unknown_run_id_in_predict_no_misattribution(self) -> None:
-        # Attempt prediction with non-existent model run
         fake_run = "fake_model_run_injection_attempt"
         status, data = self._make_request(
             "/api/predict",
@@ -154,12 +160,11 @@ class TestApiSecurityAndValidation(unittest.TestCase):
         self.assertFalse(data["ok"])
 
         # Check DB to ensure no prediction was saved under the fake run_id
-        saved_preds = db.get_prediction_history(model_run=fake_run)
+        saved_preds = self.db.get_prediction_history(model_run=fake_run)
         self.assertEqual(len(saved_preds), 0)
 
     # 4. CSRF Origin / Host Header Validation Tests
     def test_csrf_external_origin_rejected(self) -> None:
-        # POST with external Origin should be rejected with 403 Forbidden
         headers = {"Origin": "http://evil.com"}
         status, data = self._make_request(
             "/api/models/select",
@@ -183,7 +188,6 @@ class TestApiSecurityAndValidation(unittest.TestCase):
         self.assertIn("CSRF check failed", data["error"])
 
     def test_csrf_matching_origin_allowed(self) -> None:
-        # POST with matching Origin header should succeed
         headers = {"Origin": f"http://127.0.0.1:{self.port}"}
         status, data = self._make_request(
             "/api/models/select",
@@ -195,7 +199,6 @@ class TestApiSecurityAndValidation(unittest.TestCase):
         self.assertTrue(data["ok"])
 
     def test_csrf_loopback_localhost_allowed(self) -> None:
-        # POST with localhost Origin against 127.0.0.1 host should succeed
         headers = {"Origin": f"http://localhost:{self.port}"}
         status, data = self._make_request(
             "/api/models/select",
@@ -208,13 +211,15 @@ class TestApiSecurityAndValidation(unittest.TestCase):
 
     # 5. Model Switching Cache Invalidation
     def test_market_pool_cache_invalidation_on_model_switch(self) -> None:
-        # Seed the cache with a dummy element
-        bridge._market_pool_cache = [("DUMMY", np.ones((60, 16), dtype=np.float32))]
-        self.assertIsNotNone(bridge._market_pool_cache)
+        self.bridge.market_data._market_pool_cache = [("DUMMY", np.ones((60, 16), dtype=np.float32))]
+        self.assertIsNotNone(self.bridge.market_data._market_pool_cache)
 
         # Switch active model
-        bridge.set_active_model("default")
-        self.assertTrue(bridge._market_pool_cache is None or len(bridge._market_pool_cache) == 0)
+        self.bridge.set_active_model("default")
+        self.assertTrue(
+            self.bridge.market_data._market_pool_cache is None
+            or len(self.bridge.market_data._market_pool_cache) == 0
+        )
 
     # 6. Quantile Non-zero Band Width Test
     def test_screen_row_to_prediction_payload_no_zero_width_bands(self) -> None:
@@ -233,7 +238,7 @@ class TestApiSecurityAndValidation(unittest.TestCase):
         }
         milestones = [1, 2]
         quantiles = [0.1, 0.25, 0.5, 0.75, 0.9]
-        payload = bridge._screen_row_to_prediction_payload(
+        payload = self.bridge.screening.screen_row_to_prediction_payload(
             row=dummy_row,
             milestones=milestones,
             quantiles=quantiles,

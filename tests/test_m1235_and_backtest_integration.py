@@ -25,11 +25,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-from app import StockAppRequestHandler, bridge, db
-from cone_utils import build_cone_and_summary, enrich_prediction_with_realized
-from config import CHAMPION_RUN_ID, DESIGNATED_BEST_CHECKPOINTS
-from database import StockAppDatabase
-from ml_bridge import MLStockBridge
+from stock_app.bridge import MLStockBridge
+from stock_app.config import CHAMPION_RUN_ID, DESIGNATED_BEST_CHECKPOINTS
+from stock_app.cones import build_cone_and_summary, enrich_prediction_with_realized
+from stock_app.db import StockAppDatabase
+from stock_app.inference import install_safe_meta_embedder_guard, is_cuda_oom
+from stock_app.server import StockAppRequestHandler, create_server
 from src.features import (
     CROSS_SECTIONAL_FEATURE_COLUMNS,
     FEATURE_COLUMNS,
@@ -47,7 +48,6 @@ class TestConeUtils3dMilestones(unittest.TestCase):
     def test_build_cone_and_summary_m1235(self) -> None:
         milestones = [1, 2, 3, 5]
         quantiles = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
-        # Cumulative returns for 1d, 2d, 3d, 5d
         pred_rets = np.array(
             [
                 [-0.02, -0.01, -0.005, 0.008, 0.015, 0.025, 0.035],  # 1d
@@ -89,7 +89,7 @@ class TestConeUtils3dMilestones(unittest.TestCase):
         self.assertAlmostEqual(summary["cum5d_ret_50"], 0.030, places=4)
         self.assertAlmostEqual(summary["price_5d_50"], 150.0 * math.exp(0.030), places=4)
 
-        # 20d milestone is absent in m1235 -> must safely be None, not 0.0 or garbage
+        # 20d milestone is absent in m1235 -> must safely be None
         self.assertIsNone(summary["cum20d_ret_50"])
         self.assertIsNone(summary["price_20d_50"])
         self.assertIsNone(summary["volatility_spread_20d"])
@@ -123,11 +123,8 @@ class TestConeUtils3dMilestones(unittest.TestCase):
             pred_cum_returns=pred_rets,
         )
 
-        # 3d is absent in m12520 -> must be None
         self.assertIsNone(summary["cum3d_ret_50"])
         self.assertIsNone(summary["price_3d_50"])
-
-        # 20d is present
         self.assertAlmostEqual(summary["cum20d_ret_50"], 0.065, places=4)
         self.assertAlmostEqual(summary["price_20d_50"], 150.0 * math.exp(0.065), places=4)
 
@@ -178,13 +175,12 @@ class TestConeUtils3dMilestones(unittest.TestCase):
         ms = enriched["cone"]["milestones"]
         self.assertEqual(len(ms), 4)
 
-        # Horizon 3 is at index 3 in closes (156.0)
         m3 = ms[2]
         self.assertEqual(m3["horizon_days"], 3)
         self.assertTrue(m3["is_realized"])
         self.assertEqual(m3["actual_close"], 156.0)
-        self.assertTrue(m3["in_80_band"])  # 151.0 <= 156.0 <= 159.0
-        self.assertTrue(m3["direction_correct"])  # predicted up, went up
+        self.assertTrue(m3["in_80_band"])
+        self.assertTrue(m3["direction_correct"])
 
 
 class TestCrossSectionalFeaturesPipeline(unittest.TestCase):
@@ -192,7 +188,13 @@ class TestCrossSectionalFeaturesPipeline(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bridge = bridge
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_cs.db")
+        cls.bridge = MLStockBridge(cls.test_db)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temp_dir.cleanup()
 
     def test_feature_columns_definition(self) -> None:
         self.assertEqual(len(FEATURE_COLUMNS), 20)
@@ -205,7 +207,7 @@ class TestCrossSectionalFeaturesPipeline(unittest.TestCase):
 
     def test_load_market_pool_cross_sectional_non_zero(self) -> None:
         fe = FeatureExtractor(feature_cols=FEATURE_COLUMNS)
-        pool = self.bridge._load_market_pool_as_of(
+        pool = self.bridge.market_data.load_market_pool_as_of(
             target_ticker="AAPL",
             lookback=60,
             fe=fe,
@@ -216,13 +218,10 @@ class TestCrossSectionalFeaturesPipeline(unittest.TestCase):
         ticker, arr = pool[0]
         self.assertEqual(arr.shape, (60, 20))
 
-        # Check cross-sectional columns (last 4 columns: indices 16, 17, 18, 19)
         cs_slice = arr[:, 16:]
         non_zero_elements = np.count_nonzero(cs_slice)
-        # Almost all entries in cross-sectional columns across 60 rows must be non-zero
         self.assertGreater(non_zero_elements, 100, "Cross-sectional features should not be zeroed out")
 
-        # Specific columns check
         excess_1d = arr[:, 16]
         return_rank_1d = arr[:, 18]
         self.assertFalse(np.all(excess_1d == 0.0), "excess_return_1d should not be all zeros")
@@ -234,7 +233,13 @@ class TestDesignatedBestCheckpointsAndDiscovery(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bridge = bridge
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_disc.db")
+        cls.bridge = MLStockBridge(cls.test_db)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temp_dir.cleanup()
 
     def test_designated_checkpoints_config_mapping(self) -> None:
         self.assertEqual(CHAMPION_RUN_ID, "2026-11-10_17-03-05_15y_20feat_m1235_ic_e65")
@@ -254,7 +259,6 @@ class TestDesignatedBestCheckpointsAndDiscovery(unittest.TestCase):
 
         model_ids = {m["run_id"]: m for m in models}
 
-        # Verify champion is discovered and recognized
         self.assertIn(CHAMPION_RUN_ID, model_ids)
         champ = model_ids[CHAMPION_RUN_ID]
         self.assertTrue(champ["exists"])
@@ -265,20 +269,17 @@ class TestDesignatedBestCheckpointsAndDiscovery(unittest.TestCase):
         self.assertIsNotNone(champ.get("backtest"))
         self.assertTrue(champ["has_test_predictions"])
 
-        # Verify broad context model
         broad_id = "2026-11-14_13-58-28_15y_20feat_m1235_broad_ic"
         self.assertIn(broad_id, model_ids)
         broad = model_ids[broad_id]
         self.assertEqual(broad["market_context_size"], 256)
         self.assertTrue(broad["has_extrapolation"])
 
-        # Verify deep 8L model
         deep_id = "2026-11-12_02-07-55_15y_20feat_m1235_deep_ic"
         self.assertIn(deep_id, model_ids)
         deep = model_ids[deep_id]
         self.assertEqual(deep["num_layers"], 8)
 
-        # Verify m12520 model
         headsync_id = "2026-11-05_19-13-29_15y_20feat_headsync_ic_60ep"
         self.assertIn(headsync_id, model_ids)
         headsync = model_ids[headsync_id]
@@ -289,7 +290,6 @@ class TestDesignatedBestCheckpointsAndDiscovery(unittest.TestCase):
         self.assertTrue(detail["ok"])
         self.assertEqual(detail["run_id"], CHAMPION_RUN_ID)
 
-        # test_predictions_summary inspection
         self.assertTrue(detail["has_test_predictions"])
         npz_summary = detail["test_predictions_summary"]
         self.assertIsNotNone(npz_summary)
@@ -301,7 +301,6 @@ class TestDesignatedBestCheckpointsAndDiscovery(unittest.TestCase):
         self.assertEqual(npz_summary["preds_shape"], [8064, 4, 7])
         self.assertEqual(npz_summary["targets_shape"], [8064, 4])
 
-        # test_evaluation per_horizon & backtest
         te = detail["summary"].get("test_evaluation", {})
         self.assertIn("per_horizon", te)
         self.assertIn("3d", te["per_horizon"])
@@ -330,19 +329,16 @@ class TestCUDAOutOfMemoryGracefulFallback(unittest.TestCase):
     """Verifies that MLStockBridge catches CUDA OOM and seamlessly falls back to CPU."""
 
     def test_oom_resilience_helper(self) -> None:
-        from ml_bridge import _is_cuda_oom
-
         oom_exc = torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 MiB")
-        self.assertTrue(_is_cuda_oom(oom_exc))
+        self.assertTrue(is_cuda_oom(oom_exc))
 
         gen_exc = RuntimeError("CUDA out of memory on device 0")
-        self.assertTrue(_is_cuda_oom(gen_exc))
+        self.assertTrue(is_cuda_oom(gen_exc))
 
         other_exc = ValueError("Some other error")
-        self.assertFalse(_is_cuda_oom(other_exc))
+        self.assertFalse(is_cuda_oom(other_exc))
 
     def test_safe_meta_embedder_guard_clamps_oov_indices(self) -> None:
-        from ml_bridge import _install_safe_meta_embedder_guard
         from src.metadata import StockMetadataEmbedder
 
         emb = StockMetadataEmbedder(
@@ -359,9 +355,8 @@ class TestCUDAOutOfMemoryGracefulFallback(unittest.TestCase):
             "universe_embed.weight": torch.zeros(9, 8),
             "is_index_embed.weight": torch.zeros(2, 4),
         }
-        _install_safe_meta_embedder_guard(emb, hp=fake_hp, state_dict=fake_sd)
+        install_safe_meta_embedder_guard(emb, hp=fake_hp, state_dict=fake_sd)
 
-        # Pass extreme out-of-bounds and negative indices that previously crashed CUDA ScatterGatherKernel
         t_idx = torch.tensor([[0, 1121, 1150, 9999, -1]], dtype=torch.long)
         s_idx = torch.tensor([[0, 1, 13, 99, -2]], dtype=torch.long)
         u_idx = torch.tensor([[0, 1, 8, 15, -1]], dtype=torch.long)
@@ -377,9 +372,10 @@ class TestLiveHttpEndpoints(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from http.server import ThreadingHTTPServer
-
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), StockAppRequestHandler)
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_live_http.db")
+        cls.test_bridge = MLStockBridge(cls.test_db)
+        cls.server = create_server("127.0.0.1", 0, db=cls.test_db, bridge=cls.test_bridge)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -389,6 +385,7 @@ class TestLiveHttpEndpoints(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
         cls.server.server_close()
+        cls.temp_dir.cleanup()
 
     def test_http_get_models_includes_champion(self) -> None:
         url = f"http://127.0.0.1:{self.port}/api/models"
@@ -433,7 +430,7 @@ class TestLiveHttpEndpoints(unittest.TestCase):
 
         self.assertTrue(data["ok"])
         pred = data["prediction"]
-        self.addCleanup(db.delete_prediction, pred["id"])
+        self.addCleanup(self.server.db.delete_prediction, pred["id"])
         self.assertEqual(pred["ticker"], "MSFT")
         self.assertEqual(pred["milestones"], [1, 2, 3, 5])
 
@@ -452,7 +449,7 @@ class TestLiveHttpEndpoints(unittest.TestCase):
             data = json.loads(resp.read().decode("utf-8"))
 
         self.assertTrue(data["ok"])
-        self.addCleanup(db.delete_screening_run, data["screening_run"]["id"])
+        self.addCleanup(self.server.db.delete_screening_run, data["screening_run"]["id"])
         screen_res = data["screening_run"]["results"]
         self.assertEqual(screen_res["milestones"], [1, 2, 3, 5])
 

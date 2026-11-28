@@ -1,12 +1,14 @@
-"""Comprehensive automated tests for cone_utils.py.
+"""Comprehensive automated tests for cone_utils and stock_app.cones.
 
-Tests Issue 2 and Issue 8 fixes:
+Tests:
 1. Safe handling of legacy 3-quantile predictions in enrich_prediction_with_realized without KeyError.
 2. Safe handling of None/NaN quantile values without TypeError.
 3. Quantile crossing / inversion rearrangement and non-negative spreads in build_cone_and_summary.
 4. Proper synthesis of 7 quantiles from 3-quantile model outputs.
 5. Index collision guarding in resolve_quantile_indices for custom quantiles.
 6. Milestone indexing safety when milestones do not start with 1 or have arbitrary orders.
+7. Support for T+0 milestones ([0, 1, 2, 3, 5]) without duplicate interpolation.
+8. Support for hourly resolution (horizon_unit='h') and timestamp matching.
 """
 
 from __future__ import annotations
@@ -26,11 +28,13 @@ if str(APP_ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 
-from cone_utils import (
+from stock_app.cones import (
     _check_in_band,
     build_cone_and_summary,
     enrich_prediction_with_realized,
+    format_horizon_key,
     resolve_quantile_indices,
+    to_iso_timestamp,
     to_yyyy_mm_dd,
 )
 
@@ -65,10 +69,8 @@ class TestResolveQuantileIndices(unittest.TestCase):
 
     def test_guard_against_collisions_custom_quantiles(self) -> None:
         # Case 1: Custom quantiles [0.05, 0.50, 0.95]
-        # In legacy code, q10 would fallback to 0 (colliding with q05) and q90 to 2 (colliding with q95).
         q_idx = resolve_quantile_indices([0.05, 0.50, 0.95])
         assigned_indices = [idx for idx in q_idx.values() if idx is not None]
-        # Every assigned index must be distinct
         self.assertEqual(len(assigned_indices), len(set(assigned_indices)))
         self.assertEqual(q_idx["q05"], 0)
         self.assertEqual(q_idx["q50"], 1)
@@ -102,9 +104,7 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
     def setUp(self) -> None:
         self.anchor_date = "2026-01-05"
         self.anchor_close = 100.0
-        # 10 business days starting from 2026-01-01
         dates = pd.bdate_range("2026-01-01", periods=10)
-        # Anchor is at index 2 (2026-01-05)
         closes = [98.0, 99.0, 100.0, 101.5, 103.0, 104.5, 106.0, 107.0, 108.0, 109.0]
         self.df = pd.DataFrame(
             {
@@ -118,11 +118,6 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
         )
 
     def test_legacy_3_quantile_prediction_no_keyerror(self) -> None:
-        """Legacy 3-quantile predictions only have q10, q50, q90.
-
-        Ensure no KeyError is raised when accessing missing q25, q75, q05, q95,
-        and band flags evaluate safely (in_50_band is None, in_80_band is bool).
-        """
         legacy_pred: Dict[str, Any] = {
             "anchor_date": self.anchor_date,
             "anchor_close": self.anchor_close,
@@ -153,14 +148,12 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
         m1 = milestones[0]
         self.assertTrue(m1["is_realized"])
         self.assertEqual(m1["actual_close"], 101.5)
-        # in_50_band and in_90_band must be None because q25/q75 and q05/q95 bounds are missing
         self.assertIsNone(m1["in_50_band"])
         self.assertIsNone(m1["in_90_band"])
-        # in_80_band should be evaluated (98.0 <= 101.5 <= 104.0 -> True)
         self.assertIs(m1["in_80_band"], True)
         self.assertIs(m1["direction_correct"], True)
 
-        # Day 2 milestone (actual_close is 103.0)
+        # Day 2 milestone
         m2 = milestones[1]
         self.assertTrue(m2["is_realized"])
         self.assertEqual(m2["actual_close"], 103.0)
@@ -169,7 +162,6 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
         self.assertIs(m2["in_80_band"], True)
 
     def test_prediction_with_none_values_no_typeerror(self) -> None:
-        """Explicit None values in returns or prices must not raise TypeError."""
         none_pred: Dict[str, Any] = {
             "anchor_date": self.anchor_date,
             "anchor_close": self.anchor_close,
@@ -202,14 +194,10 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
 
         enriched = enrich_prediction_with_realized(none_pred, self.df)
         m1 = enriched["cone"]["milestones"][0]
-        # in_50_band had q25=None -> must safely be None without TypeError '<='
         self.assertIsNone(m1["in_50_band"])
-        # in_90_band had q05=None, q95=None -> must safely be None
         self.assertIsNone(m1["in_90_band"])
-        # in_80_band has both bounds present (98.0 and 107.0) -> True
         self.assertIs(m1["in_80_band"], True)
 
-        # Daily cone interpolation must succeed without TypeError float(None)
         daily_cone = enriched["cone"]["daily_cone"]
         self.assertGreater(len(daily_cone), 0)
         for pt in daily_cone:
@@ -220,9 +208,7 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
                 self.assertIsInstance(pt["prices"][k], float)
 
     def test_enrich_with_none_or_nan_actual_close(self) -> None:
-        """When actual close is non-finite or unrealized, band flags must safely be None."""
         df_inf = self.df.copy()
-        # Set index 3 Close to infinity (non-finite)
         df_inf.loc[df_inf.index[3], "Close"] = float("inf")
 
         pred = {
@@ -252,7 +238,7 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
                         },
                     },
                     {
-                        "horizon_days": 50,  # Far future horizon, unrealized
+                        "horizon_days": 50,
                         "prices": {"q10": 95.0, "q50": 105.0, "q90": 115.0},
                         "returns": {"q10": -0.05, "q50": 0.05, "q90": 0.15},
                     },
@@ -262,13 +248,11 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
 
         enriched = enrich_prediction_with_realized(pred, df_inf)
         m1 = enriched["cone"]["milestones"][0]
-        # Step 1 was non-finite inf -> actual_close safely None, bands safely None
         self.assertIsNone(m1["actual_close"])
         self.assertIsNone(m1["in_50_band"])
         self.assertIsNone(m1["in_80_band"])
         self.assertIsNone(m1["in_90_band"])
 
-        # Step 50 is unrealized -> actual_close None, bands None
         m2 = enriched["cone"]["milestones"][1]
         self.assertFalse(m2["is_realized"])
         self.assertIsNone(m2["actual_close"])
@@ -277,7 +261,6 @@ class TestEnrichPredictionWithRealized(unittest.TestCase):
         self.assertIsNone(m2["in_90_band"])
 
     def test_check_in_band_helper(self) -> None:
-        """Verify _check_in_band returns None when any bound or act is None/NaN."""
         self.assertIsNone(_check_in_band(None, 100.0, 110.0))
         self.assertIsNone(_check_in_band(90.0, None, 110.0))
         self.assertIsNone(_check_in_band(90.0, 100.0, None))
@@ -298,10 +281,8 @@ class TestBuildConeAndSummary(unittest.TestCase):
         self.anchor_close = 100.0
 
     def test_quantile_crossing_inversion_handled_7_quantiles(self) -> None:
-        """Inverted/crossed returns must be sorted monotonically to ensure non-negative spreads."""
         milestones = [1, 2]
         quantiles = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
-        # Intentionally completely inverted returns (descending instead of ascending)
         pred_rets = np.array(
             [
                 [0.08, 0.05, 0.02, 0.00, -0.01, -0.04, -0.07],
@@ -321,28 +302,23 @@ class TestBuildConeAndSummary(unittest.TestCase):
         for entry in cone["milestones"]:
             r = entry["returns"]
             p = entry["prices"]
-            # Verify strict non-decreasing order
             q_order = ["q05", "q10", "q25", "q50", "q75", "q90", "q95"]
             for i in range(len(q_order) - 1):
                 self.assertLessEqual(r[q_order[i]], r[q_order[i + 1]])
                 self.assertLessEqual(p[q_order[i]], p[q_order[i + 1]])
 
-            # Spreads must all be non-negative
             self.assertGreaterEqual(entry["spread_50"], 0.0)
             self.assertGreaterEqual(entry["spread_80"], 0.0)
             self.assertGreaterEqual(entry["spread_90"], 0.0)
             self.assertLessEqual(entry["spread_50"], entry["spread_80"])
             self.assertLessEqual(entry["spread_80"], entry["spread_90"])
 
-        # Summary check
         self.assertGreaterEqual(summary["volatility_spread_2d"], 0.0)
         self.assertGreater(summary["skew_2d"], 0.0)
 
     def test_3_quantile_checkpoint_synthesis(self) -> None:
-        """3-quantile predictions [q10, q50, q90] must synthesize proper non-negative 7-quantile bands."""
         milestones = [1, 2, 5, 20]
         quantiles = [0.10, 0.50, 0.90]
-        # Standard monotonic 3-quantile returns
         pred_rets = np.array(
             [
                 [-0.02, 0.005, 0.03],
@@ -366,12 +342,10 @@ class TestBuildConeAndSummary(unittest.TestCase):
             r = entry["returns"]
             p = entry["prices"]
             q_order = ["q05", "q10", "q25", "q50", "q75", "q90", "q95"]
-            # All 7 quantiles must exist
             for q_k in q_order:
                 self.assertIn(q_k, r)
                 self.assertIn(q_k, p)
 
-            # Strict monotonicity and proper spacing
             for i in range(len(q_order) - 1):
                 self.assertLessEqual(r[q_order[i]], r[q_order[i + 1]])
                 self.assertLessEqual(p[q_order[i]], p[q_order[i + 1]])
@@ -382,15 +356,13 @@ class TestBuildConeAndSummary(unittest.TestCase):
             self.assertLessEqual(entry["spread_50"], entry["spread_80"])
             self.assertLessEqual(entry["spread_80"], entry["spread_90"])
 
-        # JSON serialization without NaN
         dumped_cone = json.dumps(cone, allow_nan=False)
         dumped_summary = json.dumps(summary, allow_nan=False)
         self.assertNotIn("NaN", dumped_cone)
         self.assertNotIn("NaN", dumped_summary)
 
     def test_milestone_indexing_safety(self) -> None:
-        """When milestones do not start with 1, do not blindly assign milestone 0 to day 1."""
-        # Case A: Milestones [5, 10, 20] (no day 1, no day 2)
+        # Case A: Milestones [5, 10, 20]
         milestones = [5, 10, 20]
         quantiles = [0.10, 0.50, 0.90]
         pred_rets = np.array(
@@ -410,17 +382,15 @@ class TestBuildConeAndSummary(unittest.TestCase):
             pred_cum_returns=pred_rets,
         )
 
-        # day1 and cum2d must be None because they were not forecast
         self.assertIsNone(summary["day1_ret_50"])
         self.assertIsNone(summary["day1_price_50"])
         self.assertIsNone(summary["cum2d_ret_50"])
         self.assertIsNone(summary["price_2d_50"])
         self.assertIsNone(summary["volatility_spread_2d"])
-        # cum5d and cum20d must be correctly populated
         self.assertEqual(summary["cum5d_ret_50"], 0.02)
         self.assertEqual(summary["cum20d_ret_50"], 0.05)
 
-        # Case B: Milestones [2, 1, 5] (non-ascending order, 1 is not index 0)
+        # Case B: Milestones [2, 1, 5]
         milestones_perm = [2, 1, 5]
         pred_rets_perm = np.array(
             [
@@ -439,10 +409,182 @@ class TestBuildConeAndSummary(unittest.TestCase):
             pred_cum_returns=pred_rets_perm,
         )
 
-        # day1_ret_50 must be from 1d (0.008), NOT from milestone 0 (0.015)
         self.assertAlmostEqual(summary_b["day1_ret_50"], 0.008, places=4)
-        # cum2d_ret_50 must be from 2d (0.015)
         self.assertAlmostEqual(summary_b["cum2d_ret_50"], 0.015, places=4)
+
+
+class TestHourlyAndT0ConeSupport(unittest.TestCase):
+    """Test suite for T+0 intraday milestones and hourly resolution support in cones.py."""
+
+    def setUp(self) -> None:
+        self.anchor_date = "2026-03-02"
+        self.anchor_close = 150.0
+
+    def test_build_cone_and_summary_t0_milestone(self) -> None:
+        milestones = [0, 1, 2, 3, 5]
+        quantiles = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
+        pred_rets = np.array(
+            [
+                [-0.005, -0.003, -0.001, 0.002, 0.005, 0.008, 0.012],  # T+0 (anchor day close)
+                [-0.015, -0.010, -0.005, 0.008, 0.015, 0.025, 0.035],  # 1d
+                [-0.025, -0.018, -0.009, 0.015, 0.028, 0.042, 0.058],  # 2d
+                [-0.035, -0.025, -0.012, 0.022, 0.038, 0.055, 0.075],  # 3d
+                [-0.050, -0.035, -0.018, 0.030, 0.050, 0.075, 0.100],  # 5d
+            ],
+            dtype=np.float64,
+        )
+
+        cone, summary = build_cone_and_summary(
+            anchor_date=self.anchor_date,
+            anchor_close=self.anchor_close,
+            milestones=milestones,
+            quantiles=quantiles,
+            pred_cum_returns=pred_rets,
+            horizon_unit="d",
+        )
+
+        self.assertEqual(len(cone["milestones"]), 5)
+        m0 = cone["milestones"][0]
+        self.assertEqual(m0["step"], 0)
+        self.assertEqual(m0["horizon_days"], 0)
+        self.assertEqual(m0["horizon_key"], "0d")
+        self.assertAlmostEqual(m0["returns"]["q50"], 0.002, places=4)
+        self.assertAlmostEqual(m0["prices"]["q50"], 150.0 * math.exp(0.002), places=4)
+
+        # Horizons map in summary
+        self.assertIn("0d", summary["horizons"])
+        self.assertIn("1d", summary["horizons"])
+        self.assertEqual(summary["horizons"]["0d"]["horizon_key"], "0d")
+        self.assertAlmostEqual(summary["horizons"]["0d"]["ret_50"], 0.002, places=4)
+
+    def test_enrich_prediction_with_t0_milestone_no_duplicate_interpolation(self) -> None:
+        """Ensures keyframes_steps does not prepend duplicate step 0 when 0 is already in milestones."""
+        dates = pd.bdate_range("2026-03-02", periods=7)
+        closes = [150.0, 151.0, 153.0, 155.0, 157.0, 159.0, 161.0]
+        df = pd.DataFrame(
+            {
+                "Open": [c - 0.5 for c in closes],
+                "High": [c + 1.0 for c in closes],
+                "Low": [c - 1.0 for c in closes],
+                "Close": closes,
+                "Volume": [100000] * len(closes),
+            },
+            index=dates,
+        )
+
+        pred = {
+            "anchor_date": "2026-03-02",
+            "anchor_close": 150.0,
+            "horizon_unit": "d",
+            "cone": {
+                "horizon_unit": "d",
+                "milestones": [
+                    {
+                        "step": 0,
+                        "horizon_days": 0,
+                        "horizon_key": "0d",
+                        "prices": {"q10": 149.0, "q50": 150.5, "q90": 152.0},
+                        "returns": {"q10": -0.006, "q50": 0.003, "q90": 0.013},
+                    },
+                    {
+                        "step": 1,
+                        "horizon_days": 1,
+                        "horizon_key": "1d",
+                        "prices": {"q10": 148.0, "q50": 151.5, "q90": 154.0},
+                        "returns": {"q10": -0.013, "q50": 0.010, "q90": 0.026},
+                    },
+                ],
+            },
+        }
+
+        enriched = enrich_prediction_with_realized(pred, df)
+        self.assertTrue(enriched["realized"]["has_data"])
+        ms = enriched["cone"]["milestones"]
+        self.assertEqual(len(ms), 2)
+        m0 = ms[0]
+        self.assertEqual(m0["step"], 0)
+        self.assertTrue(m0["is_realized"])
+        self.assertEqual(m0["actual_close"], 150.0)
+
+    def test_build_cone_and_summary_hourly_horizon(self) -> None:
+        milestones = [1, 2, 4, 8]
+        quantiles = [0.10, 0.50, 0.90]
+        pred_rets = np.array(
+            [
+                [-0.005, 0.002, 0.008],  # 1h
+                [-0.008, 0.004, 0.014],  # 2h
+                [-0.012, 0.007, 0.022],  # 4h
+                [-0.018, 0.012, 0.035],  # 8h
+            ],
+            dtype=np.float64,
+        )
+
+        anchor_ts = "2026-03-02T10:30:00"
+        cone, summary = build_cone_and_summary(
+            anchor_date="2026-03-02",
+            anchor_close=100.0,
+            milestones=milestones,
+            quantiles=quantiles,
+            pred_cum_returns=pred_rets,
+            horizon_unit="h",
+            anchor_timestamp=anchor_ts,
+        )
+
+        self.assertEqual(cone["horizon_unit"], "h")
+        self.assertEqual(cone["anchor_timestamp"], anchor_ts)
+        self.assertEqual(summary["horizon_unit"], "h")
+
+        # Flat daily keys should be None for hourly forecasts
+        self.assertIsNone(summary.get("day1_ret_50"))
+        self.assertIsNone(summary.get("cum2d_ret_50"))
+
+        # Hourly horizons dictionary should be populated
+        self.assertIn("1h", summary["horizons"])
+        self.assertIn("2h", summary["horizons"])
+        self.assertIn("4h", summary["horizons"])
+        self.assertIn("8h", summary["horizons"])
+        self.assertAlmostEqual(summary["horizons"]["1h"]["ret_50"], 0.002, places=4)
+
+    def test_enrich_prediction_hourly_timestamp_matching(self) -> None:
+        timestamps = pd.date_range("2026-03-02 09:30:00", periods=6, freq="h")
+        closes = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+        df = pd.DataFrame(
+            {
+                "Open": [c - 0.2 for c in closes],
+                "High": [c + 0.5 for c in closes],
+                "Low": [c - 0.5 for c in closes],
+                "Close": closes,
+                "Volume": [5000] * len(closes),
+            },
+            index=timestamps,
+        )
+
+        pred = {
+            "anchor_date": "2026-03-02",
+            "anchor_timestamp": "2026-03-02T10:30:00",
+            "anchor_close": 101.0,
+            "horizon_unit": "h",
+            "cone": {
+                "horizon_unit": "h",
+                "anchor_timestamp": "2026-03-02T10:30:00",
+                "milestones": [
+                    {
+                        "step": 1,
+                        "horizon_days": 1,
+                        "horizon_key": "1h",
+                        "horizon_unit": "h",
+                        "prices": {"q10": 100.0, "q50": 102.0, "q90": 104.0},
+                        "returns": {"q10": -0.01, "q50": 0.01, "q90": 0.03},
+                    }
+                ],
+            },
+        }
+
+        enriched = enrich_prediction_with_realized(pred, df, lightweight=False)
+        self.assertTrue(enriched["realized"]["has_data"])
+        daily_cone = enriched["cone"]["daily_cone"]
+        self.assertGreater(len(daily_cone), 0)
+        self.assertIn("timestamp", daily_cone[0])
 
 
 if __name__ == "__main__":

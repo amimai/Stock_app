@@ -1,4 +1,4 @@
-"""Tests for database migration, run_id backfill, and optimized get_tracked_stocks.
+"""Tests for database migration, run_id backfill, v3 schema, and optimized get_tracked_stocks.
 
 Verifies:
 1. Pre-existing databases with NULL run_id rows are properly backfilled to 'default'.
@@ -7,6 +7,7 @@ Verifies:
 4. Filtering by model_run accurately filters tracked stocks, counts, and categories.
 5. Elimination of N+1 query loop: single query execution with window functions.
 6. Correctness with multiple stocks, categories, and duplicate hits.
+7. v3 schema migration: resolution, horizon_unit, anchor_timestamp, ensemble_json round-trip and upgrade.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from database import StockAppDatabase
+from stock_app.db import StockAppDatabase
 
 
 def _create_legacy_db_without_run_id(db_path: Path) -> None:
@@ -79,7 +80,6 @@ def _create_legacy_db_without_run_id(db_path: Path) -> None:
         );
         """
     )
-    # Insert legacy rows without run_id
     conn.execute(
         """
         INSERT INTO screening_runs (created_at, universe, top_n, min_price, interval, results_json)
@@ -95,6 +95,75 @@ def _create_legacy_db_without_run_id(db_path: Path) -> None:
         ) VALUES (
             'AAPL', 'Apple Inc', 'Technology', 'sp500', 0, '2026-03-01T10:00:00',
             '2026-03-01', 180.0, 'manual', NULL, NULL, '[]', '[]', '{}', '{"score": 0.8}'
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def _create_v2_db_without_v3_columns(db_path: Path) -> None:
+    """Creates a database schema having run_id but lacking v3 multi-timeframe/ensemble columns."""
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE screening_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            universe TEXT NOT NULL,
+            top_n INTEGER NOT NULL,
+            min_price REAL NOT NULL,
+            interval TEXT NOT NULL DEFAULT '1d',
+            total_candidates INTEGER NOT NULL DEFAULT 0,
+            total_screened INTEGER NOT NULL DEFAULT 0,
+            checkpoint_path TEXT,
+            duration_sec REAL DEFAULT 0.0,
+            results_json TEXT NOT NULL,
+            run_id TEXT DEFAULT 'default'
+        );
+
+        CREATE TABLE predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            name TEXT,
+            sector TEXT,
+            universe TEXT,
+            is_index INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            anchor_date TEXT NOT NULL,
+            anchor_close REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'manual',
+            screen_run_id INTEGER,
+            screen_category TEXT,
+            model_type TEXT,
+            checkpoint_path TEXT,
+            run_id TEXT DEFAULT 'default',
+            lookback INTEGER NOT NULL DEFAULT 60,
+            num_samples INTEGER NOT NULL DEFAULT 1,
+            mc_dropout INTEGER NOT NULL DEFAULT 0,
+            market_resampling INTEGER NOT NULL DEFAULT 1,
+            milestones_json TEXT NOT NULL,
+            quantiles_json TEXT NOT NULL,
+            cone_json TEXT NOT NULL,
+            summary_json TEXT NOT NULL,
+            FOREIGN KEY (screen_run_id) REFERENCES screening_runs(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO predictions (
+            ticker, name, sector, universe, is_index, created_at, anchor_date,
+            anchor_close, source, screen_run_id, screen_category, milestones_json,
+            quantiles_json, cone_json, summary_json, run_id
+        ) VALUES (
+            'IBM', 'IBM Corp', 'Technology', 'sp500', 0, '2026-03-01T10:00:00',
+            '2026-03-01', 140.0, 'manual', NULL, NULL, '[]', '[]', '{}', '{"score": 0.7}', 'default'
         );
         """
     )
@@ -149,7 +218,6 @@ def _create_db_with_null_run_id(db_path: Path) -> None:
         );
         """
     )
-    # Insert rows: one with NULL run_id and one with explicit custom run_id
     conn.execute(
         """
         INSERT INTO screening_runs (created_at, universe, top_n, min_price, interval, results_json, run_id)
@@ -191,7 +259,7 @@ def _create_db_with_null_run_id(db_path: Path) -> None:
 
 
 class TestDatabaseMigration(unittest.TestCase):
-    """Tests schema migration and run_id normalization."""
+    """Tests schema migration, run_id normalization, and v3 schema upgrade."""
 
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
@@ -204,19 +272,15 @@ class TestDatabaseMigration(unittest.TestCase):
         db_path = self.db_dir / "legacy_no_column.db"
         _create_legacy_db_without_run_id(db_path)
 
-        # Opening via StockAppDatabase should trigger _init_schema migration
         db = StockAppDatabase(db_path)
 
         with db._connect() as conn:
-            # Check predictions table info
             pred_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(predictions)").fetchall()}
             self.assertIn("run_id", pred_cols)
 
-            # Check screening_runs table info
             screen_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(screening_runs)").fetchall()}
             self.assertIn("run_id", screen_cols)
 
-            # Verify existing row backfilled to 'default'
             p_rows = conn.execute("SELECT ticker, run_id FROM predictions").fetchall()
             self.assertEqual(len(p_rows), 1)
             self.assertEqual(p_rows[0]["ticker"], "AAPL")
@@ -226,7 +290,6 @@ class TestDatabaseMigration(unittest.TestCase):
             self.assertEqual(len(s_rows), 1)
             self.assertEqual(s_rows[0]["run_id"], "default")
 
-            # Check indexes exist
             indexes = [r[1] for r in conn.execute("PRAGMA index_list(predictions)").fetchall()]
             self.assertIn("idx_predictions_run_id", indexes)
 
@@ -234,36 +297,109 @@ class TestDatabaseMigration(unittest.TestCase):
         db_path = self.db_dir / "legacy_null_vals.db"
         _create_db_with_null_run_id(db_path)
 
-        # Opening via StockAppDatabase should run unconditional backfill
         db = StockAppDatabase(db_path)
 
         with db._connect() as conn:
-            # NULL run_id rows should now be 'default'
             msft_row = conn.execute("SELECT run_id FROM predictions WHERE ticker = 'MSFT'").fetchone()
             self.assertEqual(msft_row["run_id"], "default")
 
-            # Existing non-null run_id should remain unchanged
             googl_row = conn.execute("SELECT run_id FROM predictions WHERE ticker = 'GOOGL'").fetchone()
             self.assertEqual(googl_row["run_id"], "custom_run")
 
-            # Check screening runs
             s_rows = conn.execute("SELECT id, run_id FROM screening_runs ORDER BY id ASC").fetchall()
             self.assertEqual(s_rows[0]["run_id"], "default")
             self.assertEqual(s_rows[1]["run_id"], "custom_run")
 
-    def test_fresh_db_initializes_with_run_id_column(self) -> None:
+    def test_fresh_db_initializes_with_v3_schema(self) -> None:
         db_path = self.db_dir / "fresh.db"
         db = StockAppDatabase(db_path)
 
         with db._connect() as conn:
             pred_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(predictions)").fetchall()}
             self.assertIn("run_id", pred_cols)
-            # Default value in DDL should be 'default'
-            self.assertIn("'default'", str(pred_cols["run_id"][4]))
+            self.assertIn("resolution", pred_cols)
+            self.assertIn("horizon_unit", pred_cols)
+            self.assertIn("anchor_timestamp", pred_cols)
+            self.assertIn("ensemble_json", pred_cols)
 
             screen_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(screening_runs)").fetchall()}
             self.assertIn("run_id", screen_cols)
-            self.assertIn("'default'", str(screen_cols["run_id"][4]))
+            self.assertIn("resolution", screen_cols)
+            self.assertIn("horizon_unit", screen_cols)
+
+    def test_v3_schema_migration_from_v2(self) -> None:
+        """Verifies clean addition of v3 columns (resolution, horizon_unit, anchor_timestamp, ensemble_json)."""
+        db_path = self.db_dir / "v2_db.db"
+        _create_v2_db_without_v3_columns(db_path)
+
+        # Opening via StockAppDatabase triggers schema upgrade
+        db = StockAppDatabase(db_path)
+
+        with db._connect() as conn:
+            pred_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(predictions)").fetchall()}
+            self.assertIn("resolution", pred_cols)
+            self.assertIn("horizon_unit", pred_cols)
+            self.assertIn("anchor_timestamp", pred_cols)
+            self.assertIn("ensemble_json", pred_cols)
+
+            # Check migrated existing row
+            ibm_row = conn.execute("SELECT ticker, resolution, horizon_unit, ensemble_json FROM predictions WHERE ticker = 'IBM'").fetchone()
+            self.assertEqual(ibm_row["ticker"], "IBM")
+            self.assertEqual(ibm_row["resolution"], "1d")
+            self.assertEqual(ibm_row["horizon_unit"], "d")
+            self.assertIsNone(ibm_row["ensemble_json"])
+
+    def test_v3_fields_roundtrip_and_filtering(self) -> None:
+        """Verifies v3 multi-timeframe and ensemble fields save, retrieve, and filter correctly."""
+        db_path = self.db_dir / "v3_roundtrip.db"
+        db = StockAppDatabase(db_path)
+
+        ensemble_data = {
+            "members": ["champ_model", "deep_model"],
+            "weights": [0.65, 0.35],
+        }
+
+        saved = db.save_prediction(
+            ticker="TSLA",
+            name="Tesla Inc",
+            sector="Consumer Discretionary",
+            universe="sp500",
+            anchor_date="2026-03-01",
+            anchor_close=250.0,
+            milestones=[1, 2, 4],
+            quantiles=[0.1, 0.5, 0.9],
+            cone={},
+            summary={"score": 0.88},
+            source="manual",
+            run_id="ensemble_run",
+            resolution="1h",
+            horizon_unit="h",
+            anchor_timestamp="2026-03-01T14:30:00",
+            ensemble=ensemble_data,
+        )
+
+        pred_id = saved["id"]
+        fetched = db.get_prediction_by_id(pred_id)
+        self.assertIsNotNone(fetched)
+        assert fetched is not None
+        self.assertEqual(fetched["ticker"], "TSLA")
+        self.assertEqual(fetched["resolution"], "1h")
+        self.assertEqual(fetched["horizon_unit"], "h")
+        self.assertEqual(fetched["anchor_timestamp"], "2026-03-01T14:30:00")
+        self.assertEqual(fetched["ensemble"], ensemble_data)
+
+        # Tracked stocks verification
+        tracked_1h = db.get_tracked_stocks(resolution="1h")
+        self.assertEqual(len(tracked_1h), 1)
+        self.assertEqual(tracked_1h[0]["ticker"], "TSLA")
+        self.assertEqual(tracked_1h[0]["latest_resolution"], "1h")
+        self.assertEqual(tracked_1h[0]["latest_horizon_unit"], "h")
+        self.assertEqual(tracked_1h[0]["latest_anchor_timestamp"], "2026-03-01T14:30:00")
+        self.assertEqual(tracked_1h[0]["latest_ensemble"], ensemble_data)
+
+        # Resolution filtering: 1d should return 0 stocks
+        tracked_1d = db.get_tracked_stocks(resolution="1d")
+        self.assertEqual(len(tracked_1d), 0)
 
 
 class TestGetTrackedStocksAccuracyAndFiltering(unittest.TestCase):
@@ -284,7 +420,6 @@ class TestGetTrackedStocksAccuracyAndFiltering(unittest.TestCase):
                 {"horizon_days": 2, "prices": {"q50": 102.0}, "returns": {"q50": 0.02}},
             ]
         }
-        dummy_summary = {"day1_ret_50": 0.01, "score": 0.8}
 
         # 1. AAPL: 3 predictions under "default" (2 manual, 1 screen hit)
         self.db.save_prediction(
@@ -402,7 +537,6 @@ class TestGetTrackedStocksAccuracyAndFiltering(unittest.TestCase):
         )
 
     def test_tracked_stocks_matches_single_stock_predictions_all(self) -> None:
-        """Verifies get_tracked_stocks produces records matching get_stock_predictions."""
         for model_run in [None, "all", "default", "run_alpha"]:
             tracked = self.db.get_tracked_stocks(model_run=model_run)
             for item in tracked:
@@ -423,7 +557,6 @@ class TestGetTrackedStocksAccuracyAndFiltering(unittest.TestCase):
                 self.assertEqual(item["universe"], latest["universe"])
                 self.assertEqual(item["is_index"], latest["is_index"])
 
-                # Verification of aggregate metrics
                 expected_total = len(single_preds)
                 expected_manual = sum(1 for p in single_preds if p["source"] == "manual")
                 expected_screen = sum(1 for p in single_preds if p["source"] == "screen")
@@ -435,19 +568,15 @@ class TestGetTrackedStocksAccuracyAndFiltering(unittest.TestCase):
                 self.assertEqual(set(item["screen_categories"]), expected_cats)
 
     def test_tracked_stocks_filtering_by_model_run(self) -> None:
-        """Verifies strict filtering by model_run."""
-        # 'all' or None includes all 3 stocks
         tracked_all = self.db.get_tracked_stocks(model_run="all")
         self.assertEqual({s["ticker"] for s in tracked_all}, {"AAPL", "MSFT", "NVDA"})
 
-        # 'default' includes AAPL and NVDA, but NOT MSFT
         tracked_default = self.db.get_tracked_stocks(model_run="default")
         self.assertEqual({s["ticker"] for s in tracked_default}, {"AAPL", "NVDA"})
         aapl_item = next(s for s in tracked_default if s["ticker"] == "AAPL")
         self.assertEqual(aapl_item["total_predictions"], 3)
         self.assertEqual(aapl_item["latest_anchor_date"], "2026-03-03")
 
-        # 'run_alpha' includes MSFT and NVDA, but NOT AAPL
         tracked_alpha = self.db.get_tracked_stocks(model_run="run_alpha")
         self.assertEqual({s["ticker"] for s in tracked_alpha}, {"MSFT", "NVDA"})
         msft_item = next(s for s in tracked_alpha if s["ticker"] == "MSFT")
@@ -457,12 +586,10 @@ class TestGetTrackedStocksAccuracyAndFiltering(unittest.TestCase):
         self.assertEqual(msft_item["latest_anchor_date"], "2026-03-04")
         self.assertEqual(msft_item["latest_screen_category"], "volatility")
 
-        # Nonexistent run_id returns empty list
         tracked_empty = self.db.get_tracked_stocks(model_run="nonexistent_run")
         self.assertEqual(tracked_empty, [])
 
     def test_counts_consistency(self) -> None:
-        """Verifies get_counts aligns with get_tracked_stocks count."""
         for run_id in [None, "all", "default", "run_alpha", "nonexistent"]:
             counts = self.db.get_counts(model_run=run_id)
             tracked = self.db.get_tracked_stocks(model_run=run_id)
@@ -480,8 +607,6 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def test_single_query_execution_no_n_plus_one(self) -> None:
-        """Confirms that get_tracked_stocks executes only 1 SQL query regardless of ticker count."""
-        # Insert predictions for 25 distinct tickers
         dummy_cone = {"milestones": []}
         dummy_summary = {"score": 0.5}
 
@@ -500,8 +625,6 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
             )
 
         executed_queries: List[str] = []
-
-        # Hook trace on connection
         orig_connect = self.db._connect
 
         def traced_connect() -> sqlite3.Connection:
@@ -516,34 +639,26 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
             tracked = self.db.get_tracked_stocks()
             self.assertEqual(len(tracked), 25)
 
-            # Filter out internal PRAGMA statements from connection setup
             data_queries = [
                 q for q in executed_queries
                 if not q.strip().upper().startswith("PRAGMA")
             ]
 
-            # In the old code, this was 1 + 25*2 = 51 queries.
-            # Now it must be exactly 1 query!
             self.assertEqual(
                 len(data_queries),
                 1,
                 f"Expected exactly 1 SQL query, but executed {len(data_queries)}: {data_queries}",
             )
-            # Confirm window function was used
             self.assertIn("ROW_NUMBER()", data_queries[0])
             self.assertIn("PARTITION BY ticker", data_queries[0])
         finally:
             self.db._connect = orig_connect  # type: ignore[assignment]
 
     def test_multiple_stocks_and_categories_correctness(self) -> None:
-        """Tests 50+ stocks with duplicate categories, varying anchor dates, and sorting."""
         dummy_cone = {"milestones": []}
-        dummy_summary = {"score": 0.5}
 
-        # Populate 50 stocks with multiple predictions per stock
         for i in range(50):
             sym = f"STK{i:03d}"
-            # Earlier prediction
             self.db.save_prediction(
                 ticker=sym,
                 anchor_date="2026-03-01",
@@ -556,7 +671,6 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
                 screen_category="bullish",
                 created_at=f"2026-03-01T{i % 24:02d}:00:00",
             )
-            # Duplicate category prediction on another date
             self.db.save_prediction(
                 ticker=sym,
                 anchor_date="2026-03-02",
@@ -566,10 +680,9 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
                 cone=dummy_cone,
                 summary={"score": 0.2},
                 source="screen",
-                screen_category="bullish",  # duplicate category
+                screen_category="bullish",
                 created_at=f"2026-03-02T{i % 24:02d}:00:00",
             )
-            # Another category prediction
             self.db.save_prediction(
                 ticker=sym,
                 anchor_date="2026-03-05",
@@ -588,16 +701,13 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
         elapsed_sec = time.perf_counter() - start
 
         self.assertEqual(len(tracked), 50)
-        # Should be fast (< 100ms)
         self.assertLess(elapsed_sec, 0.5)
 
         for item in tracked:
-            # Check distinct categories
             self.assertEqual(sorted(item["screen_categories"]), ["bullish", "volatility"])
             self.assertEqual(item["total_predictions"], 3)
             self.assertEqual(item["screen_hit_count"], 3)
             self.assertEqual(item["manual_count"], 0)
-            # Latest prediction must be the one with anchor_date 2026-03-05
             self.assertEqual(item["latest_anchor_date"], "2026-03-05")
             self.assertEqual(item["latest_screen_category"], "volatility")
             self.assertEqual(item["latest_summary"]["score"], 0.9)

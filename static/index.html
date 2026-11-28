@@ -566,8 +566,8 @@
             <label for="detailNumSamples" class="form-label-inline">Samples:</label>
             <select id="detailNumSamples" class="input-select">
               <option value="1">1 (Fast)</option>
-              <option value="5">5 Ensemble</option>
-              <option value="15">15 Ensemble</option>
+              <option value="5">5 Passes (Resampled)</option>
+              <option value="15">15 Passes (Resampled)</option>
             </select>
             <label class="checkbox-inline" title="Enable Monte Carlo Dropout">
               <input type="checkbox" id="detailMcDropout" /> MC Dropout
@@ -787,11 +787,11 @@
             </div>
           </div>
           <div class="form-group">
-            <label>Ensemble Samples</label>
+            <label>Sampling Passes</label>
             <select id="modalPredictSamples" class="input-select full-width">
               <option value="1">1 (Deterministic Single Pass)</option>
-              <option value="5">5 Samples (Context Resampling)</option>
-              <option value="15">15 Samples (Full Uncertainty Cone)</option>
+              <option value="5">5 Passes (Context Resampling)</option>
+              <option value="15">15 Passes (Full Uncertainty Cone)</option>
             </select>
           </div>
           <div class="form-group checkbox-group">
@@ -817,6 +817,6 @@
   <div id="toastContainer" class="toast-container"></div>
 
   <script src="/static/charts.js"></script>
-  <script src="/static/app.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

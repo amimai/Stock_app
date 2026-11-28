@@ -8,66 +8,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
-import math
 from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Dict, List, Optional
 
-import numpy as np
-import pandas as pd
-
-from config import DB_PATH
-from cone_utils import to_yyyy_mm_dd
-
-
-def _sanitize_for_json(obj: Any) -> Any:
-    """Recursively sanitize data before serializing to SQLite JSON columns."""
-    if obj is None:
-        return None
-    if isinstance(obj, bool):
-        return obj
-    if isinstance(obj, int):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, str):
-        return obj
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_for_json(v) for v in obj]
-    if isinstance(obj, np.floating):
-        val = float(obj)
-        return val if math.isfinite(val) else None
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    if isinstance(obj, np.ndarray):
-        return [_sanitize_for_json(v) for v in obj.tolist()]
-    try:
-        if pd.isna(obj):
-            return None
-    except Exception:
-        pass
-    if hasattr(obj, "item") and callable(getattr(obj, "item")):
-        try:
-            return _sanitize_for_json(obj.item())
-        except Exception:
-            pass
-    if hasattr(obj, "tolist") and callable(getattr(obj, "tolist")):
-        try:
-            return _sanitize_for_json(obj.tolist())
-        except Exception:
-            pass
-    return obj
-
-
-def _safe_json_dumps(obj: Any) -> str:
-    """Serializes object to strict JSON with allow_nan=False after sanitization."""
-    sanitized = _sanitize_for_json(obj)
-    return json.dumps(sanitized, ensure_ascii=False, allow_nan=False)
+from stock_app.config import DB_PATH
+from stock_app.cones import to_yyyy_mm_dd
+from stock_app.serialization import safe_json_dumps, sanitize_for_json
 
 
 class StockAppDatabase:
@@ -102,7 +50,11 @@ class StockAppDatabase:
                     checkpoint_path TEXT,
                     duration_sec REAL DEFAULT 0.0,
                     results_json TEXT NOT NULL,
-                    run_id TEXT DEFAULT 'default'
+                    run_id TEXT DEFAULT 'default',
+                    resolution TEXT NOT NULL DEFAULT '1d',
+                    horizon_unit TEXT NOT NULL DEFAULT 'd',
+                    anchor_timestamp TEXT,
+                    ensemble_json TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS predictions (
@@ -129,6 +81,10 @@ class StockAppDatabase:
                     quantiles_json TEXT NOT NULL,
                     cone_json TEXT NOT NULL,
                     summary_json TEXT NOT NULL,
+                    resolution TEXT NOT NULL DEFAULT '1d',
+                    horizon_unit TEXT NOT NULL DEFAULT 'd',
+                    anchor_timestamp TEXT,
+                    ensemble_json TEXT,
                     FOREIGN KEY (screen_run_id) REFERENCES screening_runs(id) ON DELETE CASCADE
                 );
 
@@ -153,21 +109,45 @@ class StockAppDatabase:
                 );
                 """
             )
-            # Automatic schema migration: ensure run_id column exists
+
+            # Idempotent schema migrations for predictions
             pred_cols = [c[1] for c in conn.execute("PRAGMA table_info(predictions)").fetchall()]
             if "run_id" not in pred_cols:
                 conn.execute("ALTER TABLE predictions ADD COLUMN run_id TEXT DEFAULT 'default';")
+            if "resolution" not in pred_cols:
+                conn.execute("ALTER TABLE predictions ADD COLUMN resolution TEXT NOT NULL DEFAULT '1d';")
+            if "horizon_unit" not in pred_cols:
+                conn.execute("ALTER TABLE predictions ADD COLUMN horizon_unit TEXT NOT NULL DEFAULT 'd';")
+            if "anchor_timestamp" not in pred_cols:
+                conn.execute("ALTER TABLE predictions ADD COLUMN anchor_timestamp TEXT;")
+            if "ensemble_json" not in pred_cols:
+                conn.execute("ALTER TABLE predictions ADD COLUMN ensemble_json TEXT;")
 
+            # Idempotent schema migrations for screening_runs
             screen_cols = [c[1] for c in conn.execute("PRAGMA table_info(screening_runs)").fetchall()]
             if "run_id" not in screen_cols:
                 conn.execute("ALTER TABLE screening_runs ADD COLUMN run_id TEXT DEFAULT 'default';")
+            if "resolution" not in screen_cols:
+                conn.execute("ALTER TABLE screening_runs ADD COLUMN resolution TEXT NOT NULL DEFAULT '1d';")
+            if "horizon_unit" not in screen_cols:
+                conn.execute("ALTER TABLE screening_runs ADD COLUMN horizon_unit TEXT NOT NULL DEFAULT 'd';")
+            if "anchor_timestamp" not in screen_cols:
+                conn.execute("ALTER TABLE screening_runs ADD COLUMN anchor_timestamp TEXT;")
+            if "ensemble_json" not in screen_cols:
+                conn.execute("ALTER TABLE screening_runs ADD COLUMN ensemble_json TEXT;")
 
-            # Unconditionally backfill any rows with NULL run_id to 'default'
+            # Unconditionally backfill any NULL columns to defaults
             conn.execute("UPDATE predictions SET run_id = 'default' WHERE run_id IS NULL;")
             conn.execute("UPDATE screening_runs SET run_id = 'default' WHERE run_id IS NULL;")
+            conn.execute("UPDATE predictions SET resolution = '1d' WHERE resolution IS NULL;")
+            conn.execute("UPDATE screening_runs SET resolution = '1d' WHERE resolution IS NULL;")
+            conn.execute("UPDATE predictions SET horizon_unit = 'd' WHERE horizon_unit IS NULL;")
+            conn.execute("UPDATE screening_runs SET horizon_unit = 'd' WHERE horizon_unit IS NULL;")
 
+            # Additional indexes
             conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_run_id ON predictions(run_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_screening_runs_run_id ON screening_runs(run_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_resolution ON predictions(resolution, ticker);")
             conn.commit()
 
     def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -218,6 +198,14 @@ class StockAppDatabase:
                     summary["price_5d_90"] = d5.get("price_90")
                     summary["volatility_spread_5d"] = d5.get("spread_80")
                     summary["skew_5d"] = d5.get("skew")
+
+        ens = None
+        if d.get("ensemble_json"):
+            try:
+                ens = json.loads(d["ensemble_json"])
+            except Exception:
+                ens = None
+
         return {
             "id": d["id"],
             "ticker": d["ticker"],
@@ -242,6 +230,10 @@ class StockAppDatabase:
             "quantiles": json.loads(d["quantiles_json"]),
             "cone": json.loads(d["cone_json"]),
             "summary": summary,
+            "resolution": d.get("resolution") or "1d",
+            "horizon_unit": d.get("horizon_unit") or "d",
+            "anchor_timestamp": d.get("anchor_timestamp"),
+            "ensemble": ens,
         }
 
     def save_prediction(
@@ -268,11 +260,18 @@ class StockAppDatabase:
         mc_dropout: bool = False,
         market_resampling: bool = True,
         created_at: Optional[str] = None,
+        resolution: str = "1d",
+        horizon_unit: str = "d",
+        anchor_timestamp: Optional[str] = None,
+        ensemble: Optional[Dict[str, Any] | List[Any]] = None,
     ) -> Dict[str, Any]:
         """Inserts a prediction record and returns the stored dict."""
         ticker_clean = ticker.upper().strip()
         now_iso = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
         run_identifier = run_id or "default"
+        res = resolution or "1d"
+        hunit = horizon_unit or "d"
+        ensemble_json_str = safe_json_dumps(ensemble) if ensemble is not None else None
 
         with self._lock, self._connect() as conn:
             cur = conn.execute(
@@ -283,8 +282,9 @@ class StockAppDatabase:
                     source, screen_run_id, screen_category,
                     model_type, checkpoint_path, run_id, lookback,
                     num_samples, mc_dropout, market_resampling,
-                    milestones_json, quantiles_json, cone_json, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    milestones_json, quantiles_json, cone_json, summary_json,
+                    resolution, horizon_unit, anchor_timestamp, ensemble_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ticker_clean,
@@ -305,10 +305,14 @@ class StockAppDatabase:
                     int(num_samples),
                     1 if mc_dropout else 0,
                     1 if market_resampling else 0,
-                    _safe_json_dumps(milestones),
-                    _safe_json_dumps(quantiles),
-                    _safe_json_dumps(cone),
-                    _safe_json_dumps(summary),
+                    safe_json_dumps(milestones),
+                    safe_json_dumps(quantiles),
+                    safe_json_dumps(cone),
+                    safe_json_dumps(summary),
+                    res,
+                    hunit,
+                    anchor_timestamp,
+                    ensemble_json_str,
                 ),
             )
             pred_id = cur.lastrowid
@@ -332,10 +336,17 @@ class StockAppDatabase:
         results_payload: Dict[str, Any],
         hit_predictions: List[Dict[str, Any]],
         run_id: Optional[str] = None,
+        resolution: Optional[str] = None,
+        horizon_unit: str = "d",
+        anchor_timestamp: Optional[str] = None,
+        ensemble: Optional[Dict[str, Any] | List[Any]] = None,
     ) -> Dict[str, Any]:
         """Saves a screening run and stores prediction records for its hits."""
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         run_identifier = run_id or "default"
+        res = resolution or interval or "1d"
+        hunit = horizon_unit or "d"
+        ensemble_json_str = safe_json_dumps(ensemble) if ensemble is not None else None
 
         with self._lock, self._connect() as conn:
             cur = conn.execute(
@@ -343,8 +354,9 @@ class StockAppDatabase:
                 INSERT INTO screening_runs (
                     created_at, universe, top_n, min_price, interval,
                     total_candidates, total_screened, checkpoint_path, run_id,
-                    duration_sec, results_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    duration_sec, results_json, resolution, horizon_unit,
+                    anchor_timestamp, ensemble_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     now_iso,
@@ -357,13 +369,23 @@ class StockAppDatabase:
                     checkpoint_path,
                     run_identifier,
                     round(float(duration_sec), 3),
-                    _safe_json_dumps(results_payload),
+                    safe_json_dumps(results_payload),
+                    res,
+                    hunit,
+                    anchor_timestamp,
+                    ensemble_json_str,
                 ),
             )
             screening_db_id = cur.lastrowid
 
             # Insert associated screen-hit predictions in the same transaction
             for hp in hit_predictions:
+                hp_res = hp.get("resolution") or res
+                hp_hunit = hp.get("horizon_unit") or hunit
+                hp_ts = hp.get("anchor_timestamp") or anchor_timestamp
+                hp_ens = hp.get("ensemble") if "ensemble" in hp else ensemble
+                hp_ens_json = safe_json_dumps(hp_ens) if hp_ens is not None else None
+
                 conn.execute(
                     """
                     INSERT INTO predictions (
@@ -372,8 +394,9 @@ class StockAppDatabase:
                         source, screen_run_id, screen_category,
                         model_type, checkpoint_path, run_id, lookback,
                         num_samples, mc_dropout, market_resampling,
-                        milestones_json, quantiles_json, cone_json, summary_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        milestones_json, quantiles_json, cone_json, summary_json,
+                        resolution, horizon_unit, anchor_timestamp, ensemble_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         hp["ticker"].upper().strip(),
@@ -394,10 +417,14 @@ class StockAppDatabase:
                         1,
                         0,
                         0,
-                        _safe_json_dumps(hp["milestones"]),
-                        _safe_json_dumps(hp["quantiles"]),
-                        _safe_json_dumps(hp["cone"]),
-                        _safe_json_dumps(hp["summary"]),
+                        safe_json_dumps(hp["milestones"]),
+                        safe_json_dumps(hp["quantiles"]),
+                        safe_json_dumps(hp["cone"]),
+                        safe_json_dumps(hp["summary"]),
+                        hp_res,
+                        hp_hunit,
+                        hp_ts,
+                        hp_ens_json,
                     ),
                 )
 
@@ -405,17 +432,29 @@ class StockAppDatabase:
             return self.get_screening_run(screening_db_id)  # type: ignore
 
     def get_stock_predictions(
-        self, ticker: str, limit: int = 200, model_run: Optional[str] = None
+        self,
+        ticker: str,
+        limit: int = 200,
+        model_run: Optional[str] = None,
+        resolution: Optional[str] = None,
+        horizon_unit: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Returns all stored predictions (manual + screen hits) for a stock, optionally filtered by model_run."""
+        """Returns all stored predictions (manual + screen hits) for a stock, optionally filtered."""
         ticker_clean = ticker.upper().strip()
         clauses = ["ticker = ?"]
         params: List[Any] = [ticker_clean]
         if model_run and model_run != "all":
             clauses.append("run_id = ?")
             params.append(model_run)
+        if resolution and resolution != "all":
+            clauses.append("resolution = ?")
+            params.append(resolution)
+        if horizon_unit and horizon_unit != "all":
+            clauses.append("horizon_unit = ?")
+            params.append(horizon_unit)
+
         where_sql = f"WHERE {' AND '.join(clauses)}"
-        params.append(limit)
+        params.append(int(limit))
 
         with self._lock, self._connect() as conn:
             rows = conn.execute(
@@ -455,13 +494,25 @@ class StockAppDatabase:
             conn.commit()
             return cur.rowcount > 0
 
-    def get_tracked_stocks(self, model_run: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_tracked_stocks(
+        self,
+        model_run: Optional[str] = None,
+        resolution: Optional[str] = None,
+        horizon_unit: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """Returns a summary list of all stocks that currently have predictions or screen hits."""
         clauses = []
         params: List[Any] = []
         if model_run and model_run != "all":
             clauses.append("run_id = ?")
             params.append(model_run)
+        if resolution and resolution != "all":
+            clauses.append("resolution = ?")
+            params.append(resolution)
+        if horizon_unit and horizon_unit != "all":
+            clauses.append("horizon_unit = ?")
+            params.append(horizon_unit)
+
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         with self._lock, self._connect() as conn:
@@ -529,6 +580,10 @@ class StockAppDatabase:
                         "latest_screen_category": latest_pred["screen_category"],
                         "latest_run_id": latest_pred.get("run_id") or "default",
                         "latest_summary": latest_pred["summary"],
+                        "latest_resolution": latest_pred.get("resolution", "1d"),
+                        "latest_horizon_unit": latest_pred.get("horizon_unit", "d"),
+                        "latest_anchor_timestamp": latest_pred.get("anchor_timestamp"),
+                        "latest_ensemble": latest_pred.get("ensemble"),
                     }
                 )
             return tracked
@@ -539,6 +594,8 @@ class StockAppDatabase:
         source: Optional[str] = None,
         ticker: Optional[str] = None,
         model_run: Optional[str] = None,
+        resolution: Optional[str] = None,
+        horizon_unit: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Returns history of specific prediction calls (and/or screen hit predictions)."""
         clauses = []
@@ -552,6 +609,12 @@ class StockAppDatabase:
         if model_run and model_run != "all":
             clauses.append("run_id = ?")
             params.append(model_run)
+        if resolution and resolution != "all":
+            clauses.append("resolution = ?")
+            params.append(resolution)
+        if horizon_unit and horizon_unit != "all":
+            clauses.append("horizon_unit = ?")
+            params.append(horizon_unit)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
@@ -569,7 +632,11 @@ class StockAppDatabase:
             return [self._row_to_prediction(r) for r in rows]
 
     def get_screening_history(
-        self, limit: int = 50, model_run: Optional[str] = None
+        self,
+        limit: int = 50,
+        model_run: Optional[str] = None,
+        resolution: Optional[str] = None,
+        horizon_unit: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Returns summary list of all historical screening calls."""
         clauses = []
@@ -577,6 +644,13 @@ class StockAppDatabase:
         if model_run and model_run != "all":
             clauses.append("run_id = ?")
             params.append(model_run)
+        if resolution and resolution != "all":
+            clauses.append("resolution = ?")
+            params.append(resolution)
+        if horizon_unit and horizon_unit != "all":
+            clauses.append("horizon_unit = ?")
+            params.append(horizon_unit)
+
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
 
@@ -586,7 +660,8 @@ class StockAppDatabase:
                 SELECT
                     id, created_at, universe, top_n, min_price, interval,
                     total_candidates, total_screened, checkpoint_path, run_id,
-                    duration_sec, results_json
+                    duration_sec, results_json, resolution, horizon_unit,
+                    anchor_timestamp, ensemble_json
                 FROM screening_runs
                 {where_sql}
                 ORDER BY created_at DESC, id DESC
@@ -603,10 +678,22 @@ class StockAppDatabase:
                 top_bear = res.get("top_bearish", [])
                 top_vol = res.get("top_volatility", [])
                 indexes = res.get("indexes", [])
+
+                ens = None
+                if d.get("ensemble_json"):
+                    try:
+                        ens = json.loads(d["ensemble_json"])
+                    except Exception:
+                        ens = None
+
                 history.append(
                     {
                         **d,
                         "run_id": d.get("run_id") or "default",
+                        "resolution": d.get("resolution") or "1d",
+                        "horizon_unit": d.get("horizon_unit") or "d",
+                        "anchor_timestamp": d.get("anchor_timestamp"),
+                        "ensemble": ens,
                         "milestones": res.get("milestones", [1, 2]),
                         "bullish_count": len(top_bull),
                         "bearish_count": len(top_bear),
@@ -661,18 +748,42 @@ class StockAppDatabase:
                                 item["price_20d_10"] = None
                                 item["price_20d_50"] = None
                                 item["price_20d_90"] = None
+
+            ens = None
+            if d.get("ensemble_json"):
+                try:
+                    ens = json.loads(d["ensemble_json"])
+                except Exception:
+                    ens = None
+
             return {
                 **d,
                 "run_id": d.get("run_id") or "default",
+                "resolution": d.get("resolution") or "1d",
+                "horizon_unit": d.get("horizon_unit") or "d",
+                "anchor_timestamp": d.get("anchor_timestamp"),
+                "ensemble": ens,
                 "results": res,
             }
 
-    def get_counts(self, model_run: Optional[str] = None) -> Dict[str, int]:
+    def get_counts(
+        self,
+        model_run: Optional[str] = None,
+        resolution: Optional[str] = None,
+        horizon_unit: Optional[str] = None,
+    ) -> Dict[str, int]:
         clauses = []
         params: List[Any] = []
         if model_run and model_run != "all":
             clauses.append("run_id = ?")
             params.append(model_run)
+        if resolution and resolution != "all":
+            clauses.append("resolution = ?")
+            params.append(resolution)
+        if horizon_unit and horizon_unit != "all":
+            clauses.append("horizon_unit = ?")
+            params.append(horizon_unit)
+
         where_pred = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         where_screen = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 

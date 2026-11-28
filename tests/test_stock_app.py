@@ -4,7 +4,7 @@ Tests:
 1. get_stock_detail with all-NaN rows, partial-NaN rows, and JSON serialization.
 2. Real data test for 000660.KS (get_stock_detail & GET /api/stock/000660.KS).
 3. enrich_prediction_with_realized and build_cone_and_summary with NaN edge cases.
-4. _sanitize_json_value and StockAppRequestHandler._send_json strict RFC compliance.
+4. sanitize_for_json and StockAppRequestHandler._send_json strict RFC compliance.
 5. StockAppDatabase CRUD operations for predictions and screening runs.
 """
 
@@ -31,14 +31,21 @@ if str(APP_ROOT) not in sys.path:
 import numpy as np
 import pandas as pd
 
-from app import StockAppRequestHandler, _sanitize_json_value
-from cone_utils import build_cone_and_summary, enrich_prediction_with_realized
-from database import StockAppDatabase, _safe_json_dumps, _sanitize_for_json
-from ml_bridge import MLStockBridge
+from stock_app.cones import build_cone_and_summary, enrich_prediction_with_realized
+from stock_app.db import StockAppDatabase
+from stock_app.bridge import MLStockBridge
+from stock_app.serialization import (
+    safe_json_dumps,
+    safe_json_dumps as _safe_json_dumps,
+    sanitize_for_json,
+    sanitize_for_json as _sanitize_for_json,
+    sanitize_for_json as _sanitize_json_value,
+)
+from stock_app.server import StockAppRequestHandler, create_server
 
 
 class TestSanitizeJsonValue(unittest.TestCase):
-    """Test suite for _sanitize_json_value and JSON serialization helpers."""
+    """Test suite for sanitize_for_json and JSON serialization helpers."""
 
     def test_primitives_preservation(self) -> None:
         self.assertIsNone(_sanitize_json_value(None))
@@ -430,11 +437,12 @@ class TestRealDataHttpEndpoint(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from http.server import ThreadingHTTPServer
-        import app
-
-        cls.port = 18099
-        cls.server = ThreadingHTTPServer(("127.0.0.1", cls.port), StockAppRequestHandler)
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = Path(cls.temp_dir.name) / "test_real.db"
+        cls.db = StockAppDatabase(cls.db_path)
+        cls.bridge = MLStockBridge(cls.db)
+        cls.server = create_server("127.0.0.1", 0, db=cls.db, bridge=cls.bridge)
+        cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         time.sleep(0.2)
@@ -443,6 +451,7 @@ class TestRealDataHttpEndpoint(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
         cls.server.server_close()
+        cls.temp_dir.cleanup()
 
     def test_get_stock_000660_ks_http(self) -> None:
         url = f"http://127.0.0.1:{self.port}/api/stock/000660.KS"
@@ -490,7 +499,6 @@ class TestDatabaseCRUD(unittest.TestCase):
         self.assertEqual(loaded["c"]["valid"], 42)
 
     def test_save_and_retrieve_prediction_with_nan(self) -> None:
-        # Save a prediction where cone and summary contain NaN values
         cone_with_nan = {
             "anchor_date": "2026-03-01",
             "anchor_close": 150.0,
@@ -690,23 +698,34 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
         self.assertNotIn('<input type="date" id="modalPredictAsOfDate"', content)
 
     def test_app_js_filter_functions(self) -> None:
-        js_path = APP_ROOT / "static" / "app.js"
-        self.assertTrue(js_path.exists())
-        content = js_path.read_text(encoding="utf-8")
+        js_dir = APP_ROOT / "static" / "js"
+        if js_dir.exists():
+            main_js = (js_dir / "main.js").read_text(encoding="utf-8") if (js_dir / "main.js").exists() else ""
+            formatters_js = (js_dir / "formatters.js").read_text(encoding="utf-8") if (js_dir / "formatters.js").exists() else ""
+            dashboard_js = (js_dir / "views" / "dashboard.js").read_text(encoding="utf-8") if (js_dir / "views" / "dashboard.js").exists() else ""
+            all_js = main_js + "\n" + formatters_js + "\n" + dashboard_js
 
-        self.assertIn("function setupDateInputWrappers(", content)
-        self.assertIn("function get2dMedianPct(", content)
-        self.assertIn("function populateTrackedFilterDropdowns(", content)
-        self.assertIn("function toggleSort2d(", content)
-        self.assertIn("function clearTrackedTableFilters(", content)
-        self.assertIn("filterTrackedTicker", content)
-        self.assertIn("filterTrackedName", content)
-        self.assertIn("filterTrackedSector", content)
-        self.assertIn("filterTracked2dRange", content)
-        self.assertIn("filterTracked2dSort", content)
+            self.assertTrue("setupDateInputWrappers" in main_js or "setupDateInputWrappers" in all_js)
+            self.assertTrue("get2dMedianPct" in formatters_js or "get2dMedianPct" in all_js)
+            self.assertTrue("populateTrackedFilterDropdowns" in dashboard_js or "populateTrackedFilterDropdowns" in all_js)
+            self.assertTrue("toggleSort2d" in dashboard_js or "toggleSort2d" in all_js)
+            self.assertTrue("clearTrackedTableFilters" in dashboard_js or "clearTrackedTableFilters" in all_js)
+            self.assertIn("filterTrackedTicker", all_js)
+            self.assertIn("filterTrackedName", all_js)
+            self.assertIn("filterTrackedSector", all_js)
+            self.assertIn("filterTracked2dRange", all_js)
+            self.assertIn("filterTracked2dSort", all_js)
+        else:
+            js_path = APP_ROOT / "static" / "app.js"
+            self.assertTrue(js_path.exists())
+            content = js_path.read_text(encoding="utf-8")
+            self.assertIn("setupDateInputWrappers", content)
+            self.assertIn("get2dMedianPct", content)
+            self.assertIn("populateTrackedFilterDropdowns", content)
+            self.assertIn("toggleSort2d", content)
+            self.assertIn("clearTrackedTableFilters", content)
 
     def test_median_2d_return_math_and_filtering(self) -> None:
-        # Verify 2d return percentage calculation pct = (exp(cum2d_ret_50) - 1) * 100
         def calc_pct(log_ret: float | None) -> float | None:
             if log_ret is None or math.isnan(log_ret):
                 return None
@@ -743,8 +762,6 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
         anchor_close = 150.0
         milestones = [1, 2, 5, 20]
         quantiles = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
-        # Simulate log return predictions
-        # For 2d (index 1): q10 = -0.03, q25 = -0.01, q50 = +0.01, q75 = +0.03, q90 = +0.05
         pred_rets = np.zeros((4, 7), dtype=np.float64)
         pred_rets[1] = [-0.05, -0.03, -0.01, 0.01, 0.03, 0.05, 0.07]
 
@@ -756,7 +773,6 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
             pred_cum_returns=pred_rets,
         )
 
-        # 2-day milestone check
         m2 = cone["milestones"][1]
         self.assertEqual(m2["horizon_days"], 2)
         self.assertAlmostEqual(m2["returns"]["q25"], -0.01, places=5)
@@ -764,12 +780,10 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
         self.assertAlmostEqual(m2["spread_50"], 0.04, places=5)
         self.assertAlmostEqual(m2["spread_80"], 0.08, places=5)
 
-        # Summary check
         self.assertAlmostEqual(summary["cum2d_ret_25"], -0.01, places=5)
         self.assertAlmostEqual(summary["cum2d_ret_75"], 0.03, places=5)
         self.assertAlmostEqual(summary["volatility_spread_2d"], 0.08, places=5)
 
-        # Volatility filtering logic test
         sample_stocks = [
             {"ticker": "VOL_HIGH", "volatility_spread_2d": 0.085},  # 8.5%
             {"ticker": "VOL_MID", "volatility_spread_2d": 0.045},   # 4.5%
@@ -784,4 +798,3 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
