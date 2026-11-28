@@ -53,3 +53,50 @@ DB_PATH: Path = Path(
 # Web server configuration
 HOST: str = os.environ.get("STOCK_APP_HOST", "127.0.0.1")
 PORT: int = int(os.environ.get("STOCK_APP_PORT", "8050"))
+
+# Compute device preference ("auto", "cuda", or "cpu")
+STOCK_APP_DEVICE: str = os.environ.get("STOCK_APP_DEVICE", "auto").strip().lower()
+
+# Designated best completed checkpoints in ML_stock
+CHAMPION_RUN_ID: str = os.environ.get(
+    "STOCK_APP_CHAMPION_RUN_ID",
+    "2026-11-10_17-03-05_15y_20feat_m1235_ic_e65",
+)
+
+DESIGNATED_BEST_CHECKPOINTS: dict[str, dict[str, str]] = {
+    "2026-11-10_17-03-05_15y_20feat_m1235_ic_e65": {
+        "role": "Overall Champion (m1235)",
+        "short_badge": "★ Champion m1235",
+        "description": "Best overall Test IC (+0.0761), 2d IC (+0.0939), Calibration MAE (0.65%), and 63d Top-5 Backtest (+36.49% 1d, +30.72% 2d)",
+    },
+    "2026-11-10_21-31-58_15y_20feat_m1235_ic_.094-2d": {
+        "role": "Overall Champion Eval Copy (m1235)",
+        "short_badge": "★ Champion Eval",
+        "description": "Evaluation copy of Overall Champion m1235 (2d IC +0.0939, +36.49% 1d / +30.72% 2d Backtest)",
+    },
+    "2026-11-14_13-58-28_15y_20feat_m1235_broad_ic": {
+        "role": "Best 1d / Broad Context (K=256)",
+        "short_badge": "★ Best 1d (K=256)",
+        "description": "Best Combined Score (0.008865), Best 1d IC (+0.0490), Best 1d Hit Rate (51.31%), and 65.1% 5d Backtest Win Rate",
+    },
+    "2026-11-12_02-07-55_15y_20feat_m1235_deep_ic": {
+        "role": "Best 5d / Deep 8L Encoder",
+        "short_badge": "★ Best 5d (8L)",
+        "description": "Deep 8-layer encoder; Best 5d IC (+0.0843) and 61.9% 2d Backtest Win Rate",
+    },
+    "2026-11-11_16-50-28_15y_20feat_m1235_extended_ic": {
+        "role": "Extended 2L Heads (m1235)",
+        "short_badge": "2L Heads m1235",
+        "description": "2-layer short & long anchor heads on m1235 (+0.0417 Mean IC, +21.87% 1d Backtest)",
+    },
+    "2026-11-05_19-13-29_15y_20feat_headsync_ic_60ep": {
+        "role": "Best 20d Horizon (m12520)",
+        "short_badge": "★ Best 20d (m12520)",
+        "description": "Best [1, 2, 5, 20]-day 20-feature model (Val Dir Acc 52.61%, 20d IC +0.0412)",
+    },
+    "2026-10-22_02-05-49_15y_20feat_headsyncv2": {
+        "role": "Runner-Up 20d Horizon (m12520)",
+        "short_badge": "m12520 v2",
+        "description": "[1, 2, 5, 20]-day 20-feature headsync v2 (Test IC +0.0379)",
+    },
+}

@@ -191,6 +191,33 @@ class StockAppDatabase:
     @staticmethod
     def _row_to_prediction(row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
+        milestones = json.loads(d["milestones_json"])
+        summary = json.loads(d["summary_json"])
+        if isinstance(summary, dict):
+            horizons = summary.get("horizons")
+            if isinstance(horizons, dict):
+                d3 = horizons.get("3d")
+                if isinstance(d3, dict) and summary.get("cum3d_ret_50") is None:
+                    summary["cum3d_ret_10"] = d3.get("ret_10")
+                    summary["cum3d_ret_25"] = d3.get("ret_25")
+                    summary["cum3d_ret_50"] = d3.get("ret_50")
+                    summary["cum3d_ret_75"] = d3.get("ret_75")
+                    summary["cum3d_ret_90"] = d3.get("ret_90")
+                    summary["price_3d_10"] = d3.get("price_10")
+                    summary["price_3d_25"] = d3.get("price_25")
+                    summary["price_3d_50"] = d3.get("price_50")
+                    summary["price_3d_75"] = d3.get("price_75")
+                    summary["price_3d_90"] = d3.get("price_90")
+                    summary["volatility_spread_3d"] = d3.get("spread_80")
+                    summary["skew_3d"] = d3.get("skew")
+                d5 = horizons.get("5d")
+                if isinstance(d5, dict) and summary.get("cum5d_ret_10") is None:
+                    summary["cum5d_ret_10"] = d5.get("ret_10")
+                    summary["cum5d_ret_90"] = d5.get("ret_90")
+                    summary["price_5d_10"] = d5.get("price_10")
+                    summary["price_5d_90"] = d5.get("price_90")
+                    summary["volatility_spread_5d"] = d5.get("spread_80")
+                    summary["skew_5d"] = d5.get("skew")
         return {
             "id": d["id"],
             "ticker": d["ticker"],
@@ -211,10 +238,10 @@ class StockAppDatabase:
             "num_samples": int(d.get("num_samples", 1)),
             "mc_dropout": bool(d.get("mc_dropout", 0)),
             "market_resampling": bool(d.get("market_resampling", 1)),
-            "milestones": json.loads(d["milestones_json"]),
+            "milestones": milestones,
             "quantiles": json.loads(d["quantiles_json"]),
             "cone": json.loads(d["cone_json"]),
-            "summary": json.loads(d["summary_json"]),
+            "summary": summary,
         }
 
     def save_prediction(
@@ -580,6 +607,7 @@ class StockAppDatabase:
                     {
                         **d,
                         "run_id": d.get("run_id") or "default",
+                        "milestones": res.get("milestones", [1, 2]),
                         "bullish_count": len(top_bull),
                         "bearish_count": len(top_bear),
                         "volatility_count": len(top_vol),
@@ -614,6 +642,25 @@ class StockAppDatabase:
                 return None
             d = dict(row)
             res = json.loads(d.pop("results_json", "{}"))
+            if isinstance(res, dict):
+                ms = res.get("milestones", [1, 2])
+                has_20d = isinstance(ms, list) and (20 in ms)
+                has_3d = isinstance(ms, list) and (3 in ms)
+                for cat_key in ("top_bullish", "top_bearish", "top_volatility", "indexes"):
+                    items = res.get(cat_key)
+                    if isinstance(items, list):
+                        for item in items:
+                            if not isinstance(item, dict):
+                                continue
+                            if has_3d and item.get("cum3d_ret_50") is None and "ret_3d_50" in item:
+                                item["cum3d_ret_50"] = item.get("ret_3d_50")
+                                item["cum3d_ret_10"] = item.get("ret_3d_10")
+                                item["cum3d_ret_90"] = item.get("ret_3d_90")
+                            if not has_20d and "ret_20d_50" not in item:
+                                item["cum20d_ret_50"] = None
+                                item["price_20d_10"] = None
+                                item["price_20d_50"] = None
+                                item["price_20d_90"] = None
             return {
                 **d,
                 "run_id": d.get("run_id") or "default",
