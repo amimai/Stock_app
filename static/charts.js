@@ -825,6 +825,279 @@
         ensureTooltipEl(cCanvas).classList.add("hidden");
       });
     }
+
+    const eqCanvas = document.getElementById("ensembleEquityCanvas");
+    if (eqCanvas && !eqCanvas._hoverBound) {
+      eqCanvas._hoverBound = true;
+      eqCanvas.addEventListener("mousemove", (e) => {
+        const meta = eqCanvas._equityMeta;
+        const tip = ensureTooltipEl(eqCanvas);
+        if (!meta || !meta.maxPoints || !meta.seriesList.length) return;
+        const rect = eqCanvas.getBoundingClientRect();
+        const relX = e.clientX - rect.left - meta.pad.left;
+        const idx = Math.round((relX / meta.plotW) * (meta.maxPoints - 1));
+        if (idx < 0 || idx >= meta.maxPoints) {
+          tip.classList.add("hidden");
+          return;
+        }
+        const dStr = formatTimelineLabel(meta.dates[idx] || `Day ${idx}`);
+        const parts = [`<strong>${dStr}</strong>`];
+        meta.seriesList.forEach((s) => {
+          const val = s.navs[idx];
+          if (val !== undefined && Number.isFinite(val)) {
+            const pct = (val - 1.0) * 100;
+            const sign = pct >= 0 ? "+" : "";
+            parts.push(`<span style="color:${s.color}">${s.name}: ${val.toFixed(3)} (${sign}${pct.toFixed(2)}%)</span>`);
+          }
+        });
+        tip.innerHTML = parts.join(" &nbsp;•&nbsp; ");
+        tip.classList.remove("hidden");
+      });
+      eqCanvas.addEventListener("mouseleave", () => {
+        ensureTooltipEl(eqCanvas).classList.add("hidden");
+      });
+    }
+  }
+
+  /**
+   * 3) 3-Month Cumulative Equity Curve Canvas (#ensembleEquityCanvas)
+   */
+  function renderEquityCurveChart(canvas, equityCurves, options = {}) {
+    if (!canvas) return;
+    const { ctx, width, height } = setupHiDPICanvas(canvas, options.height || 320);
+
+    ctx.clearRect(0, 0, width, height);
+
+    if (!equityCurves) {
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("No 3-Month cumulative equity curves available. Click '⚡ Optimize & Backtest' to simulate.", width / 2, height / 2);
+      return;
+    }
+
+    const seriesList = [];
+    let dates = [];
+
+    function addSeries(id, name, color, dataObj, isDashed = false, lineWidth = 2) {
+      if (!dataObj) return;
+      const navs = dataObj.portfolio_nav || dataObj.nav || (Array.isArray(dataObj) ? dataObj : null);
+      if (!navs || !navs.length) return;
+      if (Array.isArray(dataObj.dates) && dataObj.dates.length > dates.length) {
+        dates = dataObj.dates;
+      }
+      seriesList.push({
+        id,
+        name,
+        color,
+        navs: navs.map(Number),
+        isDashed,
+        lineWidth,
+        actual_return: dataObj.actual_return,
+        excess_return: dataObj.excess_return,
+        sharpe: dataObj.sharpe,
+        max_drawdown: dataObj.max_drawdown,
+      });
+    }
+
+    if (equityCurves.ensemble_blend || equityCurves.optimized || equityCurves.ensemble || equityCurves.ensemble_nav) {
+      const ensData = equityCurves.ensemble_blend || equityCurves.optimized || equityCurves.ensemble || {
+        portfolio_nav: equityCurves.ensemble_nav,
+        benchmark_nav: equityCurves.benchmark_nav,
+        dates: equityCurves.curve_dates || equityCurves.dates,
+      };
+      addSeries("ensemble", options.ensembleLabel || "Auto-Optimized Blend", "#10b981", ensData, false, 2.5);
+
+      if (ensData.benchmark_nav && ensData.benchmark_nav.length) {
+        addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: ensData.benchmark_nav, dates: ensData.dates }, true, 1.2);
+      }
+    }
+
+    if (equityCurves.equal_weight || equityCurves.equal || equityCurves.equal_nav) {
+      const eqData = equityCurves.equal_weight || equityCurves.equal || {
+        portfolio_nav: equityCurves.equal_nav,
+        dates: equityCurves.curve_dates || equityCurves.dates,
+      };
+      addSeries("equal", "Equal-Weight Blend", "#f59e0b", eqData, false, 1.8);
+    }
+
+    if (equityCurves.oos_walk_forward || equityCurves.purged_oos || equityCurves.oos) {
+      addSeries("oos", "Purged OOS Walk-Forward", "#06b6d4", equityCurves.oos_walk_forward || equityCurves.purged_oos || equityCurves.oos, false, 1.8);
+    }
+
+    if (equityCurves.benchmark || equityCurves.spy) {
+      addSeries("benchmark", "SPY Benchmark", "#94a3b8", equityCurves.benchmark || equityCurves.spy, true, 1.2);
+    }
+
+    if (!seriesList.length && (equityCurves.portfolio_nav || equityCurves.dates)) {
+      addSeries("portfolio", options.ensembleLabel || "Portfolio NAV", "#10b981", equityCurves, false, 2.2);
+      if (equityCurves.benchmark_nav) {
+        addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: equityCurves.benchmark_nav, dates: equityCurves.dates }, true, 1.2);
+      }
+    }
+
+    if (!seriesList.length) {
+      const keys = Object.keys(equityCurves);
+      const targetKey = keys.includes("2d") ? "2d" : keys.includes("overall") ? "overall" : keys[0];
+      const targetData = equityCurves[targetKey];
+      if (targetData && typeof targetData === "object") {
+        addSeries("portfolio", `Backtest (${targetKey})`, "#10b981", targetData, false, 2.2);
+        if (targetData.benchmark_nav) {
+          addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: targetData.benchmark_nav, dates: targetData.dates }, true, 1.2);
+        }
+      }
+    }
+
+    const constMap = equityCurves.constituents || equityCurves.members;
+    if (constMap && typeof constMap === "object") {
+      const colors = ["#a855f7", "#ec4899", "#3b82f6", "#14b8a6", "#f97316"];
+      let cIdx = 0;
+      for (const [cId, cData] of Object.entries(constMap)) {
+        if (seriesList.length < 6) {
+          addSeries(cId, cData.name || cId, colors[cIdx % colors.length], cData, false, 1.2);
+          cIdx++;
+        }
+      }
+    }
+
+    if (!seriesList.length || !seriesList[0].navs.length) {
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Cumulative equity series is empty or pending optimization.", width / 2, height / 2);
+      return;
+    }
+
+    const maxPoints = Math.max(...seriesList.map((s) => s.navs.length));
+    if (!dates.length) {
+      dates = Array.from({ length: maxPoints }, (_, i) => `T+${i}`);
+    }
+
+    let minNav = 0.98;
+    let maxNav = 1.02;
+    seriesList.forEach((s) => {
+      s.navs.forEach((v) => {
+        if (Number.isFinite(v)) {
+          if (v < minNav) minNav = v;
+          if (v > maxNav) maxNav = v;
+        }
+      });
+    });
+
+    const navRange = maxNav - minNav || 0.1;
+    minNav = Math.max(0, minNav - navRange * 0.08);
+    maxNav = maxNav + navRange * 0.08;
+
+    const pad = { top: 38, right: 75, bottom: 32, left: 24 };
+    const plotW = Math.max(10, width - pad.left - pad.right);
+    const plotH = Math.max(10, height - pad.top - pad.bottom);
+
+    const xFn = (idx) => pad.left + (idx / Math.max(1, maxPoints - 1)) * plotW;
+    const yFn = (nav) => pad.top + plotH - ((nav - minNav) / (maxNav - minNav)) * plotH;
+
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+    ctx.lineWidth = 1;
+    const yTicks = 5;
+    for (let t = 0; t <= yTicks; t++) {
+      const navTick = minNav + (t / yTicks) * (maxNav - minNav);
+      const y = yFn(navTick);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "#64748b";
+      ctx.font = "10.5px monospace";
+      ctx.textAlign = "left";
+      const pctFrom1 = (navTick - 1.0) * 100;
+      const pctStr = (pctFrom1 >= 0 ? "+" : "") + pctFrom1.toFixed(1) + "%";
+      ctx.fillText(`${navTick.toFixed(2)} (${pctStr})`, pad.left + plotW + 6, y + 3);
+    }
+
+    const baselineY = yFn(1.0);
+    if (baselineY >= pad.top && baselineY <= pad.top + plotH) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, baselineY);
+      ctx.lineTo(pad.left + plotW, baselineY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const prim = seriesList[0];
+    if (prim && prim.navs.length > 1) {
+      ctx.save();
+      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+      grad.addColorStop(0, "rgba(16, 185, 129, 0.18)");
+      grad.addColorStop(1, "rgba(16, 185, 129, 0.0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(xFn(0), baselineY);
+      for (let i = 0; i < prim.navs.length; i++) {
+        ctx.lineTo(xFn(i), yFn(prim.navs[i]));
+      }
+      ctx.lineTo(xFn(prim.navs.length - 1), baselineY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    seriesList.forEach((s) => {
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.lineWidth || 2;
+      if (s.isDashed) {
+        ctx.setLineDash([5, 4]);
+      }
+      ctx.beginPath();
+      for (let i = 0; i < s.navs.length; i++) {
+        const x = xFn(i);
+        const y = yFn(s.navs[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    ctx.fillStyle = "#64748b";
+    ctx.font = "10.5px sans-serif";
+    ctx.textAlign = "center";
+    const xLabelCount = Math.min(6, maxPoints);
+    for (let l = 0; l < xLabelCount; l++) {
+      const idx = Math.round((l / (xLabelCount - 1)) * (maxPoints - 1));
+      const x = xFn(idx);
+      const dStr = formatTimelineLabel(dates[idx] || "");
+      ctx.fillText(dStr, x, height - 10);
+    }
+
+    let legendX = pad.left;
+    ctx.font = "11px sans-serif";
+    seriesList.forEach((s) => {
+      ctx.fillStyle = s.color;
+      ctx.fillRect(legendX, 14, 12, 4);
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.textAlign = "left";
+      const retStr = s.navs.length ? `${((s.navs[s.navs.length - 1] - 1.0) * 100 >= 0 ? "+" : "") + ((s.navs[s.navs.length - 1] - 1.0) * 100).toFixed(1)}%` : "";
+      const text = `${s.name} (${retStr})`;
+      ctx.fillText(text, legendX + 16, 20);
+      legendX += ctx.measureText(text).width + 24;
+    });
+
+    canvas._equityMeta = {
+      pad,
+      plotW,
+      plotH,
+      maxPoints,
+      dates,
+      seriesList,
+      xFn,
+      yFn,
+    };
   }
 
   window.StockAppCharts = {
@@ -834,6 +1107,10 @@
     },
     renderFocusedConeChart: function (canvas, pred, unitMode) {
       renderFocusedConeChart(canvas, pred, unitMode);
+      bindHoverTooltips();
+    },
+    renderEquityCurveChart: function (canvas, equityCurves, options) {
+      renderEquityCurveChart(canvas, equityCurves, options);
       bindHoverTooltips();
     },
     fmtPrice,

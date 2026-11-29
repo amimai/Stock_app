@@ -1,75 +1,62 @@
-# Stock_app — ML_stock Web Visualization & Prediction Terminal
+# Stock_app — ML_stock Web Visualization, Ensemble Optimizer & Multi-Pass Screening Terminal
 
-`Stock_app` is a modular web application for viewing and running `ML_stock` PatchTST quantile forecasts, market screening calls, probability cones, and realized price trajectories across multiple timeframes.
+`Stock_app` is a zero-extra-dependency, modular web application for running and inspecting `ML_stock` PatchTST / Market-Query / Dual-Resolution (`1d` + `1h`) quantile forecasts, automated walk-forward ensemble optimization, standardized 63-day rolling portfolio backtests, and multi-pass randomized global stock screens.
 
 ## Architecture & Modular Design
 
-`Stock_app` is structured into clean, decoupled layers separating persistence, machine learning inference, HTTP transport, and interactive visualization.
+`Stock_app` separates persistence, ML inference, portfolio optimization, background job orchestration, HTTP transport, and native ES-module visualization into focused modules.
 
 ```
 Stock_app/
-├── app.py                      # Minimal 12-line CLI entrypoint
-├── stock_app/                  # Core Python application package
-│   ├── __init__.py             # Lightweight package root
-│   ├── __main__.py             # CLI launcher (python -m stock_app)
-│   ├── config.py               # Paths, constants, and designated checkpoints
-│   ├── serialization.py        # RFC-compliant JSON serialization & NaN sanitization
-│   ├── cones.py                # Probability cone math, T+0 milestones & hourly support
-│   ├── db.py                   # SQLite persistence with v3 multi-timeframe schema
-│   ├── inference.py            # Device selection, embedding guards & model inference
-│   ├── model_registry.py       # Model discovery, lineage tracking & checkpoint lookup
-│   ├── market_data.py          # Parquet data integration & 20-feature market pool caching
-│   ├── screening.py            # Market screening runner & quantile translation
-│   ├── bridge.py               # MLStockBridge orchestrating ML operations
-│   └── server.py               # Multithreaded HTTP server with dependency injection
-├── static/                     # Web frontend
-│   ├── index.html              # Single-page application shell
-│   ├── styles.css              # Custom responsive styles & dark theme
-│   ├── charts.js               # Multi-timeframe Canvas chart renderer
-│   └── js/                     # Modular ES frontend architecture
-│       ├── main.js             # Application initialization & DOM event routing
-│       ├── state.js            # Centralized reactive state store
-│       ├── formatters.js       # Formatting utilities for returns, dates & badges
+├── app.py                          # Minimal CLI entrypoint
+├── stock_app/                      # Core Python application package
+│   ├── __init__.py                 # Lightweight package root
+│   ├── __main__.py                 # CLI launcher (python -m stock_app)
+│   ├── config.py                   # Paths, constants, and designated checkpoints
+│   ├── serialization.py            # RFC-compliant JSON serialization & NaN sanitization
+│   ├── cones.py                    # Probability cone math, T+0 milestones & hourly support
+│   ├── db.py                       # SQLite persistence (v4: model_configs, model_evaluations, shortlist)
+│   ├── jobs.py                     # Thread-pool JobManager with live progress & cancellation
+│   ├── optimizer.py                # Purged walk-forward simplex optimizer, CDF win-prob & 1d->1h rebasing
+│   ├── backtester.py               # Standardized 63-day rolling backtester with disk eval_cache
+│   ├── inference.py                # Single, 1h/dual_1d_1h, and mixed-resolution ensemble inference
+│   ├── model_registry.py           # Checkpoint + saved ensemble catalog & lineage reconciliation
+│   ├── market_data.py              # Parquet loader, 14-universe catalog, FX normalizer & ADV/vol stats
+│   ├── multi_pass_screener.py      # Balanced multi-pass cohort consensus screener & discovery metrics
+│   ├── screening.py                # Legacy & multi-pass screening service wrapper
+│   ├── bridge.py                   # MLStockBridge coordinating all backend services
+│   └── server.py                   # Multithreaded HTTP/JSON server with DI & CSRF protection
+├── static/                         # Native ES-module Web Frontend (zero npm/bundler dependencies)
+│   ├── index.html                  # Single-page application shell
+│   ├── styles.css                  # Responsive dark-theme styles, strategy tooltips & job banner
+│   ├── charts.js                   # 1D/1H OHLCV overlay, focused cone & 3M equity curve Canvas engine
+│   └── js/
+│       ├── main.js                 # App initialization, keyboard shortcuts ([ / ]) & event routing
+│       ├── state.js                # Reactive state store & persistent shortlist sync
+│       ├── formatters.js           # Return, Cone Sharpe, Win Prob, Conviction & Term badges
+│       ├── tooltips.js             # Rich interactive ⓘ strategy & trading math tooltips
+│       ├── jobs_poller.js          # Non-blocking async job poller (750ms) & Cancel banner
 │       └── views/
-│           ├── dashboard.js            # Main dashboard, tracked stocks & Parquet memory
-│           ├── screening_inspector.js  # Dynamic milestone screening run inspection
-│           ├── stock_detail.js         # Single-stock detail & point-in-time runner
-│           └── model_runs.js           # Model catalog, backtests & model switching
-├── data/                       # Local SQLite database (stock_app.db)
-└── tests/                      # Automated test suite with ephemeral test DB isolation
+│           ├── dashboard.js            # Tracked stocks, ranking modes, Shortlist filter & Parquet explorer
+│           ├── screening_inspector.js  # Multi-universe presets, multi-pass consensus & Macro subtab
+│           ├── stock_detail.js         # 1D|1H chart toggle, [Prev/Next] stepper & point-in-time cones
+│           └── model_runs.js           # Rolling 3M leaderboard, Ensemble Builder & 1-click Re-Test All
+├── data/                           # Local SQLite database (stock_app.db) & disk eval_cache/
+└── tests/                          # 113-test automated suite with isolated temporary SQLite DBs
 ```
 
-### 1. Modular Backend (`stock_app/`)
+### Key Capabilities
 
-- **`stock_app.config`**:
-  Central configuration exporting workspace paths (`APP_DIR`, `STATIC_DIR`, `DATA_DIR`, `DB_PATH`), server defaults (`HOST`, `PORT`), compute settings (`STOCK_APP_DEVICE`, `STOCK_APP_MAX_GPU_MODELS`), and designated benchmark checkpoints (`CHAMPION_RUN_ID`, `DESIGNATED_BEST_CHECKPOINTS`).
-- **`stock_app.serialization`**:
-  Safe JSON serialization routines (`sanitize_for_json`, `safe_json_dumps`, `safe_json_bytes`) that recursively clean non-finite floating-point values (`NaN`, `inf`, `-inf`) and ensure strict RFC compliance.
-- **`stock_app.cones`**:
-  Probability cone generation (`build_cone_and_summary`) and realized price trajectory enrichment (`enrich_prediction_with_realized`). Features quantile inversion correction, milestone indexing safety, T+0 intraday milestones (`[0, 1, 2, 3, 5]`), and hourly resolution support (`horizon_unit="h"`).
-- **`stock_app.db`**:
-  SQLite persistence layer (`StockAppDatabase`) supporting v3 multi-timeframe forecasts (`resolution`, `horizon_unit`, `anchor_timestamp`, `ensemble_json`), single-query window-function retrieval for tracked stocks, and automatic database migrations.
-- **`stock_app.inference`**:
-  Compute device selection (`select_compute_device`), safe embedding index clamping (`install_safe_meta_embedder_guard`), CUDA OOM error detection (`is_cuda_oom`), and deep learning forecast execution.
-- **`stock_app.model_registry`**:
-  Model discovery, metadata normalization, leaderboard ranking, and runs index reconciliation across active and archived checkpoints.
-- **`stock_app.market_data`**:
-  Seamless integration with `ML_stock`'s `YahooParquetDataLoader`, feature extraction (including 20-feature cross-sectional rank and excess returns), and market pool caching.
-- **`stock_app.screening`**:
-  High-throughput market screening across stock universes (`sp500`, `nasdaq100`, `etfs`, `indexes`), sorting candidates into bullish, bearish, and volatility opportunities.
-- **`stock_app.bridge`**:
-  Cohesive interface (`MLStockBridge`) encapsulating the database, model registry, market data loader, inference engine, and market screener.
-- **`stock_app.server`**:
-  Zero-dependency `StockAppHTTPServer` extending `ThreadingHTTPServer` with dependency injection for `db` and `bridge`, CSRF header verification, and REST API routing.
-
-### 2. Modular Frontend (`static/js/`)
-
-- **ES Modules**:
-  Frontend logic is divided into specialized modules loaded natively via `<script type="module" src="/static/js/main.js"></script>`.
-- **Dynamic Milestones & Timeframes**:
-  Screening tables and probability cones dynamically adapt to the model's predicted milestones (`[1, 2, 3, 5]`, `[1, 2, 5, 20]`, or `[0, 1, 2, 3, 5]`) and timeframes (`1d` daily or `1h` hourly).
-- **Timeframe-Aware Canvas Charts (`static/charts.js`)**:
-  Candlestick overlays and probability cones support timestamp-level slotting for hourly data, dynamic date formatting, and clear milestone labeling (`T=0`, `T+0 (Close)`, `T+N`).
+1. **Ensemble Builder, Purged Walk-Forward Optimizer & Rolling 63-Day Backtester**:
+   - Select 2+ checkpoints across `10f`, `16f`, `20f`, `30f v3`, `m1235`, `m12520`, and `dual_1d_1h` architectures.
+   - Optimize weights via Purged 3-Fold Walk-Forward simplex optimization (`composite_ic_calib` default with $\lambda=0.15$ shrinkage, `top_k_sharpe`, `min_pinball`, `ic_weighted`, `equal`, or `manual` sliders).
+   - Compare **Auto-Optimized Blend vs. Equal-Weight vs. Purged OOS Walk-Forward vs. Constituents** with staggered-tranche `Top-5` / `Top-10` portfolio equity curves (`#ensembleEquityCanvas`), save ensembles to SQLite, and run **1-Click Re-Test All Saved Configs** as market history advances.
+2. **Global Multi-Universe & Multi-Pass Consensus Screening**:
+   - Screen across all 14 universes and 6 regional presets (`global_all`, `us_core`, `us_broad`, `europe`, `asia`, `etfs_and_indexes`) with automatic FX-to-USD normalization (`USD`, `GBp`, `JPY`, `KRW`, `HKD`, `EUR`, `CHF`) and 20d USD ADV liquidity filtering.
+   - Run `R` balanced randomized stock-cohort passes (`1, 6, 12, 20`) to surface high-conviction picks (`conviction_score`, `hit_rate`, `win_prob`, `cone_sharpe`, `term_aligned`, `sector_alpha`) with `max_per_sector` diversification caps and strict separation of macro context instruments (`EURUSD=X`, `GC=F`, `TLT`, `^VIX`, etc.).
+3. **1H / Dual-Resolution & Mixed-Ensemble Support + Shortlist Rapid Review**:
+   - Zero-lookahead prior-close re-basing ($\hat{r}^{\text{daily}\to\tau}_{m,q} = \hat{r}^{\text{daily}}_{m+1,q} - \ln(P_\tau / C_{t-1})$) when blending `1d` checkpoints with live `1h`/`dual_1d_1h` models mid-session, plus superset milestone blending (`[0, 1, 2, 3, 5, 20]`).
+   - Persistent `★ Shortlist` ("Stocks to Peruse"), `1D` | `1H` chart timeframe toggle, `[` / `]` rapid-review stepper in Stock Detail View, and interactive `ⓘ` tooltips explaining every ranking mode, filter, and trading strategy.
 
 ## Running the Application
 

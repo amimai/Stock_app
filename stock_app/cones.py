@@ -142,7 +142,14 @@ def build_cone_and_summary(
     """
     anchor_date_clean = to_yyyy_mm_dd(anchor_date)
     q_idx = resolve_quantile_indices(quantiles)
-    std_arr = sample_std if sample_std is not None else np.zeros_like(pred_cum_returns)
+    if sample_std is None:
+        std_arr = np.zeros_like(pred_cum_returns)
+    else:
+        std_raw = np.asarray(sample_std, dtype=np.float64)
+        if std_raw.ndim == 1 and pred_cum_returns.ndim == 2 and len(std_raw) == pred_cum_returns.shape[0]:
+            std_arr = np.repeat(std_raw[:, None], pred_cum_returns.shape[1], axis=1)
+        else:
+            std_arr = std_raw
 
     milestone_entries: List[Dict[str, Any]] = []
     summary_by_horizon: Dict[str, Any] = {}

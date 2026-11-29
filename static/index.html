@@ -83,6 +83,7 @@
               </div>
               <div class="panel-controls">
                 <div class="btn-group toggle-group horizon-pills-group" id="trackedHorizonToggle" role="group" aria-label="Forecast Horizon">
+                  <button type="button" class="btn btn-xs horizon-pill" data-horizon="0d" title="0-day intraday session close milestone">0d</button>
                   <button type="button" class="btn btn-xs horizon-pill" data-horizon="1d" title="1-day forecast milestone">1d</button>
                   <button type="button" class="btn btn-xs horizon-pill active" data-horizon="2d" title="2-day forecast milestone">2d</button>
                   <button type="button" class="btn btn-xs horizon-pill" data-horizon="3d" title="3-day forecast milestone">3d</button>
@@ -91,8 +92,14 @@
                 </div>
                 <div class="btn-group toggle-group" id="trackedModeToggle" role="group" aria-label="Analysis Mode">
                   <button type="button" class="btn btn-xs active" id="btnModeDirectional" title="Directional Plays (Focus on Median % return and direction)">🎯 Directional</button>
+                  <button type="button" class="btn btn-xs" id="btnModeConeSharpe" title="Cone Sharpe Ratio (Expected Return / Forecast Dispersion)">📐 Cone Sharpe</button>
+                  <button type="button" class="btn btn-xs" id="btnModeWinProb" title="Piecewise-Linear Win Probability P(Return > 0)">🎲 Win Prob</button>
                   <button type="button" class="btn btn-xs" id="btnModeVolatility" title="Volatility Plays (Focus on prediction band ranges, combined % spread, and expected moves)">⚡ Volatility</button>
+                  <button type="button" class="info-tip-badge" data-tooltip-key="mode_cone_sharpe" title="Ranking Mode &amp; Strategy Guide">ⓘ</button>
                 </div>
+                <button type="button" class="btn btn-xs btn-shortlist-filter" id="btnFilterShortlist" title="Filter to Shortlisted stocks only">
+                  ★ Shortlist <span class="badge shortlist-count-badge">0</span>
+                </button>
                 <select id="trackedModelFilterSelect" class="input-select" title="Filter by Model Checkpoint">
                   <option value="all">All Models</option>
                 </select>
@@ -317,6 +324,7 @@
               <button class="subtab-btn" data-screentab="bearish">Top Bearish</button>
               <button class="subtab-btn" data-screentab="volatility">Top Volatility</button>
               <button class="subtab-btn" data-screentab="indexes">Global Indexes</button>
+              <button class="subtab-btn" data-screentab="macro" id="subtabScreenMacro">Macro &amp; Global Indexes</button>
             </div>
             <div class="table-wrap table-scroll-md">
               <table class="data-table" style="min-width: 720px;">
@@ -353,6 +361,17 @@
             </p>
           </div>
           <div class="panel-controls">
+            <div class="btn-group toggle-group" id="toggleLeaderboardMetric" role="group" aria-label="Leaderboard Metric Mode">
+              <button type="button" class="btn btn-xs active" data-metric="rolling_3m" title="Standardized Rolling 3-Month Backtest on unseen 63 trading days">Rolling 3-Month Backtest</button>
+              <button type="button" class="btn btn-xs" data-metric="checkpoint" title="Static checkpoint test evaluation split">Checkpoint Test Split</button>
+            </div>
+            <button class="btn btn-sm btn-secondary" id="btnRetestAllModels" title="Re-Test All Saved Configs on latest 3-month window">
+              ⟳ Re-Test All (3M) <button type="button" class="info-tip-badge" data-tooltip-key="retest_3m_window" title="3M Backtest Info">ⓘ</button>
+            </button>
+            <button class="btn btn-sm btn-secondary" id="btnRetestSelectedModels" title="Re-Test Selected Checkpoints on 3M window">
+              Re-Test Selected (3M)
+            </button>
+            <button class="btn btn-sm btn-primary" id="btnOpenEnsembleBuilder">⚡ Build New Ensemble</button>
             <button class="btn btn-sm btn-secondary" id="btnRefreshModelsList">⟳ Refresh Runs</button>
           </div>
         </div>
@@ -361,7 +380,8 @@
         <div class="table-wrap table-scroll-panel1">
           <table class="data-table runs-leaderboard-table" id="modelRunsLeaderboardTable">
             <thead>
-              <tr>
+              <tr id="modelRunsLeaderboardTheadRow">
+                <th style="width: 32px;"><input type="checkbox" id="chkSelectAllModels" title="Select / Deselect All for Ensemble" /></th>
                 <th>Status</th>
                 <th>Run ID / Tag</th>
                 <th>Architecture</th>
@@ -399,6 +419,113 @@
             <input type="checkbox" id="chkPromoteToRoot" /> Sync to Root Checkpoint (patchtst_best.pt)
           </label>
           <button class="btn btn-primary" id="btnActivateSelectedModel">⚡ Activate This Model</button>
+        </div>
+      </div>
+
+      <!-- Ensemble Builder Drawer / Panel -->
+      <div class="panel ensemble-builder-panel hidden" id="ensembleBuilderPanel">
+        <div class="panel-header">
+          <div class="panel-header-title-group">
+            <h2 class="panel-title">⚡ Purged Walk-Forward Ensemble Optimizer &amp; 3M Backtester</h2>
+            <p class="panel-desc">
+              Select 2 or more checkpoints (supports mixing 1D daily, 1H hourly, dual-resolution, m1235, and m12520 models) to optimize weights on a rolling 63-day window and evaluate cumulative equity curves.
+            </p>
+          </div>
+          <div class="panel-controls">
+            <button class="btn btn-sm btn-secondary" id="btnCloseEnsembleBuilder">Close Builder</button>
+          </div>
+        </div>
+
+        <div class="ensemble-builder-body" style="padding: 16px;">
+          <!-- Selected Members & Compatibility Summary -->
+          <div class="ensemble-members-bar" id="ensembleMembersBar">
+            <div class="members-label"><strong>Selected Members:</strong> <span id="ensembleMembersCount" class="text-accent">0 models selected</span></div>
+            <div id="ensembleMembersPills" class="members-pills-wrap" style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px;"></div>
+            <div id="ensembleCompatibilityNotice" class="compat-notice-box hidden" style="margin-top: 10px;"></div>
+          </div>
+
+          <!-- Optimizer Controls -->
+          <div class="ensemble-controls-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-top: 14px; align-items: end;">
+            <div class="form-group">
+              <label for="ensembleOptMode">
+                Optimizer Mode:
+                <button type="button" class="info-tip-badge" data-tooltip-key="opt_composite_ic_calib" title="Optimizer Guide">ⓘ</button>
+              </label>
+              <select id="ensembleOptMode" class="input-select full-width">
+                <option value="composite_ic_calib" selected>Composite IC &amp; Calibration (Recommended)</option>
+                <option value="top_k_sharpe">Top-K Portfolio Sharpe Ratio</option>
+                <option value="min_pinball">Minimum Multi-Quantile Pinball Loss</option>
+                <option value="equal">Equal Weight (1 / N)</option>
+                <option value="manual">Manual Weight Sliders</option>
+              </select>
+            </div>
+            <div class="form-group checkbox-group" style="padding-bottom: 8px;">
+              <label class="checkbox-inline" title="Evaluate on all available tickers in Parquet data rather than sample cross-section">
+                <input type="checkbox" id="ensembleFullUniverse" /> Full Cross-Section (All Tickers)
+              </label>
+            </div>
+            <div class="form-group">
+              <button type="button" class="btn btn-primary" id="btnPreviewEnsemble" style="height: 38px; width: 100%;">
+                ⚡ Optimize &amp; Backtest on Last 3 Months (63d)
+              </button>
+            </div>
+          </div>
+
+          <!-- Manual Weight Sliders Container (shown when manual mode chosen) -->
+          <div id="ensembleManualSlidersWrap" class="manual-sliders-wrap hidden" style="margin-top: 14px;"></div>
+
+          <!-- Evaluation Results Section -->
+          <div id="ensembleResultsWrap" class="ensemble-results-wrap hidden" style="margin-top: 20px;">
+            <h3 class="sub-heading">Standardized 63-Day Rolling Backtest Comparison</h3>
+            <div class="table-wrap">
+              <table class="data-table" id="ensembleComparisonTable">
+                <thead>
+                  <tr>
+                    <th>Blend / Model Configuration</th>
+                    <th>Optimizer Mode</th>
+                    <th>3M IC</th>
+                    <th>Top-5 Return</th>
+                    <th>Excess (Alpha vs SPY)</th>
+                    <th>Annualized Sharpe</th>
+                    <th>Max Drawdown</th>
+                    <th>Model Weights</th>
+                  </tr>
+                </thead>
+                <tbody id="ensembleComparisonTbody"></tbody>
+              </table>
+            </div>
+
+            <!-- Equity Curve Canvas -->
+            <div class="canvas-container" style="margin-top: 16px;">
+              <h4 class="chart-canvas-title" style="margin-bottom: 8px; font-size: 13px; font-weight: 700;">3-Month Cumulative Out-of-Sample Portfolio Equity Curves</h4>
+              <canvas id="ensembleEquityCanvas" height="320"></canvas>
+            </div>
+
+            <!-- Save Ensemble Form -->
+            <div class="save-ensemble-form" style="margin-top: 20px; padding: 14px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;">
+              <h4 class="sub-heading">💾 Save Ensemble to Model Catalog</h4>
+              <div class="form-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)) auto; gap: 12px; align-items: end;">
+                <div class="form-group">
+                  <label for="ensembleNameInput">Ensemble Name</label>
+                  <input type="text" id="ensembleNameInput" class="input-sm full-width" placeholder="e.g. Dual-Res Alpha Champion v1" />
+                </div>
+                <div class="form-group">
+                  <label for="ensembleNotesInput">Notes / Strategy Thesis</label>
+                  <input type="text" id="ensembleNotesInput" class="input-sm full-width" placeholder="e.g. 70% m1235 IC champ + 30% dual hourly intraday" />
+                </div>
+                <div class="form-group checkbox-group" style="padding-bottom: 8px;">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="ensembleSetActiveCheck" checked /> Set as Active Model
+                  </label>
+                </div>
+                <div class="form-group">
+                  <button type="button" class="btn btn-success" id="btnSaveEnsemble" style="height: 38px;">
+                    💾 Save Ensemble
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -514,6 +641,13 @@
       <div class="stock-header-bar">
         <div class="stock-header-left">
           <button class="btn btn-sm btn-secondary" id="btnBackToDashboard">&larr; Back to Dashboard</button>
+          <div class="btn-group stock-stepper-group" role="group" aria-label="Rapid stock review stepper">
+            <button type="button" class="btn btn-sm btn-secondary" id="btnDetailPrevStock" title="Previous stock in active list (shortcut: [)">&larr; Prev</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnDetailNextStock" title="Next stock in active list (shortcut: ])">Next &rarr;</button>
+          </div>
+          <button type="button" class="btn btn-sm btn-shortlist-action" id="btnDetailShortlistToggle" title="Toggle Shortlist status">
+            <span id="detailShortlistStar">☆</span> Shortlist
+          </button>
           <div class="stock-Identity">
             <div class="stock-ticker-row">
               <h1 id="detailTickerTitle">NVDA</h1>
@@ -526,6 +660,7 @@
             <div class="stock-latest-price" id="detailLatestPrice">$0.00</div>
             <div class="stock-latest-change" id="detailLatestChange">--</div>
             <div class="stock-latest-date" id="detailLatestDate">Last bar: --</div>
+            <div id="detailSessionInfoPill" class="session-info-pill hidden"></div>
           </div>
         </div>
 
@@ -577,6 +712,9 @@
           <button class="btn btn-secondary" id="btnRefreshStockCache" title="Call ML_stock/src/data_loader.py to update cached Parquet data for this ticker">
             Update Cache (data_loader.py)
           </button>
+          <button class="btn btn-secondary" id="btnRefreshDualCache" title="Fetch both 1d daily and 1h hourly bars into Parquet cache">
+            Update 1d + 1h Cache
+          </button>
         </div>
       </div>
 
@@ -594,7 +732,12 @@
                 </p>
               </div>
               <div class="panel-controls">
-                <div class="btn-group">
+                <div class="btn-group toggle-group" id="marketTimeframeToggle" role="group" aria-label="Chart Timeframe">
+                  <button type="button" class="btn btn-xs active" id="btnTimeframe1D" data-interval="1d" title="Daily End-of-Day bars">1D</button>
+                  <button type="button" class="btn btn-xs" id="btnTimeframe1H" data-interval="1h" title="Hourly intraday bars">1H</button>
+                  <button type="button" class="info-tip-badge" data-tooltip-key="timeframe_1d_1h" title="Timeframe Guide">ⓘ</button>
+                </div>
+                <div class="btn-group range-buttons-group" id="marketRangeButtonsGroup">
                   <button class="btn btn-xs active" data-range="90">3M</button>
                   <button class="btn btn-xs" data-range="180">6M</button>
                   <button class="btn btn-xs" data-range="320">1Y+</button>
@@ -697,8 +840,20 @@
             <label>Model Checkpoint</label>
             <select id="modalScreenModel" class="input-select full-width" title="Model checkpoint used for screening"></select>
           </div>
+          <div class="form-group full-width" style="grid-column: 1 / -1;">
+            <label>Region &amp; Universe Presets:</label>
+            <div class="universe-preset-pills" id="modalScreenPresetPills" style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">
+              <button type="button" class="btn btn-xs preset-pill active" data-preset="all">Global All</button>
+              <button type="button" class="btn btn-xs preset-pill" data-preset="us_core">US Core</button>
+              <button type="button" class="btn btn-xs preset-pill" data-preset="us_broad">US Broad</button>
+              <button type="button" class="btn btn-xs preset-pill" data-preset="europe">Europe</button>
+              <button type="button" class="btn btn-xs preset-pill" data-preset="asia">Asia</button>
+              <button type="button" class="btn btn-xs preset-pill" data-preset="indexes">ETFs &amp; Indexes</button>
+            </div>
+            <div id="modalScreenUniverseCheckboxes" class="universe-checkboxes-grid" style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; max-height: 80px; overflow-y: auto; padding: 4px; background: rgba(0,0,0,0.2); border-radius: 4px;"></div>
+          </div>
           <div class="form-group">
-            <label>Target Universe</label>
+            <label>Target Universe (Primary Fallback)</label>
             <select id="modalScreenUniverse" class="input-select full-width">
               <option value="all">All Universes + Local Parquet Memory</option>
               <option value="sp500">S&amp;P 500 (US Large Cap)</option>
@@ -711,14 +866,90 @@
             </select>
           </div>
           <div class="form-group">
+            <label for="modalScreenRankingMode">
+              Ranking Objective:
+              <button type="button" class="info-tip-badge" data-tooltip-key="mode_cone_sharpe" title="Objective Details">ⓘ</button>
+            </label>
+            <select id="modalScreenRankingMode" class="input-select full-width">
+              <option value="cone_sharpe" selected>Cone Sharpe Ratio (Expected Ret / Width)</option>
+              <option value="q50">Directional Median (q50)</option>
+              <option value="win_prob">Piecewise Win Probability P(Return > 0)</option>
+              <option value="convexity">Convexity (Asymmetric Upside Tail)</option>
+              <option value="volatility">Volatility Expansion (Spread)</option>
+              <option value="intraday_0d">0d Intraday Session Close</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="modalScreenHorizon">Target Horizon</label>
+            <select id="modalScreenHorizon" class="input-select full-width">
+              <option value="auto" selected>Auto (Model Default)</option>
+              <option value="0d">0d Intraday Close</option>
+              <option value="1d">1d (1 Day)</option>
+              <option value="2d">2d (2 Days)</option>
+              <option value="3d">3d (3 Days)</option>
+              <option value="5d">5d (5 Days)</option>
+              <option value="20d">20d (20 Days)</option>
+            </select>
+          </div>
+          <div class="form-group">
             <label>Top N Ranked per Category</label>
             <input type="number" id="modalScreenTopN" class="input-sm full-width" value="10" min="1" max="50" />
+          </div>
+          <div class="form-group full-width" style="grid-column: 1 / -1;">
+            <div id="modalScreenRankingPreview" class="strategy-preview-box" style="padding: 10px 14px; background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 6px; font-size: 12px;"></div>
+          </div>
+          <div class="form-group">
+            <label for="modalScreenNumPasses">
+              Consensus Passes:
+              <button type="button" class="info-tip-badge" data-tooltip-key="multipass_consensus" title="Multi-Pass Consensus">ⓘ</button>
+            </label>
+            <select id="modalScreenNumPasses" class="input-select full-width">
+              <option value="1">1 (Single Pass Fast)</option>
+              <option value="6" selected>6 Passes (Balanced Consensus)</option>
+              <option value="12">12 Passes (High Confidence)</option>
+              <option value="20">20 Passes (Institutional Screening)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="modalScreenCohortFraction">
+              Stock Cohort Fraction:
+              <button type="button" class="info-tip-badge" data-tooltip-key="cohort_fraction" title="Cohort Fraction">ⓘ</button>
+            </label>
+            <select id="modalScreenCohortFraction" class="input-select full-width">
+              <option value="0.35">35% Sub-Cohort</option>
+              <option value="0.50" selected>50% Sub-Cohort</option>
+              <option value="1.0">100% Full Universe</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="modalScreenMinAdv">
+              Min 20d ADV ($M USD):
+              <button type="button" class="info-tip-badge" data-tooltip-key="fx_liquidity_floor" title="FX Liquidity Floor">ⓘ</button>
+            </label>
+            <input type="number" id="modalScreenMinAdv" class="input-sm full-width" value="5.0" min="0" step="1" />
           </div>
           <div class="form-group">
             <label>Minimum Stock Price ($)</label>
             <input type="number" id="modalScreenMinPrice" class="input-sm full-width" value="5.0" step="0.5" min="0" />
           </div>
-          <div class="form-group checkbox-group">
+          <div class="form-group">
+            <label for="modalScreenMaxSector">
+              Max Stocks Per Sector:
+              <button type="button" class="info-tip-badge" data-tooltip-key="sector_cap_alpha" title="Sector Concentration Cap">ⓘ</button>
+            </label>
+            <select id="modalScreenMaxSector" class="input-select full-width">
+              <option value="0">0 (Unlimited / No Cap)</option>
+              <option value="2">2 Max per Sector</option>
+              <option value="3" selected>3 Max per Sector</option>
+              <option value="5">5 Max per Sector</option>
+            </select>
+          </div>
+          <div class="form-group checkbox-group" style="grid-column: 1 / -1;">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="modalScreenTermAlignment" checked />
+              Require Multi-Horizon Term Alignment (1d&rarr;5d)
+              <button type="button" class="info-tip-badge" data-tooltip-key="term_alignment" title="Term Structure Alignment">ⓘ</button>
+            </label>
             <label class="checkbox-inline">
               <input type="checkbox" id="modalScreenSaveAll" />
               Save predictions for all screened stocks (not just top hits)

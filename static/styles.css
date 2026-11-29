@@ -1418,4 +1418,411 @@ canvas {
   background: rgba(244, 63, 94, 0.12);
 }
 
+/* ==================== STRATEGY & MODE TOOLTIPS ==================== */
+.info-tip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #38bdf8;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 0;
+  margin-left: 5px;
+  cursor: pointer;
+  vertical-align: middle;
+  transition: all 0.18s ease;
+  user-select: none;
+}
+
+.info-tip-badge:hover {
+  background: #38bdf8;
+  color: #0f172a;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.5);
+  transform: scale(1.1);
+}
+
+.strategy-tooltip-card {
+  position: fixed;
+  z-index: 2000;
+  background: #0d131f;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  border-radius: 9px;
+  padding: 14px 16px;
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: auto;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  backdrop-filter: blur(8px);
+}
+
+.strategy-tooltip-card.hidden {
+  display: none !important;
+}
+
+.tip-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.tip-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.tip-close-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.tip-close-btn:hover {
+  color: #f43f5e;
+}
+
+.tip-formula-box {
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: #a5f3fc;
+  margin-bottom: 10px;
+  word-break: break-all;
+}
+
+.tip-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+  margin-bottom: 4px;
+}
+
+.tip-strategy-list {
+  margin: 0 0 10px 0;
+  padding-left: 18px;
+  color: #cbd5e1;
+}
+
+.tip-strategy-list li {
+  margin-bottom: 4px;
+}
+
+.tip-caveat-box {
+  background: rgba(245, 158, 11, 0.1);
+  border-left: 3px solid #f59e0b;
+  border-radius: 0 4px 4px 0;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: #fde68a;
+  line-height: 1.4;
+}
+
+/* ==================== NON-BLOCKING LIVE JOB BANNER ==================== */
+.job-banner {
+  position: sticky;
+  top: 56px;
+  z-index: 990;
+  background: linear-gradient(90deg, #091322, #0e1e35, #091322);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.4);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  padding: 8px 20px;
+  transition: all 0.25s ease;
+}
+
+.job-banner.hidden {
+  display: none !important;
+}
+
+.job-banner.banner-failed {
+  border-bottom-color: #f43f5e;
+  background: linear-gradient(90deg, #1f0a0e, #2e1017, #1f0a0e);
+}
+
+.job-banner.banner-completed {
+  border-bottom-color: #10b981;
+  background: linear-gradient(90deg, #071c14, #0d2e21, #071c14);
+}
+
+.job-banner-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  max-width: 1600px;
+  margin: 0 auto;
+}
+
+.job-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 260px;
+}
+
+.job-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid rgba(56, 189, 248, 0.25);
+  border-top-color: #38bdf8;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.job-spinner.spinning {
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.job-banner-title {
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.job-id-tag {
+  color: var(--text-muted);
+  font-family: monospace;
+  font-size: 11px;
+}
+
+.job-elapsed {
+  font-size: 11px;
+  color: #38bdf8;
+}
+
+.job-banner-step {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-banner-center {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 600px;
+}
+
+.job-progress-track {
+  flex: 1;
+  height: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 99px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.job-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  border-radius: 99px;
+  transition: width 0.3s ease;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
+}
+
+.job-progress-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #38bdf8;
+  min-width: 38px;
+  text-align: right;
+}
+
+.btn-cancel-job {
+  background: rgba(244, 63, 94, 0.15);
+  border: 1px solid rgba(244, 63, 94, 0.4);
+  color: #f43f5e;
+  border-radius: 5px;
+  font-weight: 600;
+  padding: 3px 10px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.btn-cancel-job:hover {
+  background: #f43f5e;
+  color: white;
+}
+
+/* ==================== SHORTLIST PINNING ==================== */
+.btn-shortlist-star {
+  background: transparent;
+  border: none;
+  color: #64748b;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 5px;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.15s ease;
+  user-select: none;
+}
+
+.btn-shortlist-star:hover {
+  color: #fbbf24;
+  transform: scale(1.18);
+}
+
+.btn-shortlist-star.is-shortlisted {
+  color: #f59e0b;
+  text-shadow: 0 0 8px rgba(245, 158, 11, 0.55);
+}
+
+.btn-shortlist-action {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.btn-shortlist-action:hover {
+  background: rgba(245, 158, 11, 0.25);
+  color: #fef3c7;
+}
+
+.btn-shortlist-filter {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+  font-weight: 600;
+  border-radius: 5px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.btn-shortlist-filter.active {
+  background: #f59e0b;
+  color: #0f172a;
+  border-color: #f59e0b;
+}
+
+.shortlist-count-badge {
+  background: rgba(0, 0, 0, 0.35);
+  color: inherit;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  margin-left: 3px;
+}
+
+/* ==================== RAPID REVIEW STEPPER & TIMEFRAME ==================== */
+.stock-stepper-group {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.session-info-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  padding: 2px 8px;
+  border-radius: 99px;
+  margin-top: 4px;
+}
+
+/* ==================== ENSEMBLE BADGES & CONVICTION ==================== */
+.badge-ensemble {
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.25), rgba(16, 185, 129, 0.2));
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  color: #d8b4fe;
+  font-weight: 700;
+}
+
+.badge-model-dual {
+  background: rgba(6, 182, 212, 0.18);
+  border: 1px solid rgba(6, 182, 212, 0.45);
+  color: #22d3ee;
+  font-weight: 700;
+}
+
+.badge-conviction-high {
+  background: rgba(16, 185, 129, 0.2);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #34d399;
+  font-weight: 700;
+}
+
+.badge-conviction-mid {
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: #38bdf8;
+  font-weight: 600;
+}
+
+.badge-conviction-low {
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: #94a3b8;
+}
+
+.compat-notice-box {
+  background: rgba(56, 189, 248, 0.08);
+  border-left: 3px solid #38bdf8;
+  border-radius: 0 6px 6px 0;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: #bae6fd;
+}
+
+.preset-pill {
+  border-radius: 99px !important;
+  font-size: 11px !important;
+  padding: 2px 10px !important;
+}
+
+.preset-pill.active {
+  background: #38bdf8 !important;
+  color: #0f172a !important;
+  border-color: #38bdf8 !important;
+  font-weight: 700;
+}
+
+.universe-chk-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 4px;
+}
+
+.universe-chk-label:hover {
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+
 

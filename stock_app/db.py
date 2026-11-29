@@ -107,6 +107,59 @@ class StockAppDatabase:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS model_configs (
+                    config_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'ensemble',
+                    resolution TEXT NOT NULL DEFAULT '1d',
+                    horizon_unit TEXT NOT NULL DEFAULT 'd',
+                    milestones_json TEXT NOT NULL,
+                    quantiles_json TEXT NOT NULL,
+                    members_json TEXT NOT NULL,
+                    optimizer_mode TEXT NOT NULL DEFAULT 'composite_ic_calib',
+                    notes TEXT DEFAULT '',
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS model_evaluations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    config_id TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'single',
+                    created_at TEXT NOT NULL,
+                    window_start TEXT NOT NULL,
+                    window_end TEXT NOT NULL,
+                    trading_days INTEGER NOT NULL DEFAULT 63,
+                    queries_per_date INTEGER NOT NULL DEFAULT 256,
+                    top_k INTEGER NOT NULL DEFAULT 5,
+                    is_strictly_oos INTEGER NOT NULL DEFAULT 1,
+                    metrics_json TEXT NOT NULL,
+                    equity_curves_json TEXT NOT NULL,
+                    members_snapshot_json TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_model_evals_config
+                    ON model_evaluations(config_id, created_at DESC, id DESC);
+
+                CREATE TABLE IF NOT EXISTS shortlist (
+                    ticker TEXT PRIMARY KEY,
+                    name TEXT,
+                    sector TEXT,
+                    universe TEXT,
+                    added_at TEXT NOT NULL,
+                    anchor_price REAL,
+                    source_config_id TEXT,
+                    note TEXT DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_model_configs_pinned
+                    ON model_configs(is_pinned DESC, updated_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_shortlist_added_at
+                    ON shortlist(added_at DESC, ticker ASC);
                 """
             )
 
@@ -808,10 +861,382 @@ class StockAppDatabase:
                 f"SELECT COUNT(DISTINCT ticker) FROM predictions {where_pred}",
                 tuple(params),
             ).fetchone()[0]
+            saved_ensembles = conn.execute(
+                "SELECT COUNT(*) FROM model_configs WHERE kind = 'ensemble'"
+            ).fetchone()[0]
+            shortlist_count = conn.execute(
+                "SELECT COUNT(*) FROM shortlist"
+            ).fetchone()[0]
             return {
                 "total_predictions": int(total_preds),
                 "manual_predictions": int(manual_preds),
                 "screen_hit_predictions": int(screen_preds),
                 "screening_runs": int(screen_runs),
                 "tracked_stocks": int(tracked_stocks),
+                "saved_ensembles": int(saved_ensembles),
+                "shortlist_count": int(shortlist_count),
             }
+
+    @staticmethod
+    def _row_to_model_config(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        return {
+            "config_id": d["config_id"],
+            "name": d["name"],
+            "kind": d.get("kind") or "ensemble",
+            "resolution": d.get("resolution") or "1d",
+            "horizon_unit": d.get("horizon_unit") or "d",
+            "milestones": json.loads(d["milestones_json"]) if d.get("milestones_json") else [],
+            "quantiles": json.loads(d["quantiles_json"]) if d.get("quantiles_json") else [],
+            "members": json.loads(d["members_json"]) if d.get("members_json") else [],
+            "optimizer_mode": d.get("optimizer_mode") or "composite_ic_calib",
+            "notes": d.get("notes") or "",
+            "is_pinned": bool(d.get("is_pinned", 0)),
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+        }
+
+    @staticmethod
+    def _row_to_model_evaluation(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        members_snap = None
+        if d.get("members_snapshot_json") is not None:
+            try:
+                members_snap = json.loads(d["members_snapshot_json"])
+            except Exception:
+                members_snap = None
+        return {
+            "id": int(d["id"]),
+            "config_id": d["config_id"],
+            "kind": d.get("kind") or "single",
+            "created_at": d["created_at"],
+            "window_start": d["window_start"],
+            "window_end": d["window_end"],
+            "trading_days": int(d.get("trading_days", 63)),
+            "queries_per_date": int(d.get("queries_per_date", 256)),
+            "top_k": int(d.get("top_k", 5)),
+            "is_strictly_oos": bool(d.get("is_strictly_oos", 1)),
+            "metrics": json.loads(d["metrics_json"]) if d.get("metrics_json") else {},
+            "equity_curves": json.loads(d["equity_curves_json"]) if d.get("equity_curves_json") else {},
+            "members_snapshot": members_snap,
+        }
+
+    @staticmethod
+    def _row_to_shortlist(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        tags = []
+        if d.get("tags_json"):
+            try:
+                tags = json.loads(d["tags_json"])
+            except Exception:
+                tags = []
+        return {
+            "ticker": d["ticker"],
+            "name": d.get("name") or d["ticker"],
+            "sector": d.get("sector") or "Equities",
+            "universe": d.get("universe") or "custom",
+            "added_at": d["added_at"],
+            "anchor_price": float(d["anchor_price"]) if d.get("anchor_price") is not None else None,
+            "source_config_id": d.get("source_config_id"),
+            "note": d.get("note") or "",
+            "tags": tags,
+        }
+
+    def save_model_config(
+        self,
+        config_id: str,
+        name: str,
+        kind: str = "ensemble",
+        resolution: str = "1d",
+        horizon_unit: str = "d",
+        milestones: Optional[List[int]] = None,
+        quantiles: Optional[List[float]] = None,
+        members: Optional[List[Dict[str, Any]]] = None,
+        optimizer_mode: str = "composite_ic_calib",
+        notes: str = "",
+        is_pinned: bool = False,
+    ) -> Dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        milestones_val = milestones if milestones is not None else [1, 2]
+        quantiles_val = quantiles if quantiles is not None else [0.1, 0.5, 0.9]
+        members_val = members if members is not None else []
+        is_pinned_int = 1 if is_pinned else 0
+
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO model_configs (
+                    config_id, name, kind, resolution, horizon_unit,
+                    milestones_json, quantiles_json, members_json,
+                    optimizer_mode, notes, is_pinned, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(config_id) DO UPDATE SET
+                    name = excluded.name,
+                    kind = excluded.kind,
+                    resolution = excluded.resolution,
+                    horizon_unit = excluded.horizon_unit,
+                    milestones_json = excluded.milestones_json,
+                    quantiles_json = excluded.quantiles_json,
+                    members_json = excluded.members_json,
+                    optimizer_mode = excluded.optimizer_mode,
+                    notes = excluded.notes,
+                    is_pinned = excluded.is_pinned,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    config_id,
+                    name,
+                    kind,
+                    resolution,
+                    horizon_unit,
+                    safe_json_dumps(milestones_val),
+                    safe_json_dumps(quantiles_val),
+                    safe_json_dumps(members_val),
+                    optimizer_mode,
+                    notes,
+                    is_pinned_int,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM model_configs WHERE config_id = ?", (config_id,)
+            ).fetchone()
+            return self._row_to_model_config(row)
+
+    def get_model_config(self, config_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM model_configs WHERE config_id = ?", (config_id,)
+            ).fetchone()
+            return self._row_to_model_config(row) if row else None
+
+    def list_model_configs(self, kind: Optional[str] = None) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if kind and kind != "all":
+            clauses.append("kind = ?")
+            params.append(kind)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM model_configs
+                {where_sql}
+                ORDER BY is_pinned DESC, updated_at DESC
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._row_to_model_config(r) for r in rows]
+
+    def delete_model_config(self, config_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT kind FROM model_configs WHERE config_id = ?", (config_id,)
+            ).fetchone()
+            is_ensemble = (row and row["kind"] == "ensemble") or config_id.startswith("ens")
+            cur = conn.execute(
+                "DELETE FROM model_configs WHERE config_id = ?", (config_id,)
+            )
+            if is_ensemble:
+                conn.execute(
+                    "DELETE FROM model_evaluations WHERE config_id = ?", (config_id,)
+                )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def save_model_evaluation(
+        self,
+        config_id: str,
+        kind: str,
+        window_start: str,
+        window_end: str,
+        trading_days: int,
+        queries_per_date: int,
+        top_k: int,
+        is_strictly_oos: bool,
+        metrics: Dict[str, Any],
+        equity_curves: Dict[str, Any],
+        members_snapshot: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        members_snap_json = (
+            safe_json_dumps(members_snapshot) if members_snapshot is not None else None
+        )
+
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO model_evaluations (
+                    config_id, kind, created_at, window_start, window_end,
+                    trading_days, queries_per_date, top_k, is_strictly_oos,
+                    metrics_json, equity_curves_json, members_snapshot_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    config_id,
+                    kind or "single",
+                    now_iso,
+                    str(window_start),
+                    str(window_end),
+                    int(trading_days),
+                    int(queries_per_date),
+                    int(top_k),
+                    1 if is_strictly_oos else 0,
+                    safe_json_dumps(metrics),
+                    safe_json_dumps(equity_curves),
+                    members_snap_json,
+                ),
+            )
+            eval_id = cur.lastrowid
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM model_evaluations WHERE id = ?", (eval_id,)
+            ).fetchone()
+            return self._row_to_model_evaluation(row)
+
+    def get_latest_evaluations_map(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                WITH ranked AS (
+                    SELECT
+                        *,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY config_id
+                            ORDER BY created_at DESC, id DESC
+                        ) AS rn
+                    FROM model_evaluations
+                )
+                SELECT * FROM ranked WHERE rn = 1
+                """
+            ).fetchall()
+            return {r["config_id"]: self._row_to_model_evaluation(r) for r in rows}
+
+    def get_model_evaluations(
+        self, config_id: str, limit: int = 20
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM model_evaluations
+                WHERE config_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (config_id, int(limit)),
+            ).fetchall()
+            return [self._row_to_model_evaluation(r) for r in rows]
+
+    def upsert_shortlist_item(
+        self,
+        ticker: str,
+        name: Optional[str] = None,
+        sector: Optional[str] = None,
+        universe: Optional[str] = None,
+        anchor_price: Optional[float] = None,
+        source_config_id: Optional[str] = None,
+        note: str = "",
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        ticker_clean = ticker.upper().strip()
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM shortlist WHERE ticker = ?", (ticker_clean,)
+            ).fetchone()
+            if existing is None:
+                final_name = name or ticker_clean
+                final_sector = sector or "Equities"
+                final_universe = universe or "custom"
+                final_price = float(anchor_price) if anchor_price is not None else None
+                final_source = source_config_id
+                final_note = note or ""
+                final_tags = tags if tags is not None else []
+                conn.execute(
+                    """
+                    INSERT INTO shortlist (
+                        ticker, name, sector, universe, added_at,
+                        anchor_price, source_config_id, note, tags_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ticker_clean,
+                        final_name,
+                        final_sector,
+                        final_universe,
+                        now_iso,
+                        final_price,
+                        final_source,
+                        final_note,
+                        safe_json_dumps(final_tags),
+                    ),
+                )
+            else:
+                final_name = name if name is not None else existing["name"]
+                final_sector = sector if sector is not None else existing["sector"]
+                final_universe = universe if universe is not None else existing["universe"]
+                final_price = (
+                    float(anchor_price) if anchor_price is not None else existing["anchor_price"]
+                )
+                final_source = (
+                    source_config_id if source_config_id is not None else existing["source_config_id"]
+                )
+                final_note = note if note != "" else (existing["note"] or "")
+                final_tags = (
+                    tags
+                    if tags is not None
+                    else (json.loads(existing["tags_json"]) if existing["tags_json"] else [])
+                )
+                conn.execute(
+                    """
+                    UPDATE shortlist SET
+                        name = ?,
+                        sector = ?,
+                        universe = ?,
+                        anchor_price = ?,
+                        source_config_id = ?,
+                        note = ?,
+                        tags_json = ?
+                    WHERE ticker = ?
+                    """,
+                    (
+                        final_name,
+                        final_sector,
+                        final_universe,
+                        final_price,
+                        final_source,
+                        final_note,
+                        safe_json_dumps(final_tags),
+                        ticker_clean,
+                    ),
+                )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM shortlist WHERE ticker = ?", (ticker_clean,)
+            ).fetchone()
+            return self._row_to_shortlist(row)
+
+    def list_shortlist(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM shortlist
+                ORDER BY added_at DESC, ticker ASC
+                """
+            ).fetchall()
+            return [self._row_to_shortlist(r) for r in rows]
+
+    def remove_shortlist_item(self, ticker: str) -> bool:
+        ticker_clean = ticker.upper().strip()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM shortlist WHERE ticker = ?", (ticker_clean,)
+            )
+            conn.commit()
+            return cur.rowcount > 0
+

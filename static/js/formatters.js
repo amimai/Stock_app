@@ -147,7 +147,22 @@ export function getHorizonMetrics(item, horizon = "2d") {
     return null;
   };
 
-  if (horizon === "1d") {
+  if (horizon === "0d") {
+    const r50 = sum.day0_ret_50 ?? sum.ret_0d_50 ?? null;
+    const r10 = sum.day0_ret_10 ?? sum.ret_0d_10 ?? null;
+    const r90 = sum.day0_ret_90 ?? sum.ret_0d_90 ?? null;
+    return {
+      ret_50: r50,
+      ret_10: r10,
+      ret_90: r90,
+      price_10: calcPx(sum.price_0d_10, r10),
+      price_50: calcPx(sum.price_0d_50, r50),
+      price_90: calcPx(sum.price_0d_90, r90),
+      medPct: calcMedPct(r50),
+      spreadPct: calcSpreadPct(sum.volatility_spread_0d ?? sum.spread_0d, r10, r90),
+      skew: sum.skew_0d ?? null,
+    };
+  } else if (horizon === "1d") {
     const r50 = sum.day1_ret_50 ?? sum.ret_1d_50 ?? null;
     const r10 = sum.day1_ret_10 ?? sum.ret_1d_10 ?? null;
     const r90 = sum.day1_ret_90 ?? sum.ret_1d_90 ?? null;
@@ -243,6 +258,17 @@ export function renderModelBadge(runId, modelObj = null) {
 
   // 2. Clean fallbacks for historical unindexed run IDs
   const s = String(runId).toLowerCase();
+
+  // Ensemble badge
+  if (m?.kind === "ensemble" || s.startsWith("ens_")) {
+    const ensName = m?.name ? escapeHtml(m.name) : safeId;
+    return `<span class="badge badge-ensemble" title="Ensemble Blend: ${safeId}">🔀 ${ensName}</span>`;
+  }
+
+  // Dual resolution badge
+  if (m?.resolution === "dual_1d_1h" || s.includes("dual_1d_1h") || s.includes("dual")) {
+    return `<span class="badge badge-model-dual" title="Dual Resolution: ${safeId}">⚡ Dual 1D+1H</span>`;
+  }
   if (s.includes("17-03-05_15y_20feat_m1235_ic") || s.includes("21-31-58_15y_20feat_m1235_ic")) {
     return `<span class="badge badge-champion" title="Overall Champion (m1235): ${safeId}${champRole}">🏆 m1235 IC Champion</span>`;
   }
@@ -312,4 +338,48 @@ export function renderCategoryBadges(source, screenCat) {
     });
   }
   return html.join(" ");
+}
+
+export function renderShortlistStar(ticker, isPinned, extraClass = "") {
+  const safeTicker = escapeHtml(ticker);
+  const activeCls = isPinned ? "is-shortlisted" : "";
+  const icon = isPinned ? "★" : "☆";
+  const title = isPinned ? `Remove ${safeTicker} from Shortlist` : `Add ${safeTicker} to Shortlist`;
+  return `<button type="button" class="btn-shortlist-star ${activeCls} ${extraClass}" data-action="toggle-shortlist" data-ticker="${safeTicker}" title="${title}">${icon}</button>`;
+}
+
+export function fmtConeSharpe(sharpe) {
+  if (sharpe === null || sharpe === undefined || isNaN(sharpe)) {
+    return '<span class="text-muted">--</span>';
+  }
+  const val = Number(sharpe);
+  const cls = val >= 0.35 ? "text-bull font-bold" : val >= 0 ? "text-main" : "text-bear";
+  return `<span class="${cls} font-mono">${val.toFixed(2)}</span>`;
+}
+
+export function fmtWinProb(prob) {
+  if (prob === null || prob === undefined || isNaN(prob)) {
+    return '<span class="text-muted">--</span>';
+  }
+  const pct = Number(prob) <= 1.0 ? Number(prob) * 100 : Number(prob);
+  const cls = pct >= 60 ? "text-bull font-bold" : pct >= 50 ? "text-main" : "text-bear";
+  return `<span class="${cls} font-mono">${pct.toFixed(1)}%</span>`;
+}
+
+export function fmtConviction(score) {
+  if (score === null || score === undefined || isNaN(score)) {
+    return '<span class="text-muted">--</span>';
+  }
+  const val = Math.round(Number(score));
+  const cls = val >= 75 ? "badge-conviction-high" : val >= 55 ? "badge-conviction-mid" : "badge-conviction-low";
+  return `<span class="badge ${cls} font-mono">${val}</span>`;
+}
+
+export function fmtTermStructure(isAligned) {
+  if (isAligned === true || isAligned === 1) {
+    return '<span class="badge badge-bullish" title="Term alignment (monotonic sign across horizons 1d through 5d)">↑ Aligned</span>';
+  } else if (isAligned === false || isAligned === 0) {
+    return '<span class="badge badge-muted" title="Mixed term structure">Mixed</span>';
+  }
+  return '<span class="text-muted">--</span>';
 }

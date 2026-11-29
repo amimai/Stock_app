@@ -3,7 +3,7 @@
  * Screening Call History, and Specific Prediction Call History.
  */
 
-import { AppState, apiFetch, showToast } from "../state.js";
+import { AppState, apiFetch, showToast, isShortlisted, toggleShortlist, updateShortlistBadges } from "../state.js";
 import {
   escapeHtml,
   formatDate,
@@ -13,6 +13,9 @@ import {
   getHorizonMetrics,
   renderModelBadge,
   renderCategoryBadges,
+  renderShortlistStar,
+  fmtConeSharpe,
+  fmtWinProb,
 } from "../formatters.js";
 import { openStockDetail, quickRunPrediction } from "./stock_detail.js";
 import { inspectScreeningRun } from "./screening_inspector.js";
@@ -25,6 +28,19 @@ export async function loadOverview() {
       `/api/overview?source=${encodeURIComponent(sourceFilter)}&model_run=${encodeURIComponent(modelFilter)}`
     );
     AppState.overview = data;
+
+    // Sync shortlist from overview or fallback
+    if (Array.isArray(data.shortlist)) {
+      AppState.shortlist = data.shortlist;
+      AppState.shortlistTickers = new Set(data.shortlist.map((x) => (x.ticker || "").toUpperCase()));
+    }
+    updateShortlistBadges();
+
+    // Sync active jobs if present
+    if (Array.isArray(data.active_jobs)) {
+      AppState.activeJobs = data.active_jobs;
+    }
+
     renderDashboardOverview();
   } catch (err) {
     showToast("Failed loading overview: " + err.message, true);
@@ -218,6 +234,8 @@ export function setTrackedViewMode(mode) {
   AppState.trackedViewMode = mode;
   const btnDir = document.getElementById("btnModeDirectional");
   const btnVol = document.getElementById("btnModeVolatility");
+  const btnSharpe = document.getElementById("btnModeConeSharpe");
+  const btnWin = document.getElementById("btnModeWinProb");
   const thMetric = document.getElementById("thTrackedMetricTitle");
   const thRange = document.getElementById("thTrackedRangeTitle");
   const colFilterSelect = document.getElementById("filterTracked2dRange");
@@ -227,9 +245,12 @@ export function setTrackedViewMode(mode) {
   const customRow = document.getElementById("filterTracked2dCustomRow");
   const curHorizon = AppState.activeHorizon || "2d";
 
+  btnDir?.classList.toggle("active", mode === "directional");
+  btnVol?.classList.toggle("active", mode === "volatility");
+  btnSharpe?.classList.toggle("active", mode === "cone_sharpe");
+  btnWin?.classList.toggle("active", mode === "win_prob");
+
   if (mode === "volatility") {
-    btnDir?.classList.remove("active");
-    btnVol?.classList.add("active");
     if (thMetric) thMetric.textContent = `${curHorizon} Volatility Spread`;
     if (thRange) thRange.innerHTML = "Directional &amp; Combined % Band";
 
@@ -257,9 +278,63 @@ export function setTrackedViewMode(mode) {
     }
     if (minInput) minInput.placeholder = "Min Spread %";
     if (maxInput) maxInput.placeholder = "Max Spread %";
+  } else if (mode === "cone_sharpe") {
+    if (thMetric) thMetric.textContent = `${curHorizon} Cone Sharpe`;
+    if (thRange) thRange.textContent = "Expected Ret & Spread";
+
+    if (colFilterSelect) {
+      colFilterSelect.title = `Filter by ${curHorizon} Cone Sharpe ratio`;
+      colFilterSelect.innerHTML = `
+        <option value="all">All Sharpe Tiers</option>
+        <option value="sharpe_gt_50">&gt; 0.50 (High Quality Alpha)</option>
+        <option value="sharpe_gt_35">&gt; 0.35 (Strong Conviction)</option>
+        <option value="sharpe_0_35">0.00 to 0.35 (Modest)</option>
+        <option value="sharpe_neg">&lt; 0.00 (Negative Drift)</option>
+        <option value="0.5_1.0">0.50% to 1.00%</option>
+        <option value="custom">Custom Sharpe...</option>
+      `;
+    }
+    if (sortSelect) {
+      sortSelect.title = `Sort by ${curHorizon} Cone Sharpe`;
+      const cur = sortSelect.value;
+      sortSelect.innerHTML = `
+        <option value="none">Sort: Default</option>
+        <option value="desc">Sort: Highest Sharpe (High → Low)</option>
+        <option value="asc">Sort: Lowest Sharpe (Low → High)</option>
+      `;
+      sortSelect.value = cur;
+    }
+    if (minInput) minInput.placeholder = "Min Sharpe";
+    if (maxInput) maxInput.placeholder = "Max Sharpe";
+  } else if (mode === "win_prob") {
+    if (thMetric) thMetric.textContent = `${curHorizon} Win Prob P(r>0)`;
+    if (thRange) thRange.textContent = "80% Range & Px Target";
+
+    if (colFilterSelect) {
+      colFilterSelect.title = `Filter by ${curHorizon} Win Probability %`;
+      colFilterSelect.innerHTML = `
+        <option value="all">All Probabilities</option>
+        <option value="prob_gt_70">&ge; 70% (Very High Hit Rate)</option>
+        <option value="prob_gt_60">&ge; 60% (Favorable Alpha)</option>
+        <option value="prob_50_60">50% to 60% (Slight Edge)</option>
+        <option value="prob_lt_50">&lt; 50% (Bearish Tilt)</option>
+        <option value="0.5_1.0">0.50% to 1.00%</option>
+        <option value="custom">Custom Prob...</option>
+      `;
+    }
+    if (sortSelect) {
+      sortSelect.title = `Sort by ${curHorizon} Win Probability`;
+      const cur = sortSelect.value;
+      sortSelect.innerHTML = `
+        <option value="none">Sort: Default</option>
+        <option value="desc">Sort: Highest Prob (High → Low)</option>
+        <option value="asc">Sort: Lowest Prob (Low → High)</option>
+      `;
+      sortSelect.value = cur;
+    }
+    if (minInput) minInput.placeholder = "Min Prob %";
+    if (maxInput) maxInput.placeholder = "Max Prob %";
   } else {
-    btnDir?.classList.add("active");
-    btnVol?.classList.remove("active");
     if (thMetric) thMetric.textContent = `${curHorizon} Median (50%)`;
     if (thRange) thRange.textContent = "80% Range [10%–90%]";
 
@@ -352,12 +427,20 @@ export function renderTrackedStocksTable() {
   if (!tbody || !AppState.overview) return;
 
   const allStocks = AppState.overview.tracked_stocks || [];
-  const isVolMode = AppState.trackedViewMode === "volatility";
+  const mode = AppState.trackedViewMode || "directional";
+  const isVolMode = mode === "volatility";
   const curHorizon = AppState.activeHorizon || "2d";
 
   const thMetric = document.getElementById("thTrackedMetricTitle");
   if (thMetric) {
-    thMetric.textContent = isVolMode ? `${curHorizon} Volatility Spread` : `${curHorizon} Median (50%)`;
+    thMetric.textContent =
+      mode === "volatility"
+        ? `${curHorizon} Volatility Spread`
+        : mode === "cone_sharpe"
+        ? `${curHorizon} Cone Sharpe`
+        : mode === "win_prob"
+        ? `${curHorizon} Win Prob P(r>0)`
+        : `${curHorizon} Median (50%)`;
   }
 
   // Column filter inputs
@@ -376,7 +459,7 @@ export function renderTrackedStocksTable() {
   let minBound = null;
   let maxBound = null;
 
-  if (isVolMode) {
+  if (mode === "volatility") {
     if (range2d === "vol_gt_6") {
       minBound = 6.0;
     } else if (range2d === "vol_3_6") {
@@ -389,6 +472,48 @@ export function renderTrackedStocksTable() {
     } else if (range2d === "vol_4_8") {
       minBound = 4.0;
       maxBound = 8.0;
+    } else if (range2d === "custom") {
+      if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
+        minBound = Number(minInputVal);
+      }
+      if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
+        maxBound = Number(maxInputVal);
+      }
+    }
+  } else if (mode === "cone_sharpe") {
+    if (range2d === "sharpe_gt_50") {
+      minBound = 0.50;
+    } else if (range2d === "sharpe_gt_35") {
+      minBound = 0.35;
+    } else if (range2d === "sharpe_0_35") {
+      minBound = 0.00;
+      maxBound = 0.35;
+    } else if (range2d === "sharpe_neg") {
+      maxBound = 0.00;
+    } else if (range2d === "0.5_1.0") {
+      minBound = 0.50;
+      maxBound = 1.00;
+    } else if (range2d === "custom") {
+      if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
+        minBound = Number(minInputVal);
+      }
+      if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
+        maxBound = Number(maxInputVal);
+      }
+    }
+  } else if (mode === "win_prob") {
+    if (range2d === "prob_gt_70") {
+      minBound = 70.0;
+    } else if (range2d === "prob_gt_60") {
+      minBound = 60.0;
+    } else if (range2d === "prob_50_60") {
+      minBound = 50.0;
+      maxBound = 60.0;
+    } else if (range2d === "prob_lt_50") {
+      maxBound = 50.0;
+    } else if (range2d === "0.5_1.0") {
+      minBound = 50.0;
+      maxBound = 60.0;
     } else if (range2d === "custom") {
       if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
         minBound = Number(minInputVal);
@@ -435,7 +560,35 @@ export function renderTrackedStocksTable() {
   const topFilterCat = document.getElementById("trackedFilterSelect")?.value || "all";
   const topSearchQ = (document.getElementById("trackedSearchInput")?.value || "").trim().toUpperCase();
 
+  function getItemMetricVal(item, horizon) {
+    const hMetrics = getHorizonMetrics(item, horizon);
+    if (mode === "volatility") {
+      return hMetrics.spreadPct;
+    } else if (mode === "cone_sharpe") {
+      if (hMetrics.ret_50 === null || hMetrics.ret_50 === undefined) return null;
+      const sp = (hMetrics.ret_90 !== undefined && hMetrics.ret_10 !== undefined)
+        ? Math.max(0.001, Number(hMetrics.ret_90) - Number(hMetrics.ret_10))
+        : 0.04;
+      return Math.round((Number(hMetrics.ret_50) / sp) * 100) / 100;
+    } else if (mode === "win_prob") {
+      if (hMetrics.ret_50 === null || hMetrics.ret_50 === undefined) return null;
+      const r50 = Number(hMetrics.ret_50);
+      const sp = (hMetrics.ret_90 !== undefined && hMetrics.ret_10 !== undefined)
+        ? Math.max(0.001, Number(hMetrics.ret_90) - Number(hMetrics.ret_10))
+        : 0.04;
+      const prob = Math.min(0.99, Math.max(0.01, 0.50 + (r50 / sp) * 0.40)) * 100;
+      return Math.round(prob * 10) / 10;
+    } else {
+      return hMetrics.medPct;
+    }
+  }
+
   const list = allStocks.filter((item) => {
+    // Shortlist filter
+    if (AppState.shortlistFilterActive && !isShortlisted(item.ticker)) {
+      return false;
+    }
+
     // Model filter
     if (modelFilter !== "all") {
       const rId = item.latest_run_id || "default";
@@ -502,8 +655,7 @@ export function renderTrackedStocksTable() {
 
     // 6. Metric Range filter for currently selected horizon
     if (minBound !== null || maxBound !== null) {
-      const hMetrics = getHorizonMetrics(item, curHorizon);
-      const val = isVolMode ? hMetrics.spreadPct : hMetrics.medPct;
+      const val = getItemMetricVal(item, curHorizon);
       if (val === null) return false;
       if (minBound !== null && val < minBound) return false;
       if (maxBound !== null && val > maxBound) return false;
@@ -512,29 +664,16 @@ export function renderTrackedStocksTable() {
     return true;
   });
 
-  // Sort by Metric (Median in directional mode, Spread in volatility mode)
+  // Sort by Metric
   const sort2d = document.getElementById("filterTracked2dSort")?.value || "none";
-  if (sort2d === "desc") {
+  if (sort2d === "desc" || sort2d === "asc") {
     list.sort((a, b) => {
-      const hA = getHorizonMetrics(a, curHorizon);
-      const hB = getHorizonMetrics(b, curHorizon);
-      const vA = isVolMode ? hA.spreadPct : hA.medPct;
-      const vB = isVolMode ? hB.spreadPct : hB.medPct;
+      const vA = getItemMetricVal(a, curHorizon);
+      const vB = getItemMetricVal(b, curHorizon);
       if (vA === null && vB === null) return 0;
       if (vA === null) return 1;
       if (vB === null) return -1;
-      return vB - vA;
-    });
-  } else if (sort2d === "asc") {
-    list.sort((a, b) => {
-      const hA = getHorizonMetrics(a, curHorizon);
-      const hB = getHorizonMetrics(b, curHorizon);
-      const vA = isVolMode ? hA.spreadPct : hA.medPct;
-      const vB = isVolMode ? hB.spreadPct : hB.medPct;
-      if (vA === null && vB === null) return 0;
-      if (vA === null) return 1;
-      if (vB === null) return -1;
-      return vA - vB;
+      return sort2d === "desc" ? vB - vA : vA - vB;
     });
   }
 
@@ -543,10 +682,10 @@ export function renderTrackedStocksTable() {
   if (sortIcon) {
     if (sort2d === "desc") {
       sortIcon.textContent = "▼";
-      sortIcon.title = isVolMode ? `Sorted: Widest ${curHorizon} Spread First` : `Sorted: Highest ${curHorizon} Return First`;
+      sortIcon.title = `Sorted: Highest ${curHorizon} First`;
     } else if (sort2d === "asc") {
       sortIcon.textContent = "▲";
-      sortIcon.title = isVolMode ? `Sorted: Narrowest ${curHorizon} Spread First` : `Sorted: Lowest ${curHorizon} Return First`;
+      sortIcon.title = `Sorted: Lowest ${curHorizon} First`;
     } else {
       sortIcon.textContent = "⇅";
       sortIcon.title = "Click to toggle sort";
@@ -565,6 +704,10 @@ export function renderTrackedStocksTable() {
       badgeEl.className = "badge badge-universe tracked-count-badge";
     }
   }
+
+  // Synchronize rapid navigation list
+  AppState.activeNavigationList = list.map((x) => x.ticker);
+  AppState.activeNavigationContext = AppState.shortlistFilterActive ? "shortlist" : "tracked";
 
   if (!list.length) {
     tbody.innerHTML = `
@@ -603,11 +746,12 @@ export function renderTrackedStocksTable() {
       const safeSector = escapeHtml(item.sector || "--");
       const safeUniverse = escapeHtml(item.universe || "");
       const predId = item.latest_prediction_id ? Number(item.latest_prediction_id) : "";
+      const isPinned = isShortlisted(item.ticker);
 
       let metricCell = "";
       let rangeCell = "";
 
-      if (isVolMode) {
+      if (mode === "volatility") {
         const spreadVal = hMetrics.spreadPct;
         const spreadStr = spreadVal !== null ? `${spreadVal.toFixed(2)}% spread` : "--";
         const halfMoveStr = spreadVal !== null ? `±${(spreadVal / 2).toFixed(2)}%` : "";
@@ -629,6 +773,14 @@ export function renderTrackedStocksTable() {
             </div>
             <div class="range-span-sm font-mono text-muted">${p10} – ${p90}</div>
           </div>`;
+      } else if (mode === "cone_sharpe") {
+        const val = getItemMetricVal(item, curHorizon);
+        metricCell = `<div class="col-nowrap">${fmtConeSharpe(val)} <span class="text-muted" style="font-size:11px;">Sharpe</span></div>`;
+        rangeCell = `<span class="text-muted range-span font-mono">${fmtPct(hMetrics.ret_50)} • ${p10}–${p90}</span>`;
+      } else if (mode === "win_prob") {
+        const val = getItemMetricVal(item, curHorizon);
+        metricCell = `<div class="col-nowrap">${fmtWinProb(val)}</div>`;
+        rangeCell = `<span class="text-muted range-span font-mono">${fmtRetBadge(hMetrics.ret_50)} (${p10}–${p90})</span>`;
       } else {
         const skewStr = hMetrics.skew ? `<span class="skew-indicator" title="Upside/Downside Skew Ratio">${Number(hMetrics.skew).toFixed(2)}x</span>` : "";
         metricCell = `<div class="col-nowrap">${fmtRetBadge(hMetrics.ret_50)}${skewStr}</div>`;
@@ -638,8 +790,9 @@ export function renderTrackedStocksTable() {
       return `
         <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}" data-pred-id="${predId}">
           <td>
-            <div class="ticker-cell">
-              <span class="ticker-symbol">${safeTicker}</span>
+            <div class="ticker-cell" style="display:flex; align-items:center; gap:6px;">
+              ${renderShortlistStar(safeTicker, isPinned)}
+              <span class="ticker-symbol"><strong>${safeTicker}</strong></span>
               <span class="badge badge-universe ticker-sub-badge">${safeUniverse}</span>
             </div>
           </td>

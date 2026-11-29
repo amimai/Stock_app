@@ -185,8 +185,63 @@ class ScreeningService:
         save_all_screened: bool = False,
         model_run: Optional[str] = None,
         active_run_id: str = "default",
+        universes: Optional[Any] = None,
+        min_adv_usd: float = 0.0,
+        min_price_currency: str = "usd",
+        num_passes: int = 1,
+        cohort_fraction: float = 0.5,
+        ranking_mode: str = "q50",
+        target_horizon: Optional[int] = None,
+        require_term_alignment: bool = False,
+        max_per_sector: int = 0,
+        ensemble_members: Optional[List[Dict[str, Any]]] = None,
+        job_ctx: Any = None,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
         """Executes MarketScreener under thread-safe locks and saves results to DB."""
+        # Delegate to MultiPassScreener when advanced multi-pass or ensemble options are requested
+        should_use_multipass = (
+            num_passes > 1
+            or ensemble_members is not None
+            or universes is not None
+            or min_adv_usd > 0.0
+            or require_term_alignment
+            or max_per_sector > 0
+            or ranking_mode != "q50"
+            or (model_run is not None and str(model_run).startswith("ens"))
+        )
+        if should_use_multipass:
+            from stock_app.multi_pass_screener import MultiPassScreener
+
+            mps = MultiPassScreener(
+                registry=self.registry,
+                market_data=self.market_data,
+                inference_engine=self.inference_engine,
+            )
+            return mps.run_screen(
+                db=db,
+                universes=universes if universes is not None else universe,
+                ranking_mode=ranking_mode,
+                target_horizon=target_horizon,
+                num_passes=num_passes,
+                cohort_fraction=cohort_fraction,
+                top_n=top_n,
+                min_price=min_price,
+                min_adv_usd=min_adv_usd,
+                min_price_currency=min_price_currency,
+                interval=interval,
+                batch_size=batch_size,
+                refresh_data=refresh_data,
+                save_all_screened=save_all_screened,
+                model_run=model_run,
+                active_run_id=active_run_id,
+                ensemble_members=ensemble_members,
+                require_term_alignment=require_term_alignment,
+                max_per_sector=max_per_sector,
+                job_ctx=job_ctx,
+                **kwargs,
+            )
+
         t0 = time.time()
         screener, used_path, used_run_id = self.inference_engine.resolve_screener_and_run_id(
             model_run, active_run_id=active_run_id

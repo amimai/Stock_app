@@ -44,32 +44,40 @@ def compute_badge_variant(
     run_tag: str,
     champ_info: Optional[Dict[str, Any]],
     milestones: List[int],
+    model_type: Optional[str] = None,
+    resolution: Optional[str] = None,
+    kind: Optional[str] = None,
 ) -> str:
-    """Computes badge_variant: 'champion' | 'm1235' | 'v2' | '3head' | '1head' | 'legacy' | 'default'."""
+    """Computes badge_variant: 'v3' | 'dual' | 'ensemble' | 'champion' | 'm1235' | 'v2' | '3head' | '1head' | 'legacy' | 'default'."""
     clean_id = (r_id or "").strip()
     clean_tag = (run_tag or "").strip()
+    id_lower = clean_id.lower()
+    tag_lower = clean_tag.lower()
+
+    if kind == "ensemble" or clean_id.startswith("ens") or "ensemble" in id_lower or "ensemble" in tag_lower:
+        return "ensemble"
     if clean_id in ("default", "root", "active_default"):
         return "default"
-    if "v2" in clean_id.lower() or "headsyncv2" in clean_id.lower() or "v2" in clean_tag.lower():
-        return "v2"
-    if "3head" in clean_id.lower() or "3head" in clean_tag.lower():
-        return "3head"
-    if "1head" in clean_id.lower() or "1head" in clean_tag.lower():
-        return "1head"
+    if resolution == "dual_1d_1h" or model_type == "dual_market_query" or "dual" in id_lower or "dual" in tag_lower:
+        return "dual"
+    if "v3" in id_lower or "v3" in tag_lower or "30feat" in id_lower or "30feat" in tag_lower:
+        return "v3"
     if (
         champ_info is not None
         or clean_id == CHAMPION_RUN_ID
-        or "champion" in clean_id.lower()
-        or "champion" in clean_tag.lower()
+        or "champion" in id_lower
+        or "champion" in tag_lower
     ):
         return "champion"
-    if (
-        "m1235" in clean_id.lower()
-        or "m1235" in clean_tag.lower()
-        or milestones == [1, 2, 3, 5]
-    ):
+    if "v2" in id_lower or "headsyncv2" in id_lower or "v2" in tag_lower:
+        return "v2"
+    if "3head" in id_lower or "3head" in tag_lower:
+        return "3head"
+    if "1head" in id_lower or "1head" in tag_lower:
+        return "1head"
+    if "m1235" in id_lower or "m1235" in tag_lower or milestones == [1, 2, 3, 5]:
         return "m1235"
-    if "legacy" in clean_id.lower() or "legacy" in clean_tag.lower():
+    if "legacy" in id_lower or "legacy" in tag_lower:
         return "legacy"
     return "default"
 
@@ -133,6 +141,21 @@ class ModelRegistry:
             hp_clean = {k: v for k, v in hp_raw.items() if k != "ticker_vocab"}
             if "ticker_vocab" in hp_raw and hp_raw["ticker_vocab"]:
                 hp_clean["ticker_vocab_size"] = len(hp_raw["ticker_vocab"])
+
+            state_dict = ckpt.get("model_state_dict") or {}
+            is_dual = (
+                hp_raw.get("model_type") == "dual_market_query"
+                or hp_raw.get("resolution") == "dual_1d_1h"
+                or any(str(k).startswith("hourly_backbone.") for k in state_dict.keys())
+            )
+            if is_dual:
+                hp_clean["model_type"] = "dual_market_query"
+                hp_clean["resolution"] = "dual_1d_1h"
+
+            r_name = str(resolved.name) + " " + str(resolved.parent.name)
+            if "30feat" in r_name and not hp_clean.get("num_features"):
+                hp_clean["num_features"] = 30
+
             meta = {
                 "run_id": ckpt.get("run_id"),
                 "epoch": ckpt.get("epoch"),
@@ -353,8 +376,16 @@ class ModelRegistry:
             arch.get("num_features")
             or train_hp.get("num_features")
             or ckpt_hp.get("num_features")
-            or (20 if "20feat" in clean_id else 16)
+            or (30 if ("30feat" in clean_id or "30feat" in str(folder.name)) else (20 if "20feat" in clean_id else 16))
         )
+        if (
+            ckpt_hp.get("model_type") == "dual_market_query"
+            or ckpt_hp.get("resolution") == "dual_1d_1h"
+            or "dual" in clean_id.lower()
+            or "dual" in str(folder.name).lower()
+        ):
+            arch.setdefault("model_type", "dual_market_query")
+            arch.setdefault("resolution", "dual_1d_1h")
         market_context_size = (
             arch.get("market_context_size")
             or train_hp.get("market_context_size")
@@ -609,7 +640,7 @@ class ModelRegistry:
             self._ckpt_meta_cache.pop(str(self.default_checkpoint), None)
 
     def list_available_models(
-        self, active_run_id: Optional[str] = None
+        self, active_run_id: Optional[str] = None, db: Any = None
     ) -> List[Dict[str, Any]]:
         """Lists all available model runs reconciled across checkpoints directory and runs_index.csv."""
         models: List[Dict[str, Any]] = []
@@ -673,7 +704,10 @@ class ModelRegistry:
             long_l = int(arch.get("long_anchor_layers") or idx_r.get("long_layers") or 1)
             vol_l = int(arch.get("vol_width_layers") or idx_r.get("vol_layers") or 1)
             milestones = arch.get("milestones") or [1, 2, 5, 20]
-            num_features = int(arch.get("num_features") or 20)
+            if "30feat" in r_id or "30feat" in run_tag:
+                num_features = int(arch.get("num_features") or 30)
+            else:
+                num_features = int(arch.get("num_features") or idx_r.get("num_features") or 20)
             mkt_ctx = int(arch.get("market_context_size") or 128)
 
             epochs_ran = int(idx_r.get("epochs_ran") or 0)
@@ -694,7 +728,28 @@ class ModelRegistry:
             )
 
             champ_info = DESIGNATED_BEST_CHECKPOINTS.get(r_id)
-            if "3head" in r_id or "3head" in run_tag:
+
+            res_val = arch.get("resolution") or idx_r.get("resolution")
+            int_val = arch.get("interval") or idx_r.get("interval")
+            if model_type == "dual_market_query" or res_val == "dual_1d_1h" or "dual" in r_id.lower() or "dual" in run_tag.lower():
+                resolution = "dual_1d_1h"
+                model_type = "dual_market_query"
+            elif int_val == "1h" or res_val == "1h":
+                resolution = "1h"
+            else:
+                resolution = "1d"
+            horizon_unit = "h" if resolution == "1h" else "d"
+
+            badge_variant = compute_badge_variant(
+                r_id, run_tag, champ_info, milestones,
+                model_type=model_type, resolution=resolution, kind="single"
+            )
+
+            if badge_variant == "dual":
+                badge = f"Dual {num_l}L"
+            elif badge_variant == "v3":
+                badge = f"v3 ({num_features}f) {num_l}L"
+            elif "3head" in r_id or "3head" in run_tag:
                 badge = f"3-Head {num_l}L"
             elif "1head" in r_id or "1head" in run_tag:
                 badge = f"1-Head {num_l}L"
@@ -736,20 +791,9 @@ class ModelRegistry:
             bt_data = test_eval.get("backtest")
             per_h_data = test_eval.get("per_horizon")
 
-            badge_variant = compute_badge_variant(r_id, run_tag, champ_info, milestones)
-
-            res_val = arch.get("resolution") or idx_r.get("resolution")
-            int_val = arch.get("interval") or idx_r.get("interval")
-            if model_type == "dual_market_query" or res_val == "dual_1d_1h":
-                resolution = "dual_1d_1h"
-            elif int_val == "1h" or res_val == "1h":
-                resolution = "1h"
-            else:
-                resolution = "1d"
-            horizon_unit = "h" if resolution == "1h" else "d"
-
             return {
                 "run_id": r_id,
+                "kind": "single",
                 "run_tag": run_tag,
                 "status": status,
                 "model_type": model_type,
@@ -792,6 +836,7 @@ class ModelRegistry:
                 "has_extrapolation": bool(extrap_data),
                 "backtest": bt_data,
                 "per_horizon": per_h_data,
+                "rolling_3m_eval": None,
                 "is_active": (r_id == active_run_id),
                 "exists": ckpt_p.exists(),
             }
@@ -845,6 +890,7 @@ class ModelRegistry:
                 0,
                 {
                     "run_id": "default",
+                    "kind": "single",
                     "run_tag": "active_default",
                     "status": "completed" if root_meta.get("test_metrics") else "running",
                     "model_type": root_mt,
@@ -866,20 +912,138 @@ class ModelRegistry:
                     "horizon_unit": root_horizon_unit,
                     "display_name": "Default Root Checkpoint (patchtst_best.pt)",
                     "checkpoint_path": str(self.default_checkpoint),
+                    "rolling_3m_eval": None,
                     "is_active": (active_run_id == "default"),
                     "exists": True,
                 },
             )
 
+        eval_map: Dict[str, Any] = {}
+        if db is not None and hasattr(db, "get_latest_evaluations_map"):
+            try:
+                eval_map = db.get_latest_evaluations_map() or {}
+            except Exception as exc:
+                logger.debug("Failed loading evaluations map: %s", exc)
+
+        for m in models:
+            m.setdefault("kind", "single")
+            m["rolling_3m_eval"] = eval_map.get(m["run_id"])
+
+        if db is not None and hasattr(db, "list_model_configs"):
+            try:
+                saved_ensembles = db.list_model_configs(kind="ensemble") or []
+                for cfg in saved_ensembles:
+                    cfg_id = cfg.get("config_id") or ""
+                    r_3m = eval_map.get(cfg_id) if eval_map else None
+                    metrics = (r_3m.get("metrics") or {}) if isinstance(r_3m, dict) else {}
+                    members = cfg.get("members") or []
+                    ens_item = {
+                        "run_id": cfg_id,
+                        "kind": "ensemble",
+                        "run_tag": cfg.get("name") or cfg_id,
+                        "display_name": f"⚡ Ensemble • {cfg.get('name') or cfg_id}",
+                        "badge_label": f"Ensemble ({len(members)}m)",
+                        "badge_variant": "ensemble",
+                        "resolution": cfg.get("resolution", "1d"),
+                        "horizon_unit": cfg.get("horizon_unit", "d"),
+                        "milestones": cfg.get("milestones", [1, 2, 3, 5]),
+                        "quantiles": cfg.get("quantiles", [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]),
+                        "members": members,
+                        "optimizer_mode": cfg.get("optimizer_mode", "composite_ic_calib"),
+                        "notes": cfg.get("notes", ""),
+                        "is_pinned": bool(cfg.get("is_pinned", False)),
+                        "rolling_3m_eval": r_3m,
+                        "delta_ic": metrics.get("delta_ic", metrics.get("ic_lift_vs_best_single")),
+                        "test_ic": metrics.get("test_ic", metrics.get("ic")),
+                        "test_dir_acc": metrics.get("test_dir_acc", metrics.get("dir_acc")),
+                        "test_mae": metrics.get("test_mae", metrics.get("mae")),
+                        "test_calib_mae": metrics.get("test_calib_mae", metrics.get("calib_mae")),
+                        "backtest": metrics.get("backtest"),
+                        "per_horizon": metrics.get("per_horizon"),
+                        "is_active": (cfg_id == active_run_id),
+                        "status": "completed",
+                        "exists": True,
+                    }
+                    models.append(ens_item)
+            except Exception as exc:
+                logger.debug("Failed listing saved ensembles from db: %s", exc)
+
         return models
 
     def get_model_detail(
-        self, run_id: str, active_run_id: Optional[str] = None
+        self,
+        run_id: str,
+        active_run_id: Optional[str] = None,
+        db: Any = None,
     ) -> Dict[str, Any]:
         """Returns full summary, history, backtest/npz metadata, and report for a model run."""
         clean_id = (run_id or "").strip()
         if not clean_id:
             clean_id = active_run_id or "default"
+
+        if db is not None and hasattr(db, "get_model_config"):
+            try:
+                cfg = db.get_model_config(clean_id)
+                if cfg is not None:
+                    evals = (
+                        db.get_model_evaluations(clean_id, limit=20)
+                        if hasattr(db, "get_model_evaluations")
+                        else []
+                    )
+                    latest_eval = evals[0] if evals else None
+                    metrics = (
+                        (latest_eval.get("metrics") or {})
+                        if isinstance(latest_eval, dict)
+                        else {}
+                    )
+                    members = cfg.get("members") or []
+                    return {
+                        "ok": True,
+                        "exists": True,
+                        "run_id": clean_id,
+                        "kind": "ensemble",
+                        "run_tag": cfg.get("name") or clean_id,
+                        "display_name": f"⚡ Ensemble • {cfg.get('name') or clean_id}",
+                        "badge_label": f"Ensemble ({len(members)}m)",
+                        "badge_variant": "ensemble",
+                        "resolution": cfg.get("resolution", "1d"),
+                        "horizon_unit": cfg.get("horizon_unit", "d"),
+                        "milestones": cfg.get("milestones", [1, 2, 3, 5]),
+                        "quantiles": cfg.get(
+                            "quantiles", [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]
+                        ),
+                        "members": members,
+                        "optimizer_mode": cfg.get("optimizer_mode", "composite_ic_calib"),
+                        "notes": cfg.get("notes", ""),
+                        "is_pinned": bool(cfg.get("is_pinned", False)),
+                        "rolling_3m_eval": latest_eval,
+                        "evaluations_history": evals,
+                        "metrics": metrics,
+                        "equity_curves": (
+                            latest_eval.get("equity_curves")
+                            if isinstance(latest_eval, dict)
+                            else None
+                        ),
+                        "is_active": (clean_id == active_run_id),
+                        "summary": {
+                            "run_id": clean_id,
+                            "kind": "ensemble",
+                            "architecture": {
+                                "model_type": "ensemble",
+                                "resolution": cfg.get("resolution", "1d"),
+                                "milestones": cfg.get("milestones", [1, 2, 3, 5]),
+                                "quantiles": cfg.get(
+                                    "quantiles",
+                                    [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95],
+                                ),
+                                "members": members,
+                            },
+                            "test_evaluation": metrics,
+                        },
+                        "history": [],
+                    }
+            except Exception as exc:
+                logger.debug("Failed getting ensemble config from db: %s", exc)
 
         if clean_id in ("default", "root"):
             folder = self.checkpoints_dir
@@ -963,12 +1127,34 @@ class ModelRegistry:
             resolution = "1d"
         horizon_unit = "h" if resolution == "1h" else "d"
         badge_variant = compute_badge_variant(
-            clean_id, summary_data.get("run_tag", ""), champ_info, arch.get("milestones") or []
+            clean_id,
+            summary_data.get("run_tag", ""),
+            champ_info,
+            arch.get("milestones") or [],
+            model_type=mt_val,
+            resolution=resolution,
+            kind="single",
         )
+
+        r_3m = None
+        if db is not None:
+            if hasattr(db, "get_model_evaluations"):
+                try:
+                    s_evals = db.get_model_evaluations(clean_id, limit=1)
+                    if s_evals:
+                        r_3m = s_evals[0]
+                except Exception:
+                    pass
+            if r_3m is None and hasattr(db, "get_latest_evaluations_map"):
+                try:
+                    r_3m = db.get_latest_evaluations_map().get(clean_id)
+                except Exception:
+                    pass
 
         return {
             "ok": True,
             "run_id": clean_id,
+            "kind": "single",
             "checkpoint_path": str(ckpt_path),
             "exists": has_checkpoint,
             "is_active": (clean_id == active_run_id),
@@ -985,4 +1171,5 @@ class ModelRegistry:
             "summary": summary_data,
             "report_txt": report_txt,
             "history_rows": history_rows,
+            "rolling_3m_eval": r_3m,
         }

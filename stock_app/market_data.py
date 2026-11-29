@@ -7,11 +7,13 @@ and cross-sectional market context pool construction.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import logging
 import math
 from pathlib import Path
 import sys
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -49,6 +51,152 @@ ml_universe.DEFAULT_CONFIG_DIR = ML_STOCK_CONFIG_DIR
 ml_metadata.DEFAULT_CONFIG_DIR = ML_STOCK_CONFIG_DIR
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_FX_TO_USD: Dict[str, float] = {
+    "USD": 1.0,
+    "GBP": 1.27,
+    "GBp": 0.0127,
+    "EUR": 1.06,
+    "CHF": 1.13,
+    "JPY": 0.0066,
+    "KRW": 0.00072,
+    "HKD": 0.128,
+    "AUD": 0.65,
+    "CAD": 0.71,
+    "CNH": 0.14,
+}
+
+_fx_cache: Dict[str, float] = {}
+_fx_cache_ts: float = 0.0
+_fx_lock = threading.Lock()
+
+
+def get_fx_to_usd_rates(
+    data_dir: Optional[Path] = None,
+    force_refresh: bool = False,
+) -> Dict[str, float]:
+    """Reads latest close from cached FX Parquet files with 10-minute in-memory caching."""
+    global _fx_cache, _fx_cache_ts
+    now = time.time()
+    with _fx_lock:
+        if not force_refresh and _fx_cache and (now - _fx_cache_ts < 600.0):
+            return dict(_fx_cache)
+
+    rates = dict(DEFAULT_FX_TO_USD)
+    d_dir = (data_dir or ML_STOCK_DATA_DIR).resolve()
+
+    fx_files = {
+        "EURUSD=X": ("EUR", False),
+        "GBPUSD=X": ("GBP", False),
+        "JPY=X": ("JPY", True),
+        "KRW=X": ("KRW", True),
+        "CHF=X": ("CHF", True),
+        "AUDUSD=X": ("AUD", False),
+        "CAD=X": ("CAD", True),
+        "CNH=X": ("CNH", True),
+    }
+
+    for pair, (ccy, invert) in fx_files.items():
+        cand_files = [
+            d_dir / f"{pair}.parquet",
+            d_dir / "1d" / f"{pair}.parquet",
+        ]
+        found_file = next((f for f in cand_files if f.exists()), None)
+        if found_file:
+            try:
+                df = pd.read_parquet(found_file)
+                if not df.empty and "Close" in df.columns:
+                    c_valid = df["Close"].dropna()
+                    if not c_valid.empty:
+                        last_c = float(c_valid.iloc[-1])
+                        if last_c > 0:
+                            if ccy == "CHF":
+                                rate = (1.0 / last_c) if last_c < 1.0 else last_c
+                            elif invert and last_c > 1.0:
+                                rate = 1.0 / last_c
+                            else:
+                                rate = last_c
+                            rates[ccy] = rate
+                            if ccy == "GBP":
+                                rates["GBp"] = rate / 100.0
+            except Exception:
+                pass
+
+    with _fx_lock:
+        _fx_cache = dict(rates)
+        _fx_cache_ts = now
+
+    return dict(rates)
+
+
+def infer_ticker_currency(ticker: str) -> str:
+    """Infers ticker currency code from symbol suffix."""
+    sym = (ticker or "").upper().strip()
+    if sym.endswith(".L"):
+        return "GBp"
+    if sym.endswith(".T"):
+        return "JPY"
+    if sym.endswith(".KS"):
+        return "KRW"
+    if sym.endswith(".HK"):
+        return "HKD"
+    if sym.endswith(".SW"):
+        return "CHF"
+    if any(sym.endswith(sfx) for sfx in (".DE", ".PA", ".AS", ".MC", ".MI", ".FI")):
+        return "EUR"
+    return "USD"
+
+
+def compute_ticker_quant_stats(
+    df: pd.DataFrame,
+    ticker: str,
+    fx_rates: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Computes FX-normalized price, 20d median ADV ($ USD), and 20d realized volatility."""
+    ccy = infer_ticker_currency(ticker)
+    rates = fx_rates or get_fx_to_usd_rates()
+    rate = float(rates.get(ccy, 1.0))
+
+    if df is None or df.empty:
+        return {
+            "currency": ccy,
+            "fx_to_usd": rate,
+            "price_usd": 0.0,
+            "adv_20d_usd": 0.0,
+            "realized_vol_20d": 0.0,
+        }
+
+    close_col = "Close" if "Close" in df.columns else df.columns[0]
+    valid_close = df[close_col].dropna()
+    last_close = float(valid_close.iloc[-1]) if not valid_close.empty else 0.0
+    price_usd = round(last_close * rate, 4)
+
+    adv_20d_usd = 0.0
+    if "Volume" in df.columns:
+        valid_df = df.dropna(subset=[close_col, "Volume"])
+        tail_20 = valid_df.iloc[-20:]
+        if not tail_20.empty:
+            dollar_vol = tail_20[close_col] * tail_20["Volume"]
+            med_vol = float(dollar_vol.median())
+            if math.isfinite(med_vol):
+                adv_20d_usd = round(med_vol * rate, 2)
+
+    realized_vol_20d = 0.0
+    if len(valid_close) >= 2:
+        tail_21 = valid_close.iloc[-21:]
+        log_rets = np.log(tail_21 / tail_21.shift(1)).dropna()
+        if len(log_rets) >= 1:
+            std_vol = float(log_rets.std())
+            if math.isfinite(std_vol):
+                realized_vol_20d = round(std_vol, 6)
+
+    return {
+        "currency": ccy,
+        "fx_to_usd": rate,
+        "price_usd": price_usd,
+        "adv_20d_usd": adv_20d_usd,
+        "realized_vol_20d": realized_vol_20d,
+    }
 
 
 class MarketDataService:
@@ -148,6 +296,172 @@ class MarketDataService:
             self._raw_pool_dfs_cache.clear()
             self._legacy_pool_slot = None
 
+    def get_fx_to_usd_rates(self, force_refresh: bool = False) -> Dict[str, float]:
+        """Returns FX conversion rates to USD with in-memory caching."""
+        return get_fx_to_usd_rates(data_dir=self.data_dir, force_refresh=force_refresh)
+
+    def infer_ticker_currency(self, ticker: str) -> str:
+        """Infers currency for a given ticker."""
+        return infer_ticker_currency(ticker)
+
+    def compute_ticker_quant_stats(
+        self,
+        df: pd.DataFrame,
+        ticker: str,
+        fx_rates: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """Computes FX-normalized price, 20d ADV ($ USD), and 20d realized volatility."""
+        rates = fx_rates or self.get_fx_to_usd_rates()
+        return compute_ticker_quant_stats(df, ticker, fx_rates=rates)
+
+    def list_universe_catalog(self) -> Dict[str, Any]:
+        """Dynamically discovers all universe configurations in config_dir and presets."""
+        universes: List[Dict[str, Any]] = []
+        if self.config_dir.exists():
+            for f in sorted(self.config_dir.glob("*.json")):
+                u_id = f.stem.lower()
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    tickers = data.get("tickers", [])
+                    desc = data.get("description", u_id)
+                    universes.append(
+                        {
+                            "id": u_id,
+                            "name": desc,
+                            "description": desc,
+                            "count": len(tickers),
+                            "tickers": tickers,
+                        }
+                    )
+                except Exception as exc:
+                    logger.debug("Failed reading universe config %s: %s", f, exc)
+
+        presets = [
+            {
+                "id": "global_all",
+                "name": "Global All",
+                "description": "All tradable equities & indexes across US, European, and Asian markets",
+                "universes": [
+                    "sp500", "nasdaq100", "us_extended", "ftse100", "dax40",
+                    "cac40", "smi20", "euro_leaders", "nikkei225", "kospi200",
+                    "hangseng", "etf_proxies", "indexes",
+                ],
+            },
+            {
+                "id": "us_core",
+                "name": "US Core",
+                "description": "S&P 500 & Nasdaq 100",
+                "universes": ["sp500", "nasdaq100"],
+            },
+            {
+                "id": "us_broad",
+                "name": "US Broad",
+                "description": "S&P 500, Nasdaq 100, & US Extended",
+                "universes": ["sp500", "nasdaq100", "us_extended"],
+            },
+            {
+                "id": "europe",
+                "name": "Europe",
+                "description": "FTSE 100, DAX 40, CAC 40, SMI 20, & Euro Leaders",
+                "universes": ["ftse100", "dax40", "cac40", "smi20", "euro_leaders"],
+            },
+            {
+                "id": "asia",
+                "name": "Asia",
+                "description": "Nikkei 225, KOSPI 200, & Hang Seng",
+                "universes": ["nikkei225", "kospi200", "hangseng"],
+            },
+            {
+                "id": "etfs_and_indexes",
+                "name": "ETFs & Indexes",
+                "description": "ETF proxies and global market benchmark indexes",
+                "universes": ["etf_proxies", "indexes"],
+            },
+        ]
+
+        list_fn = getattr(self.loader, "list_stored_tickers", None)
+        stored_1d = list_fn(interval="1d") if callable(list_fn) else []
+        stored_1h = list_fn(interval="1h") if callable(list_fn) else []
+
+        return {
+            "universes": universes,
+            "presets": presets,
+            "counts": {
+                "1d": len(stored_1d),
+                "1h": len(stored_1h),
+            },
+        }
+
+    def resolve_universe_selection(
+        self,
+        universes: str | List[str],
+        interval: str = "1d",
+    ) -> List[str]:
+        """Resolves 'all' / 'global_all', any preset ID, or comma-separated list into deduplicated sorted tickers."""
+        preset_map = {
+            "global_all": [
+                "sp500", "nasdaq100", "us_extended", "ftse100", "dax40",
+                "cac40", "smi20", "euro_leaders", "nikkei225", "kospi200",
+                "hangseng", "etf_proxies", "indexes",
+            ],
+            "all": [
+                "sp500", "nasdaq100", "us_extended", "ftse100", "dax40",
+                "cac40", "smi20", "euro_leaders", "nikkei225", "kospi200",
+                "hangseng", "etf_proxies", "indexes",
+            ],
+            "us_core": ["sp500", "nasdaq100"],
+            "us_broad": ["sp500", "nasdaq100", "us_extended"],
+            "europe": ["ftse100", "dax40", "cac40", "smi20", "euro_leaders"],
+            "asia": ["nikkei225", "kospi200", "hangseng"],
+            "etfs_and_indexes": ["etf_proxies", "indexes"],
+        }
+
+        u_list: List[str] = []
+        if isinstance(universes, str):
+            raw = universes.strip()
+            if "," in raw:
+                u_list = [item.strip() for item in raw.split(",") if item.strip()]
+            else:
+                u_list = [raw]
+        elif isinstance(universes, (list, tuple, set)):
+            u_list = [str(item).strip() for item in universes if str(item).strip()]
+        else:
+            u_list = ["all"]
+
+        expanded_universes: List[str] = []
+        for item in u_list:
+            clean_item = str(item).strip()
+            lower_item = clean_item.lower()
+            if lower_item in preset_map:
+                expanded_universes.extend(preset_map[lower_item])
+            else:
+                expanded_universes.append(clean_item)
+
+        selected_tickers: set[str] = set()
+        for u_name in expanded_universes:
+            u_clean = u_name.strip()
+            u_file = self.config_dir / f"{u_clean.lower()}.json"
+            if u_file.exists():
+                try:
+                    data = json.loads(u_file.read_text(encoding="utf-8"))
+                    for t in data.get("tickers", []):
+                        if t and t.strip():
+                            selected_tickers.add(t.strip().upper())
+                except Exception:
+                    pass
+            else:
+                try:
+                    mgr_tickers = self.universe_mgr.load_universe_tickers(u_clean.lower())
+                    if mgr_tickers:
+                        for t in mgr_tickers:
+                            selected_tickers.add(t.strip().upper())
+                    else:
+                        selected_tickers.add(u_clean.upper())
+                except Exception:
+                    selected_tickers.add(u_clean.upper())
+
+        return sorted(list(selected_tickers))
+
     def get_ticker_info(self, ticker: str) -> Dict[str, Any]:
         """Looks up company name, sector, universe, and index flag."""
         sym = ticker.upper().strip()
@@ -235,6 +549,25 @@ class MarketDataService:
             raise ValueError("No ticker symbols provided for cache update.")
 
         self.invalidate_caches()
+
+        if interval == "both":
+            res_1d = self.update_cached_data(
+                cleaned, interval="1d", force_refresh=force_refresh
+            )
+            res_1h = self.update_cached_data(
+                cleaned, interval="1h", force_refresh=force_refresh
+            )
+            up_1d = res_1d.get("updated", [])
+            up_1h = res_1h.get("updated", [])
+            all_updated = sorted(list(set(up_1d).union(set(up_1h))))
+            return {
+                "interval": "both",
+                "requested": len(cleaned),
+                "updated_count": len(all_updated),
+                "updated": all_updated,
+                "summary_1d": res_1d,
+                "summary_1h": res_1h,
+            }
 
         if len(cleaned) == 1:
             sym = cleaned[0]
@@ -449,7 +782,10 @@ class MarketDataService:
                 )
 
             if len(panel_raw) > 1:
-                feat_dfs = fe.transform_universe(panel_raw, include_targets=False)
+                meta_reg = ml_metadata.StockMetadataRegistry(config_dir=self.config_dir)
+                feat_dfs = fe.transform_universe(
+                    panel_raw, include_targets=False, meta_registry=meta_reg
+                )
                 with self._lock:
                     if not as_of_date:
                         self._featurized_pool_cache[cache_key] = feat_dfs
@@ -564,7 +900,10 @@ class MarketDataService:
                     eval_df.iloc[-tail_bars:] if len(eval_df) > tail_bars else eval_df
                 )
                 if len(panel_raw) > 1:
-                    feat_dfs = fe.transform_universe(panel_raw, include_targets=False)
+                    meta_reg = ml_metadata.StockMetadataRegistry(config_dir=self.config_dir)
+                    feat_dfs = fe.transform_universe(
+                        panel_raw, include_targets=False, meta_registry=meta_reg
+                    )
                     feat_df = feat_dfs.get(sym)
 
         if feat_df is None or feat_df.empty:
@@ -606,6 +945,25 @@ class MarketDataService:
 
         bars = self.serialize_ohlcv_bars(df, bars_limit=bars_limit, interval=interval)
 
+        # Check if 1h parquet exists
+        has_1h_data = False
+        try:
+            p_1h = self.loader.get_file_path(sym, interval="1h")
+            has_1h_data = bool(p_1h and p_1h.exists())
+        except Exception:
+            has_1h_data = (self.data_dir / "1h" / f"{sym}.parquet").exists()
+
+        # Load 1d df for quant stats and daily prediction enrichment if interval == "1h"
+        df_1d = df if interval == "1d" else pd.DataFrame()
+        if interval != "1d":
+            try:
+                df_1d = self.loader.load(ticker=sym, interval="1d", auto_fetch=False)
+            except Exception:
+                df_1d = pd.DataFrame()
+
+        quant_df = df_1d if (not df_1d.empty) else df
+        q_stats = self.compute_ticker_quant_stats(quant_df, ticker=sym)
+
         raw_preds: List[Dict[str, Any]] = []
         if db is not None and hasattr(db, "get_stock_predictions"):
             try:
@@ -615,9 +973,19 @@ class MarketDataService:
             except Exception:
                 raw_preds = []
 
-        enriched_preds = [
-            enrich_prediction_with_realized(p, df) for p in raw_preds
-        ]
+        enriched_preds = []
+        for p in raw_preds:
+            p_unit = (
+                p.get("horizon_unit")
+                or (
+                    p.get("cone", {}).get("horizon_unit")
+                    if isinstance(p.get("cone"), dict)
+                    else "d"
+                )
+                or "d"
+            )
+            target_df = df_1d if (p_unit == "d" and not df_1d.empty) else df
+            enriched_preds.append(enrich_prediction_with_realized(p, target_df))
 
         latest_bar = bars[-1] if bars else None
         prev_bar = bars[-2] if len(bars) >= 2 else None
@@ -631,8 +999,27 @@ class MarketDataService:
             **info,
             "in_parquet": not df.empty,
             "parquet_metadata": parquet_meta,
+            "has_1h_data": has_1h_data,
+            "currency": q_stats["currency"],
+            "price_usd": q_stats["price_usd"],
+            "adv_20d_usd": q_stats["adv_20d_usd"],
+            "realized_vol_20d": q_stats["realized_vol_20d"],
+            "interval": interval,
             "latest_bar": latest_bar,
             "day_change_pct": day_change_pct,
             "bars": bars,
             "predictions": enriched_preds,
         }
+
+
+def list_universe_catalog(config_dir: Optional[Path] = None, data_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Module-level helper to list the universe catalog."""
+    md = MarketDataService(config_dir=config_dir, data_dir=data_dir)
+    return md.list_universe_catalog()
+
+
+def resolve_universe_selection(universes: str | List[str], interval: str = "1d", config_dir: Optional[Path] = None) -> List[str]:
+    """Module-level helper to resolve universe selection to tickers."""
+    md = MarketDataService(config_dir=config_dir)
+    return md.resolve_universe_selection(universes=universes, interval=interval)
+

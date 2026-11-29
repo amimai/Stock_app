@@ -13,8 +13,10 @@ import json
 import logging
 import mimetypes
 from pathlib import Path
+import re
+import time
 import traceback
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from stock_app.config import DB_PATH, HOST, PORT, STATIC_DIR
@@ -228,6 +230,18 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 resolution = qs.get("resolution", [None])[0]
                 if resolution == "":
                     resolution = None
+
+                shortlist_items = (
+                    self.db.list_shortlist()
+                    if hasattr(self.db, "list_shortlist")
+                    else []
+                )
+                active_jobs = (
+                    self.bridge.jobs.list_jobs(limit=5)
+                    if hasattr(self.bridge, "jobs") and hasattr(self.bridge.jobs, "list_jobs")
+                    else []
+                )
+
                 return self._send_json(
                     {
                         "ok": True,
@@ -250,8 +264,58 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         "counts": self.db.get_counts(
                             model_run=model_run, resolution=resolution
                         ),
+                        "shortlist": shortlist_items,
+                        "active_jobs": active_jobs,
                     }
                 )
+
+            if path == "/api/universes":
+                catalog = self.bridge.list_universe_catalog()
+                return self._send_json({"ok": True, **catalog})
+
+            if path == "/api/ensembles":
+                ensembles = (
+                    self.db.list_model_configs(kind="ensemble")
+                    if hasattr(self.db, "list_model_configs")
+                    else []
+                )
+                return self._send_json(
+                    {"ok": True, "ensembles": ensembles, "count": len(ensembles)}
+                )
+
+            if path == "/api/shortlist":
+                items = (
+                    self.db.list_shortlist()
+                    if hasattr(self.db, "list_shortlist")
+                    else []
+                )
+                return self._send_json({"ok": True, "items": items, "count": len(items)})
+
+            if path == "/api/jobs":
+                limit = int(qs.get("limit", ["20"])[0])
+                jobs = (
+                    self.bridge.jobs.list_jobs(limit=limit)
+                    if hasattr(self.bridge, "jobs") and hasattr(self.bridge.jobs, "list_jobs")
+                    else []
+                )
+                return self._send_json({"ok": True, "jobs": jobs, "count": len(jobs)})
+
+            if path.startswith("/api/jobs/"):
+                job_id = unquote(path[len("/api/jobs/") :]).strip()
+                if not job_id:
+                    return self._send_error_json(
+                        "Job ID cannot be empty", status=HTTPStatus.BAD_REQUEST
+                    )
+                job = (
+                    self.bridge.jobs.get_job(job_id)
+                    if hasattr(self.bridge, "jobs") and hasattr(self.bridge.jobs, "get_job")
+                    else None
+                )
+                if not job:
+                    return self._send_error_json(
+                        f"Job '{job_id}' not found.", status=HTTPStatus.NOT_FOUND
+                    )
+                return self._send_json({"ok": True, "job": job})
 
             if path == "/api/models":
                 models = self.bridge.list_available_models()
@@ -356,6 +420,338 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
 
+            if path == "/api/ensembles/preview":
+                member_run_ids = body.get("member_run_ids") or body.get("members") or []
+                if (
+                    isinstance(member_run_ids, list)
+                    and member_run_ids
+                    and isinstance(member_run_ids[0], dict)
+                ):
+                    member_run_ids = [
+                        m.get("run_id") for m in member_run_ids if m.get("run_id")
+                    ]
+                if not isinstance(member_run_ids, list) or not member_run_ids:
+                    return self._send_error_json("Field 'member_run_ids' must be a non-empty list.")
+
+                optimizer_mode = str(body.get("optimizer_mode", "composite_ic_calib")).strip()
+                manual_weights = body.get("manual_weights")
+                trading_days = int(body.get("trading_days", 63))
+                queries_per_date = int(body.get("queries_per_date", 256))
+                full_universe = bool(body.get("full_universe", False))
+                top_k = int(body.get("top_k", 5))
+                save_config = body.get("save_config")
+                force_recompute = bool(body.get("force_recompute", False))
+                async_job = bool(body.get("async_job", False))
+
+                if async_job:
+                    if not hasattr(self.bridge, "jobs") or not hasattr(
+                        self.bridge.jobs, "submit_job"
+                    ):
+                        return self._send_error_json(
+                            "Background jobs are not supported in this runtime",
+                            status=HTTPStatus.NOT_IMPLEMENTED,
+                        )
+                    job = self.bridge.jobs.submit_job(
+                        job_type="ensemble_preview",
+                        title=f"Preview ensemble ({len(member_run_ids)} models)",
+                        fn=lambda job_ctx: self.bridge.preview_ensemble(
+                            member_run_ids=member_run_ids,
+                            optimizer_mode=optimizer_mode,
+                            manual_weights=manual_weights,
+                            trading_days=trading_days,
+                            queries_per_date=queries_per_date,
+                            full_universe=full_universe,
+                            top_k=top_k,
+                            save_config=save_config,
+                            force_recompute=force_recompute,
+                            job_ctx=job_ctx,
+                        ),
+                    )
+                    return self._send_json({"ok": True, "job": job})
+                else:
+                    res = self.bridge.preview_ensemble(
+                        member_run_ids=member_run_ids,
+                        optimizer_mode=optimizer_mode,
+                        manual_weights=manual_weights,
+                        trading_days=trading_days,
+                        queries_per_date=queries_per_date,
+                        full_universe=full_universe,
+                        top_k=top_k,
+                        save_config=save_config,
+                        force_recompute=force_recompute,
+                    )
+                    return self._send_json({"ok": True, "result": res})
+
+            if path == "/api/ensembles":
+                name = str(body.get("name", "")).strip()
+                if not name:
+                    return self._send_error_json("Field 'name' is required.")
+
+                eval_res = body.get("evaluation_result") or {}
+                members = body.get("members") or []
+                if not members:
+                    m_ids = body.get("member_run_ids") or eval_res.get("member_run_ids") or []
+                    w_raw = body.get("weights")
+                    if w_raw is None:
+                        w_raw = eval_res.get("weights")
+                    if isinstance(m_ids, list) and m_ids:
+                        members = []
+                        for idx, rid in enumerate(m_ids):
+                            w_val = 1.0 / len(m_ids)
+                            if isinstance(w_raw, list) and idx < len(w_raw):
+                                w_val = float(w_raw[idx])
+                            elif isinstance(w_raw, dict) and rid in w_raw:
+                                w_val = float(w_raw[rid])
+                            members.append({"run_id": str(rid), "weight": w_val})
+
+                if not isinstance(members, list) or not members:
+                    return self._send_error_json(
+                        "Field 'members' (or 'member_run_ids') must be a non-empty list."
+                    )
+
+                config_id = body.get("config_id")
+                if config_id:
+                    config_id = str(config_id).strip()
+                else:
+                    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ens"
+                    ts = time.strftime("%Y%m%d_%H%M%S")
+                    config_id = f"ens_{ts}_{slug}"
+
+                optimizer_mode = str(
+                    body.get("optimizer_mode") or eval_res.get("optimizer_mode") or "composite_ic_calib"
+                ).strip()
+                any_dual = any(
+                    "dual" in str(m.get("run_id", "")).lower() or m.get("resolution") == "dual_1d_1h"
+                    for m in members
+                )
+                resolution = str(
+                    body.get("resolution") or ("dual_1d_1h" if any_dual else "1d")
+                ).strip()
+                horizon_unit = str(body.get("horizon_unit", "d")).strip()
+                milestones = body.get("milestones") or eval_res.get("milestones")
+                quantiles = body.get("quantiles") or eval_res.get("quantiles")
+                notes = str(body.get("notes", "")).strip()
+                is_pinned = bool(body.get("is_pinned", False))
+                activate = bool(body.get("activate", False))
+
+                cfg = self.bridge.save_ensemble_config(
+                    config_id=config_id,
+                    name=name,
+                    members=members,
+                    optimizer_mode=optimizer_mode,
+                    resolution=resolution,
+                    horizon_unit=horizon_unit,
+                    milestones=milestones,
+                    quantiles=quantiles,
+                    notes=notes,
+                    is_pinned=is_pinned,
+                )
+
+                # If preview evaluation_result was included, persist its 3M evaluation immediately
+                if (
+                    isinstance(eval_res, dict)
+                    and eval_res.get("window_start")
+                    and hasattr(self.db, "save_model_evaluation")
+                ):
+                    try:
+                        ens_m = eval_res.get("ensemble_metrics") or eval_res.get("ensemble_metrics_top5") or {}
+                        prim_h = eval_res.get("primary_horizon", "2d")
+                        prim_d = (eval_res.get("per_horizon") or {}).get(prim_h, {})
+                        bt_raw = eval_res.get("backtest") or {}
+                        metrics_payload = {
+                            **ens_m,
+                            "ic": ens_m.get("ic", ens_m.get("ic_median")),
+                            "test_ic": ens_m.get("ic", ens_m.get("ic_median")),
+                            "test_dir_acc": ens_m.get("directional_accuracy"),
+                            "test_mae": ens_m.get("mae_median"),
+                            "test_calib_mae": ens_m.get("calibration_mae"),
+                            "primary_horizon": prim_h,
+                            "actual_return": ens_m.get("actual_return", prim_d.get("actual_return")),
+                            "excess_return": ens_m.get("excess_return", prim_d.get("excess_return")),
+                            "sharpe": ens_m.get("sharpe", prim_d.get("sharpe")),
+                            "max_drawdown": ens_m.get("max_drawdown", prim_d.get("max_drawdown")),
+                            "per_horizon": eval_res.get("per_horizon"),
+                            "backtest": {**bt_raw, "horizons": bt_raw.get("top5", {})},
+                            "delta_ic": eval_res.get("ic_lift_vs_best_single"),
+                            "ic_lift_vs_best_single": eval_res.get("ic_lift_vs_best_single"),
+                            "alpha_lift_vs_best_single": eval_res.get("alpha_lift_vs_best_single"),
+                            "oos_metrics": eval_res.get("oos_metrics"),
+                            "weights": eval_res.get("weights"),
+                        }
+                        self.db.save_model_evaluation(
+                            config_id=cfg["config_id"],
+                            kind="ensemble",
+                            window_start=str(eval_res["window_start"]),
+                            window_end=str(eval_res.get("window_end", eval_res["window_start"])),
+                            trading_days=int(eval_res.get("trading_days", 63)),
+                            queries_per_date=int(eval_res.get("queries_per_date", 256)),
+                            top_k=5,
+                            is_strictly_oos=bool(eval_res.get("is_strictly_oos", True)),
+                            metrics=metrics_payload,
+                            equity_curves=eval_res.get("equity_curves") or {},
+                            members_snapshot=eval_res.get("constituents") or members,
+                        )
+                    except Exception as eval_exc:
+                        logger.warning("Failed persisting preview evaluation on ensemble save: %s", eval_exc)
+
+                if activate and cfg and cfg.get("config_id"):
+                    self.bridge.set_active_model(cfg["config_id"])
+
+                return self._send_json({"ok": True, "config": cfg})
+
+            if path == "/api/backtest/run":
+                run_ids = body.get("run_ids") or []
+                if isinstance(run_ids, str):
+                    run_ids = [r.strip() for r in run_ids.split(",") if r.strip()]
+                if not isinstance(run_ids, list) or not run_ids:
+                    return self._send_error_json("Field 'run_ids' must be a non-empty list.")
+
+                trading_days = int(body.get("trading_days", 63))
+                queries_per_date = int(body.get("queries_per_date", 256))
+                full_universe = bool(body.get("full_universe", False))
+                top_k = int(body.get("top_k", 5))
+                force_recompute = bool(body.get("force_recompute", False))
+                async_job = bool(body.get("async_job", False))
+
+                if async_job:
+                    if not hasattr(self.bridge, "jobs") or not hasattr(
+                        self.bridge.jobs, "submit_job"
+                    ):
+                        return self._send_error_json(
+                            "Background jobs are not supported in this runtime",
+                            status=HTTPStatus.NOT_IMPLEMENTED,
+                        )
+                    job = self.bridge.jobs.submit_job(
+                        job_type="model_backtest",
+                        title=f"Backtest {len(run_ids)} models (63d)",
+                        fn=lambda job_ctx: self.bridge.evaluate_models(
+                            run_ids=run_ids,
+                            trading_days=trading_days,
+                            queries_per_date=queries_per_date,
+                            full_universe=full_universe,
+                            top_k=top_k,
+                            force_recompute=force_recompute,
+                            job_ctx=job_ctx,
+                        ),
+                    )
+                    return self._send_json({"ok": True, "job": job})
+                else:
+                    res = self.bridge.evaluate_models(
+                        run_ids=run_ids,
+                        trading_days=trading_days,
+                        queries_per_date=queries_per_date,
+                        full_universe=full_universe,
+                        top_k=top_k,
+                        force_recompute=force_recompute,
+                    )
+                    return self._send_json({"ok": True, "result": res})
+
+            if path == "/api/backtest/retest-all":
+                trading_days = int(body.get("trading_days", 63))
+                queries_per_date = int(body.get("queries_per_date", 256))
+                full_universe = bool(body.get("full_universe", False))
+                top_k = int(body.get("top_k", 5))
+                force_recompute = bool(body.get("force_recompute", True))
+
+                # async_job defaults to True for retest-all unless explicitly False
+                async_job_val = body.get("async_job", True)
+                if isinstance(async_job_val, str):
+                    async_job = async_job_val.lower() in ("true", "1", "yes")
+                else:
+                    async_job = bool(async_job_val)
+
+                if async_job:
+                    if not hasattr(self.bridge, "jobs") or not hasattr(
+                        self.bridge.jobs, "submit_job"
+                    ):
+                        return self._send_error_json(
+                            "Background jobs are not supported in this runtime",
+                            status=HTTPStatus.NOT_IMPLEMENTED,
+                        )
+                    job = self.bridge.jobs.submit_job(
+                        job_type="retest_all",
+                        title="Re-test all saved configurations (3M)",
+                        fn=lambda job_ctx: self.bridge.retest_all_configurations(
+                            trading_days=trading_days,
+                            queries_per_date=queries_per_date,
+                            full_universe=full_universe,
+                            top_k=top_k,
+                            force_recompute=force_recompute,
+                            job_ctx=job_ctx,
+                        ),
+                    )
+                    return self._send_json({"ok": True, "job": job})
+                else:
+                    res = self.bridge.retest_all_configurations(
+                        trading_days=trading_days,
+                        queries_per_date=queries_per_date,
+                        full_universe=full_universe,
+                        top_k=top_k,
+                        force_recompute=force_recompute,
+                    )
+                    return self._send_json({"ok": True, "result": res})
+
+            if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                job_id = unquote(path[len("/api/jobs/") : -len("/cancel")]).strip("/")
+                if not job_id:
+                    return self._send_error_json(
+                        "Job ID cannot be empty", status=HTTPStatus.BAD_REQUEST
+                    )
+                ok = False
+                if hasattr(self.bridge, "jobs") and hasattr(self.bridge.jobs, "cancel_job"):
+                    ok = self.bridge.jobs.cancel_job(job_id)
+                return self._send_json({"ok": True, "cancelled": ok})
+
+            if path == "/api/shortlist":
+                ticker = str(body.get("ticker", "")).strip().upper()
+                if not ticker:
+                    return self._send_error_json("Field 'ticker' is required.")
+                name = body.get("name")
+                sector = body.get("sector")
+                universe = body.get("universe")
+                anchor_price = body.get("anchor_price")
+                if anchor_price is not None:
+                    try:
+                        anchor_price = float(anchor_price)
+                    except (ValueError, TypeError):
+                        anchor_price = None
+                source_config_id = body.get("source_config_id")
+                note = str(body.get("note", "")).strip()
+                tags = body.get("tags") or []
+
+                # Auto-populate name, sector, universe if omitted
+                if not name or not sector or not universe:
+                    try:
+                        info = self.bridge.get_ticker_info(ticker)
+                        if not name and info.get("name"):
+                            name = info.get("name")
+                        if not sector and info.get("sector"):
+                            sector = info.get("sector")
+                        if not universe and info.get("universe"):
+                            universe = info.get("universe")
+                        if anchor_price is None and info.get("last_close") is not None:
+                            anchor_price = float(info["last_close"])
+                    except Exception:
+                        pass
+
+                if not hasattr(self.db, "upsert_shortlist_item"):
+                    return self._send_error_json(
+                        "Shortlist database schema is not supported in this runtime",
+                        status=HTTPStatus.NOT_IMPLEMENTED,
+                    )
+
+                item = self.db.upsert_shortlist_item(
+                    ticker=ticker,
+                    name=name,
+                    sector=sector,
+                    universe=universe,
+                    anchor_price=anchor_price,
+                    source_config_id=source_config_id,
+                    note=note,
+                    tags=tags,
+                )
+                return self._send_json({"ok": True, "item": item})
+
             if path == "/api/predict":
                 ticker = str(body.get("ticker", "")).strip().upper()
                 if not ticker:
@@ -371,6 +767,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 if model_run:
                     model_run = str(model_run).strip()
                 interval = str(body.get("interval", "1d")).strip()
+                ensemble_members = body.get("ensemble_members")
 
                 pred = self.bridge.run_stock_prediction(
                     ticker=ticker,
@@ -381,30 +778,96 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     refresh_data=refresh_data,
                     model_run=model_run,
                     interval=interval,
+                    ensemble_members=ensemble_members,
                 )
                 return self._send_json({"ok": True, "prediction": pred})
 
             if path == "/api/screen":
-                universe = str(body.get("universe", "all")).strip().lower()
+                universes = body.get("universes")
+                if universes is None:
+                    universes = str(body.get("universe", "all")).strip().lower()
                 top_n = int(body.get("top_n", 10))
                 min_price = float(body.get("min_price", 5.0))
+                min_adv_usd = float(body.get("min_adv_usd", 0.0))
                 refresh_data = bool(body.get("refresh_data", False))
                 save_all = bool(body.get("save_all_screened", False))
                 model_run = body.get("model_run")
                 if model_run:
                     model_run = str(model_run).strip()
+                ensemble_members = body.get("ensemble_members")
                 interval = str(body.get("interval", "1d")).strip()
+                num_passes = int(body.get("num_passes", 1))
+                cohort_fraction = float(body.get("cohort_fraction", 0.5))
+                ranking_mode = str(body.get("ranking_mode", "q50")).strip()
+                target_horizon = body.get("target_horizon")
+                if target_horizon is not None:
+                    try:
+                        target_horizon = int(target_horizon)
+                    except (ValueError, TypeError):
+                        target_horizon = None
+                require_term_alignment = bool(body.get("require_term_alignment", False))
+                max_per_sector = int(body.get("max_per_sector", 0))
+                async_job = bool(body.get("async_job", False))
 
-                run_data = self.bridge.run_market_screening(
-                    universe=universe,
-                    top_n=top_n,
-                    min_price=min_price,
-                    refresh_data=refresh_data,
-                    save_all_screened=save_all,
-                    model_run=model_run,
-                    interval=interval,
-                )
-                return self._send_json({"ok": True, "screening_run": run_data})
+                if async_job:
+                    if not hasattr(self.bridge, "jobs") or not hasattr(
+                        self.bridge.jobs, "submit_job"
+                    ):
+                        return self._send_error_json(
+                            "Background jobs are not supported in this runtime",
+                            status=HTTPStatus.NOT_IMPLEMENTED,
+                        )
+                    title_univ = (
+                        universes if isinstance(universes, str) else ",".join(universes)
+                    )
+                    job = self.bridge.jobs.submit_job(
+                        job_type="screening",
+                        title=f"Market screen: {title_univ} ({ranking_mode})",
+                        fn=lambda job_ctx: {
+                            "screening_run": self.bridge.run_market_screening(
+                                universe=str(universes)
+                                if isinstance(universes, str)
+                                else "all",
+                                universes=universes,
+                                top_n=top_n,
+                                min_price=min_price,
+                                min_adv_usd=min_adv_usd,
+                                interval=interval,
+                                refresh_data=refresh_data,
+                                save_all_screened=save_all,
+                                model_run=model_run,
+                                ensemble_members=ensemble_members,
+                                num_passes=num_passes,
+                                cohort_fraction=cohort_fraction,
+                                ranking_mode=ranking_mode,
+                                target_horizon=target_horizon,
+                                require_term_alignment=require_term_alignment,
+                                max_per_sector=max_per_sector,
+                                job_ctx=job_ctx,
+                            )
+                        },
+                    )
+                    return self._send_json({"ok": True, "job": job})
+                else:
+                    run_data = self.bridge.run_market_screening(
+                        universe=str(universes) if isinstance(universes, str) else "all",
+                        universes=universes,
+                        top_n=top_n,
+                        min_price=min_price,
+                        min_adv_usd=min_adv_usd,
+                        interval=interval,
+                        refresh_data=refresh_data,
+                        save_all_screened=save_all,
+                        model_run=model_run,
+                        ensemble_members=ensemble_members,
+                        num_passes=num_passes,
+                        cohort_fraction=cohort_fraction,
+                        ranking_mode=ranking_mode,
+                        target_horizon=target_horizon,
+                        require_term_alignment=require_term_alignment,
+                        max_per_sector=max_per_sector,
+                    )
+                    return self._send_json({"ok": True, "screening_run": run_data})
 
             if path == "/api/cache/refresh":
                 tickers = body.get("tickers") or []
@@ -458,6 +921,26 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self._send_error_json("Invalid ID format", status=HTTPStatus.BAD_REQUEST)
                 deleted = self.db.delete_screening_run(run_id)
+                return self._send_json({"ok": True, "deleted": deleted})
+
+            if path.startswith("/api/ensembles/"):
+                config_id = unquote(path[len("/api/ensembles/") :]).strip()
+                if not config_id:
+                    return self._send_error_json(
+                        "Config ID cannot be empty", status=HTTPStatus.BAD_REQUEST
+                    )
+                deleted = self.bridge.delete_ensemble_config(config_id)
+                return self._send_json({"ok": True, "deleted": deleted})
+
+            if path.startswith("/api/shortlist/"):
+                ticker = unquote(path[len("/api/shortlist/") :]).strip().upper()
+                if not ticker:
+                    return self._send_error_json(
+                        "Ticker cannot be empty", status=HTTPStatus.BAD_REQUEST
+                    )
+                deleted = False
+                if hasattr(self.db, "remove_shortlist_item"):
+                    deleted = self.db.remove_shortlist_item(ticker)
                 return self._send_json({"ok": True, "deleted": deleted})
 
             self._send_error_json(f"Unknown DELETE endpoint: {path}", status=HTTPStatus.NOT_FOUND)

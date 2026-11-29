@@ -1,12 +1,118 @@
 /**
  * Screening Inspector View: Active Screen Inspector Panel with dynamic milestone columns,
- * Subtabs (Bullish, Bearish, Volatility, Indexes), and Screener Modal Submission.
+ * Subtabs (Bullish, Bearish, Volatility, Indexes, Macro), Multi-Pass Consensus Metrics,
+ * and Screener Modal Submission with Multi-Universe Presets & Async Job Polling.
  */
 
-import { AppState, apiFetch, showToast } from "../state.js";
-import { escapeHtml, formatDate, fmtRetBadge } from "../formatters.js";
+import { AppState, apiFetch, showToast, isShortlisted } from "../state.js";
+import {
+  escapeHtml,
+  formatDate,
+  fmtPct,
+  fmtRetBadge,
+  renderShortlistStar,
+  fmtConeSharpe,
+  fmtWinProb,
+  fmtConviction,
+  fmtTermStructure,
+} from "../formatters.js";
 import { loadOverview, renderScreeningHistory } from "./dashboard.js";
 import { openStockDetail } from "./stock_detail.js";
+import { runTrackedJob } from "../jobs_poller.js";
+import { STRATEGY_TOOLTIPS } from "../tooltips.js";
+
+export async function loadUniversesCatalog() {
+  try {
+    const data = await apiFetch("/api/universes");
+    AppState.universesCatalog = data;
+    renderUniversePresetsAndCheckboxes();
+  } catch (err) {
+    console.warn("Could not load /api/universes catalog:", err);
+  }
+}
+
+export function renderUniversePresetsAndCheckboxes() {
+  const cat = AppState.universesCatalog;
+  const container = document.getElementById("modalScreenUniverseCheckboxes");
+  if (!cat || !container) return;
+
+  const universes = cat.universes || [];
+  if (!universes.length) return;
+
+  container.innerHTML = universes
+    .map((u) => {
+      const uId = typeof u === "string" ? u : u.id || u.name;
+      const uLabel = typeof u === "string" ? u.toUpperCase() : u.label || u.name || u.id;
+      const countStr = u.count ? ` (${u.count})` : "";
+      return `
+        <label class="universe-chk-label">
+          <input type="checkbox" name="screen_univ" value="${escapeHtml(uId)}" checked />
+          ${escapeHtml(uLabel)}${countStr}
+        </label>
+      `;
+    })
+    .join("");
+
+  // Preset button handlers
+  document.querySelectorAll("#modalScreenPresetPills .preset-pill").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll("#modalScreenPresetPills .preset-pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      applyUniversePreset(btn.dataset.preset);
+    };
+  });
+}
+
+export function applyUniversePreset(presetKey) {
+  const checkboxes = document.querySelectorAll('#modalScreenUniverseCheckboxes input[name="screen_univ"]');
+  const cat = AppState.universesCatalog;
+  const presets = cat?.presets || [];
+  const foundPreset = presets.find((p) => p.id === presetKey);
+
+  let targetUniverses = [];
+  if (foundPreset && Array.isArray(foundPreset.universes)) {
+    targetUniverses = foundPreset.universes;
+  } else if (presetKey === "all") {
+    checkboxes.forEach((cb) => (cb.checked = true));
+    return;
+  } else if (presetKey === "us_core") {
+    targetUniverses = ["sp500", "nasdaq100"];
+  } else if (presetKey === "us_broad") {
+    targetUniverses = ["sp500", "nasdaq100", "russell2000"];
+  } else if (presetKey === "europe") {
+    targetUniverses = ["ftse100", "dax40", "cac40", "stoxx50"];
+  } else if (presetKey === "asia") {
+    targetUniverses = ["nikkei225", "kospi200", "hsi"];
+  } else if (presetKey === "indexes") {
+    targetUniverses = ["indexes"];
+  }
+
+  checkboxes.forEach((cb) => {
+    cb.checked = targetUniverses.some((u) => cb.value.toLowerCase().includes(u.toLowerCase()));
+  });
+}
+
+export function updateRankingPreviewBox() {
+  const previewBox = document.getElementById("modalScreenRankingPreview");
+  const modeSelect = document.getElementById("modalScreenRankingMode");
+  if (!previewBox || !modeSelect) return;
+
+  const mode = modeSelect.value || "cone_sharpe";
+  const tipKey = `mode_${mode}`;
+  const tip = STRATEGY_TOOLTIPS[tipKey] || STRATEGY_TOOLTIPS.mode_cone_sharpe;
+
+  previewBox.innerHTML = `
+    <div style="font-weight: 700; color: #38bdf8; margin-bottom: 2px;">
+      Objective: ${escapeHtml(tip.title)}
+    </div>
+    <div style="font-family: monospace; color: #a5f3fc; font-size: 11px; margin-bottom: 4px;">
+      ${escapeHtml(tip.formula || "")}
+    </div>
+    <div style="color: #cbd5e1; font-size: 11.5px;">
+      ${Array.isArray(tip.strategy) ? escapeHtml(tip.strategy[0]) : escapeHtml(tip.strategy || "")}
+    </div>
+  `;
+}
 
 export async function inspectScreeningRun(runId) {
   try {
@@ -29,6 +135,17 @@ export function renderScreenRunInspector() {
   panel.classList.remove("hidden");
   const res = run.results || {};
   const tab = AppState.activeScreenTab || "bullish";
+
+  // Check if macro assets present to toggle the Macro subtab
+  const macroSubtab = document.getElementById("subtabScreenMacro");
+  const hasMacro = Boolean(
+    (Array.isArray(res.macro_assets) && res.macro_assets.length) ||
+    (Array.isArray(res.macro) && res.macro.length)
+  );
+  if (macroSubtab) {
+    macroSubtab.classList.toggle("hidden", !hasMacro);
+  }
+
   const rows =
     tab === "bullish"
       ? res.top_bullish || []
@@ -36,7 +153,13 @@ export function renderScreenRunInspector() {
       ? res.top_bearish || []
       : tab === "volatility"
       ? res.top_volatility || []
+      : tab === "macro"
+      ? res.macro_assets || res.macro || []
       : res.indexes || [];
+
+  // Synchronize rapid navigation list for [ and ] stepping
+  AppState.activeNavigationList = rows.map((r) => r.ticker).filter(Boolean);
+  AppState.activeNavigationContext = "screen";
 
   // Dynamic milestone discovery
   const milestones =
@@ -49,14 +172,19 @@ export function renderScreenRunInspector() {
       : [1, 2, 5, 20];
   const unit = run.horizon_unit || res.horizon_unit || "d";
 
+  const numPasses = Number(run.num_passes || res.num_passes || 1);
+  const isMultiPass = numPasses > 1;
+
   const titleEl = document.getElementById("screenInspectorTitle");
   if (titleEl) {
-    titleEl.textContent = `Screening Call #${run.id} — Universe: ${(run.universe || "all").toUpperCase()}`;
+    const multiPassBadge = isMultiPass ? ` [${numPasses}-Pass Consensus]` : "";
+    titleEl.textContent = `Screening Call #${run.id} — Universe: ${(run.universe || "all").toUpperCase()}${multiPassBadge}`;
   }
 
   const metaEl = document.getElementById("screenInspectorMeta");
   if (metaEl) {
-    metaEl.textContent = `Executed ${formatDate(run.created_at)} • Milestones: ${milestones.join(", ")}${unit} • Screened ${run.total_screened || 0}/${run.total_candidates || 0} instruments in ${run.duration_sec || 0}s`;
+    const objectiveStr = run.ranking_mode ? ` • Objective: ${run.ranking_mode.toUpperCase()}` : "";
+    metaEl.textContent = `Executed ${formatDate(run.created_at)} • Milestones: ${milestones.join(", ")}${unit}${objectiveStr} • Screened ${run.total_screened || 0}/${run.total_candidates || 0} instruments in ${run.duration_sec || 0}s`;
   }
 
   const theadRow = document.getElementById("screenInspectorTheadRow");
@@ -66,6 +194,7 @@ export function renderScreenRunInspector() {
     if (theadRow) {
       const spreadStep = milestones.length > 1 ? milestones[1] : (milestones[0] || 2);
       theadRow.innerHTML = `
+        <th style="width: 28px;">Pin</th>
         <th>Ticker</th>
         <th>Name</th>
         <th>Last Px</th>
@@ -73,11 +202,12 @@ export function renderScreenRunInspector() {
         <th>Downside (10%)</th>
         <th>Median (50%)</th>
         <th>Upside (90%)</th>
+        <th>Conviction</th>
         <th>Action</th>
       `;
     }
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
       return;
     }
     tbody.innerHTML = rows
@@ -97,8 +227,11 @@ export function renderScreenRunInspector() {
           : "--";
         const safeTicker = escapeHtml(r.ticker);
         const safeName = escapeHtml(r.name || r.ticker || "--");
+        const isPinned = isShortlisted(r.ticker);
+
         return `
         <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}">
+          <td class="col-nowrap" style="text-align:center;">${renderShortlistStar(safeTicker, isPinned)}</td>
           <td class="col-nowrap"><strong>${safeTicker}</strong></td>
           <td class="col-truncate" title="${safeName}">${safeName}</td>
           <td class="col-nowrap">$${Number(r.last_close || 0).toFixed(2)}</td>
@@ -106,6 +239,7 @@ export function renderScreenRunInspector() {
           <td class="col-nowrap font-mono">${p10Str}</td>
           <td class="col-nowrap font-mono">${p50Str}</td>
           <td class="col-nowrap font-mono">${p90Str}</td>
+          <td class="col-nowrap">${fmtConviction(r.conviction_score)}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Cone</button>
@@ -115,22 +249,31 @@ export function renderScreenRunInspector() {
       })
       .join("");
   } else {
-    // Dynamic Milestone Columns
+    // Dynamic Milestone + Multi-Pass Consensus Columns
     if (theadRow) {
       const milestoneColsHtml = milestones
         .map((m) => `<th>${m === 0 ? "T+0 (Close)" : `${m}${unit} (50%)`}</th>`)
         .join("");
+
       theadRow.innerHTML = `
+        <th style="width: 28px;">Pin</th>
         <th>Ticker</th>
         <th>Name</th>
         <th>Last Px</th>
         ${milestoneColsHtml}
-        <th>80% Range [10%–90%]</th>
+        <th>Conviction</th>
+        ${isMultiPass ? `<th>Hit Rate</th>` : ""}
+        <th>Win Prob</th>
+        <th>Cone Sharpe</th>
+        <th>Term</th>
+        <th>Sector Alpha</th>
+        <th>80% Range</th>
         <th>Action</th>
       `;
     }
+
     if (!rows.length) {
-      const totalColSpan = 5 + milestones.length;
+      const totalColSpan = 9 + milestones.length + (isMultiPass ? 1 : 0);
       tbody.innerHTML = `<tr><td colspan="${totalColSpan}" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
       return;
     }
@@ -139,8 +282,8 @@ export function renderScreenRunInspector() {
       .map((r) => {
         const safeTicker = escapeHtml(r.ticker);
         const safeName = escapeHtml(r.name || r.ticker || "--");
+        const isPinned = isShortlisted(r.ticker);
 
-        // Helper to extract predicted return for milestone m
         const getMilestoneRet = (m) => {
           const hKey = `${m}${unit}`;
           if (r.horizons && r.horizons[hKey] && r.horizons[hKey].ret_50 !== undefined) {
@@ -168,13 +311,35 @@ export function renderScreenRunInspector() {
         const p10Str = r.price_10 ? `$${Number(r.price_10).toFixed(2)}` : "--";
         const p90Str = r.price_90 ? `$${Number(r.price_90).toFixed(2)}` : "--";
 
+        // Multi-pass hit rate
+        const hitRateStr =
+          r.hit_rate !== undefined && r.hit_rate !== null
+            ? `${Math.round(Number(r.hit_rate) * 100)}%`
+            : r.hits && r.appearances
+            ? `${r.hits}/${r.appearances}`
+            : "--";
+
+        // Sector Alpha badge
+        const sectorAlpha = r.sector_alpha ?? r.sector_relative_return ?? null;
+        const sectorAlphaHtml =
+          sectorAlpha !== null && sectorAlpha !== undefined
+            ? fmtRetBadge(sectorAlpha)
+            : '<span class="text-muted">--</span>';
+
         return `
         <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}">
+          <td class="col-nowrap" style="text-align:center;">${renderShortlistStar(safeTicker, isPinned)}</td>
           <td class="col-nowrap"><strong>${safeTicker}</strong></td>
           <td class="col-truncate" title="${safeName}">${safeName}</td>
           <td class="col-nowrap">$${Number(r.last_close || 0).toFixed(2)}</td>
           ${milestoneCellsHtml}
-          <td class="text-muted col-nowrap range-span">${p10Str} – ${p90Str}</td>
+          <td class="col-nowrap">${fmtConviction(r.conviction_score ?? r.composite_score)}</td>
+          ${isMultiPass ? `<td class="col-nowrap font-mono">${hitRateStr}</td>` : ""}
+          <td class="col-nowrap">${fmtWinProb(r.win_probability ?? r.win_prob)}</td>
+          <td class="col-nowrap">${fmtConeSharpe(r.cone_sharpe ?? r.sharpe_cone)}</td>
+          <td class="col-nowrap">${fmtTermStructure(r.is_term_aligned ?? r.term_aligned)}</td>
+          <td class="col-nowrap">${sectorAlphaHtml}</td>
+          <td class="text-muted col-nowrap range-span font-mono">${p10Str}–${p90Str}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Cone</button>
@@ -188,34 +353,77 @@ export function renderScreenRunInspector() {
 
 export async function submitScreenModal() {
   const btn = document.getElementById("btnSubmitScreenModal");
-  const universe = document.getElementById("modalScreenUniverse").value;
-  const topN = parseInt(document.getElementById("modalScreenTopN").value || "10", 10);
-  const minPrice = parseFloat(document.getElementById("modalScreenMinPrice").value || "5.0");
-  const saveAll = Boolean(document.getElementById("modalScreenSaveAll").checked);
-  const refreshData = Boolean(document.getElementById("modalScreenRefreshData").checked);
+
+  // Read selected universes from checkboxes if any, else fall back to dropdown
+  const checkedUnivs = Array.from(
+    document.querySelectorAll('#modalScreenUniverseCheckboxes input[name="screen_univ"]:checked')
+  ).map((cb) => cb.value);
+  const dropdownUniv = document.getElementById("modalScreenUniverse")?.value || "all";
+  const universes = checkedUnivs.length ? checkedUnivs : [dropdownUniv];
+
+  const topN = parseInt(document.getElementById("modalScreenTopN")?.value || "10", 10);
+  const minPrice = parseFloat(document.getElementById("modalScreenMinPrice")?.value || "5.0");
+  const minAdv = parseFloat(document.getElementById("modalScreenMinAdv")?.value || "5.0");
+  const rankingMode = document.getElementById("modalScreenRankingMode")?.value || "cone_sharpe";
+  const targetHorizon = document.getElementById("modalScreenHorizon")?.value || "auto";
+  const numPasses = parseInt(document.getElementById("modalScreenNumPasses")?.value || "6", 10);
+  const cohortFraction = parseFloat(document.getElementById("modalScreenCohortFraction")?.value || "0.50");
+  const maxPerSector = parseInt(document.getElementById("modalScreenMaxSector")?.value || "3", 10);
+  const termAlignment = Boolean(document.getElementById("modalScreenTermAlignment")?.checked);
+  const saveAll = Boolean(document.getElementById("modalScreenSaveAll")?.checked);
+  const refreshData = Boolean(document.getElementById("modalScreenRefreshData")?.checked);
   const modelRun = document.getElementById("modalScreenModel")?.value || null;
 
   btn.disabled = true;
   btn.textContent = "Screening Universe...";
+  document.getElementById("screenModal")?.classList.add("hidden");
+
   try {
-    const res = await apiFetch("/api/screen", {
+    const payload = {
+      universes,
+      universe: universes[0] || dropdownUniv,
+      top_n: topN,
+      min_price: minPrice,
+      min_adv_usd: Number.isFinite(minAdv) ? Math.max(0, minAdv * 1_000_000) : 0,
+      ranking_mode: rankingMode,
+      target_horizon: targetHorizon,
+      num_passes: numPasses,
+      cohort_fraction: cohortFraction,
+      max_per_sector: maxPerSector,
+      require_term_alignment: termAlignment,
+      save_all_screened: saveAll,
+      refresh_data: refreshData,
+      model_run: modelRun,
+      async_job: true,
+    };
+
+    const startPromise = apiFetch("/api/screen", {
       method: "POST",
-      body: JSON.stringify({
-        universe,
-        top_n: topN,
-        min_price: minPrice,
-        save_all_screened: saveAll,
-        refresh_data: refreshData,
-        model_run: modelRun,
-      }),
+      body: JSON.stringify(payload),
     });
-    document.getElementById("screenModal").classList.add("hidden");
-    showToast(
-      `Screening Call #${res.screening_run.id} completed (${res.screening_run.total_screened} instruments in ${res.screening_run.duration_sec}s)`
-    );
-    AppState.activeScreenRun = res.screening_run;
-    await loadOverview();
-    renderScreenRunInspector();
+
+    const res = await runTrackedJob(startPromise, {
+      onComplete: async (resultData) => {
+        const runData = resultData.screening_run || resultData;
+        if (runData && runData.id) {
+          AppState.activeScreenRun = runData;
+          showToast(
+            `Screening Call #${runData.id} completed (${runData.total_screened || 0} instruments in ${runData.duration_sec || 0}s)`
+          );
+          await loadOverview();
+          renderScreenRunInspector();
+        }
+      },
+      onError: (err) => {
+        showToast("Screening error: " + err.message, true);
+      },
+    });
+
+    if (res && res.screening_run) {
+      AppState.activeScreenRun = res.screening_run;
+      await loadOverview();
+      renderScreenRunInspector();
+    }
   } catch (err) {
     showToast("Screening error: " + err.message, true);
   } finally {

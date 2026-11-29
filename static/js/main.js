@@ -3,7 +3,7 @@
  * Native ES Module with Clean Event Delegation and Zero Bundler Dependencies.
  */
 
-import { AppState, apiFetch, showToast } from "./state.js";
+import { AppState, apiFetch, showToast, toggleShortlist, updateShortlistBadges } from "./state.js";
 import {
   escapeHtml,
   formatDate,
@@ -16,6 +16,11 @@ import {
   getHorizonMetrics,
   renderModelBadge,
   renderCategoryBadges,
+  renderShortlistStar,
+  fmtConeSharpe,
+  fmtWinProb,
+  fmtConviction,
+  fmtTermStructure,
 } from "./formatters.js";
 import {
   loadOverview,
@@ -38,6 +43,8 @@ import {
   inspectScreeningRun,
   renderScreenRunInspector,
   submitScreenModal,
+  loadUniversesCatalog,
+  updateRankingPreviewBox,
 } from "./views/screening_inspector.js";
 import {
   openStockDetail,
@@ -49,6 +56,10 @@ import {
   quickRunPrediction,
   runDetailStockPrediction,
   refreshCurrentStockCache,
+  refreshDualStockCache,
+  switchStockTimeframe,
+  stepStock,
+  toggleCurrentStockShortlist,
   submitPredictModal,
 } from "./views/stock_detail.js";
 import {
@@ -58,7 +69,19 @@ import {
   inspectModelRun,
   renderRunSubtabs,
   inferModelMilestones,
+  toggleModelSelection,
+  selectAllModels,
+  setLeaderboardMetric,
+  openEnsembleBuilder,
+  closeEnsembleBuilder,
+  updateEnsembleBuilderUI,
+  optimizeAndPreviewEnsemble,
+  saveEnsembleToCatalog,
+  deleteEnsemble,
+  retestModels,
 } from "./views/model_runs.js";
+import { initTooltips } from "./tooltips.js";
+import { runTrackedJob } from "./jobs_poller.js";
 
 export function setupDateInputWrappers() {
   document.querySelectorAll(".date-input-wrap").forEach((wrap) => {
@@ -142,6 +165,7 @@ export function showView(viewName) {
     renderModelRunsView();
   } else if (viewName === "stock") {
     stockView?.classList.remove("hidden");
+    renderStockChartsAndMilestones();
   }
 }
 
@@ -163,11 +187,20 @@ window.deletePredictionRecord = deletePredictionRecord;
 window.showView = showView;
 window.loadOverview = loadOverview;
 window.loadModels = loadModels;
+window.toggleShortlist = toggleShortlist;
+window.stepStock = stepStock;
+window.openEnsembleBuilder = openEnsembleBuilder;
+window.retestModels = retestModels;
+window.initTooltips = initTooltips;
+window.runTrackedJob = runTrackedJob;
 
 window.addEventListener("DOMContentLoaded", async () => {
+  initTooltips();
   setupDateInputWrappers();
   await loadModels();
   await loadOverview();
+  loadUniversesCatalog();
+  updateRankingPreviewBox();
   searchParquetMemory();
 
   // Navigation & View switching
@@ -181,11 +214,54 @@ window.addEventListener("DOMContentLoaded", async () => {
     selectActiveModel(e.target.value);
   });
 
-  // Model Runs Explorer Controls
+  // Model Runs Explorer Header Controls
   document.getElementById("btnRefreshModelsList")?.addEventListener("click", loadModels);
   document.getElementById("btnActivateSelectedModel")?.addEventListener("click", () => {
     const promote = Boolean(document.getElementById("chkPromoteToRoot")?.checked);
     selectActiveModel(AppState.selectedLeaderboardRunId, promote);
+  });
+
+  // Leaderboard Metric Switcher (Rolling 3M Backtest vs Checkpoint Static Test Split)
+  document.querySelectorAll("#toggleLeaderboardMetric button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setLeaderboardMetric(btn.dataset.metric);
+    });
+  });
+
+  // Re-Test 3M Buttons & Ensemble Builder Open/Close
+  document.getElementById("btnRetestAllModels")?.addEventListener("click", () => {
+    retestModels(null);
+  });
+  document.getElementById("btnRetestSelectedModels")?.addEventListener("click", () => {
+    retestModels(Array.from(AppState.selectedLeaderboardRunIds));
+  });
+  document.getElementById("btnOpenEnsembleBuilder")?.addEventListener("click", () => {
+    openEnsembleBuilder();
+  });
+  document.getElementById("btnCloseEnsembleBuilder")?.addEventListener("click", () => {
+    closeEnsembleBuilder();
+  });
+  document.getElementById("chkSelectAllModels")?.addEventListener("change", (e) => {
+    selectAllModels(Boolean(e.target.checked));
+  });
+
+  // Ensemble Builder Actions
+  document.getElementById("ensembleOptMode")?.addEventListener("change", () => {
+    updateEnsembleBuilderUI();
+  });
+  document.getElementById("btnPreviewEnsemble")?.addEventListener("click", () => {
+    optimizeAndPreviewEnsemble();
+  });
+  document.getElementById("btnSaveEnsemble")?.addEventListener("click", () => {
+    saveEnsembleToCatalog();
+  });
+  document.getElementById("ensembleMembersPills")?.addEventListener("click", (e) => {
+    const unpickBtn = e.target.closest('[data-action="unselect-model"]');
+    if (unpickBtn) {
+      e.stopPropagation();
+      const runId = unpickBtn.dataset.runId;
+      if (runId) toggleModelSelection(runId, false);
+    }
   });
 
   // Model detail subtabs
@@ -201,16 +277,25 @@ window.addEventListener("DOMContentLoaded", async () => {
     });
   });
 
-  // Horizon Switcher Pills on Tracked Stocks Table
+  // Horizon Switcher Pills on Tracked Stocks Table (0d, 1d, 2d, 3d, 5d, 20d)
   document.querySelectorAll("#trackedHorizonToggle button").forEach((btn) => {
     btn.addEventListener("click", () => {
       setTrackedHorizon(btn.dataset.horizon);
     });
   });
 
-  // Analysis Mode Toggles (Directional vs Volatility)
+  // Analysis Mode Toggles (Directional, Cone Sharpe, Win Prob, Volatility)
   document.getElementById("btnModeDirectional")?.addEventListener("click", () => setTrackedViewMode("directional"));
+  document.getElementById("btnModeConeSharpe")?.addEventListener("click", () => setTrackedViewMode("cone_sharpe"));
+  document.getElementById("btnModeWinProb")?.addEventListener("click", () => setTrackedViewMode("win_prob"));
   document.getElementById("btnModeVolatility")?.addEventListener("click", () => setTrackedViewMode("volatility"));
+
+  // Shortlist Filter Pill Toggle on Tracked Stocks
+  document.getElementById("btnFilterShortlist")?.addEventListener("click", () => {
+    AppState.shortlistFilterActive = !AppState.shortlistFilterActive;
+    document.getElementById("btnFilterShortlist")?.classList.toggle("active", AppState.shortlistFilterActive);
+    renderTrackedStocksTable();
+  });
 
   // Tracked stocks column filtering
   document.getElementById("filterTrackedTicker")?.addEventListener("input", renderTrackedStocksTable);
@@ -359,9 +444,38 @@ window.addEventListener("DOMContentLoaded", async () => {
     renderScreeningHistory();
   });
 
+  // Screening Modal Controls
+  document.getElementById("modalScreenRankingMode")?.addEventListener("change", () => {
+    updateRankingPreviewBox();
+  });
+
   // Stock Detail Controls
   document.getElementById("btnRunStockPredictNow")?.addEventListener("click", runDetailStockPrediction);
   document.getElementById("btnRefreshStockCache")?.addEventListener("click", refreshCurrentStockCache);
+  document.getElementById("btnRefreshDualCache")?.addEventListener("click", refreshDualStockCache);
+
+  // Stock Detail Shortlist & Stepper
+  document.getElementById("btnDetailShortlistToggle")?.addEventListener("click", toggleCurrentStockShortlist);
+  document.getElementById("btnDetailPrevStock")?.addEventListener("click", () => stepStock(-1));
+  document.getElementById("btnDetailNextStock")?.addEventListener("click", () => stepStock(1));
+
+  // Timeframe switchers (1D vs 1H)
+  document.getElementById("btnTimeframe1D")?.addEventListener("click", () => switchStockTimeframe("1d"));
+  document.getElementById("btnTimeframe1H")?.addEventListener("click", () => switchStockTimeframe("1h"));
+
+  // Keyboard rapid-review stepper ([ and ] keys)
+  window.addEventListener("keydown", (e) => {
+    if (AppState.view !== "stock") return;
+    const tag = e.target?.tagName?.toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
+    if (e.key === "[") {
+      e.preventDefault();
+      stepStock(-1);
+    } else if (e.key === "]") {
+      e.preventDefault();
+      stepStock(1);
+    }
+  });
 
   document.querySelectorAll("[data-range]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -435,6 +549,13 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Tracked Stocks Table Delegation
   document.getElementById("trackedStocksTbody")?.addEventListener("click", (e) => {
+    const starBtn = e.target.closest('[data-action="toggle-shortlist"]');
+    if (starBtn) {
+      e.stopPropagation();
+      const ticker = starBtn.dataset.ticker;
+      if (ticker) toggleShortlist(ticker);
+      return;
+    }
     const resetBtn = e.target.closest('[data-action="reset-filters"]');
     if (resetBtn) {
       clearTrackedTableFilters();
@@ -506,6 +627,13 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Screen Run Inspector Tbody Delegation
   document.getElementById("screenInspectorTbody")?.addEventListener("click", (e) => {
+    const starBtn = e.target.closest('[data-action="toggle-shortlist"]');
+    if (starBtn) {
+      e.stopPropagation();
+      const ticker = starBtn.dataset.ticker;
+      if (ticker) toggleShortlist(ticker);
+      return;
+    }
     const row = e.target.closest('[data-action="open-stock"]');
     if (row) {
       const ticker = row.dataset.ticker;
@@ -541,6 +669,23 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Model Runs Leaderboard Delegation
   document.getElementById("modelRunsLeaderboardTbody")?.addEventListener("click", (e) => {
+    // Model selection checkbox
+    const chk = e.target.closest(".chk-select-model");
+    if (chk) {
+      e.stopPropagation();
+      const runId = chk.dataset.runId;
+      if (runId) toggleModelSelection(runId, chk.checked);
+      return;
+    }
+    // Delete ensemble action button
+    const delEnsBtn = e.target.closest('[data-action="delete-ensemble"]');
+    if (delEnsBtn) {
+      e.stopPropagation();
+      const configId = delEnsBtn.dataset.configId;
+      if (configId) deleteEnsemble(configId);
+      return;
+    }
+    // Activate model action button
     const actBtn = e.target.closest('[data-action="activate-model"]');
     if (actBtn) {
       e.stopPropagation();
@@ -548,6 +693,7 @@ window.addEventListener("DOMContentLoaded", async () => {
       if (runId) selectActiveModel(runId);
       return;
     }
+    // Inspect model row
     const row = e.target.closest('[data-action="inspect-model"]');
     if (row) {
       const runId = row.dataset.runId;

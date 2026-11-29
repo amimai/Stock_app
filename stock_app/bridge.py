@@ -1,13 +1,16 @@
 """Bridge coordinator connecting Stock_app to ML_stock and underlying services.
 
-Coordinates ModelRegistry, MarketDataService, InferenceEngine, and ScreeningService.
+Coordinates ModelRegistry, MarketDataService, InferenceEngine, ScreeningService,
+JobManager, RollingBacktester, and MultiPassScreener.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
+import re
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -27,14 +30,17 @@ from stock_app.config import (
 )
 from stock_app.db import StockAppDatabase
 
+from stock_app.backtester import RollingBacktester
 from stock_app.inference import (
     InferenceEngine,
     install_safe_meta_embedder_guard,
     is_cuda_oom,
     select_compute_device,
 )
+from stock_app.jobs import JobCancelledError, JobContext, JobManager
 from stock_app.market_data import MarketDataService
 from stock_app.model_registry import ModelRegistry
+from stock_app.multi_pass_screener import MultiPassScreener
 from stock_app.screening import ScreeningService
 
 logger = logging.getLogger(__name__)
@@ -71,6 +77,15 @@ class MLStockBridge:
 
         self._inference_lock = self.inference.inference_lock
 
+        # Extended background jobs, backtester, and multi-pass screener services
+        self._jobs: JobManager = JobManager(max_workers=2)
+        self._backtester: RollingBacktester = RollingBacktester(
+            self.registry, self.market_data, self.inference
+        )
+        self._multi_screener: MultiPassScreener = MultiPassScreener(
+            self.registry, self.market_data, self.inference
+        )
+
         # Resolve active model run from database settings or default to champion
         saved_active = self._db.get_setting("active_run_id", None)
         if not saved_active or saved_active == "default":
@@ -82,13 +97,27 @@ class MLStockBridge:
         else:
             self.active_run_id = saved_active
 
-        try:
-            self.checkpoint_path: Path = self.registry.resolve_checkpoint_path(
-                self.active_run_id
-            )
-        except Exception:
-            self.active_run_id = "default"
+        # Check if saved_active is a valid ensemble configuration in DB
+        is_saved_ensemble = False
+        if hasattr(self._db, "get_model_config"):
+            try:
+                cfg = self._db.get_model_config(self.active_run_id)
+                if cfg is not None:
+                    is_saved_ensemble = True
+            except Exception:
+                pass
+
+        if is_saved_ensemble:
+            # Keep active_run_id pointing to the ensemble, default checkpoint as fallback
             self.checkpoint_path = self.registry.default_checkpoint.resolve()
+        else:
+            try:
+                self.checkpoint_path = self.registry.resolve_checkpoint_path(
+                    self.active_run_id
+                )
+            except Exception:
+                self.active_run_id = "default"
+                self.checkpoint_path = self.registry.default_checkpoint.resolve()
 
     @property
     def db(self) -> StockAppDatabase:
@@ -170,6 +199,50 @@ class MLStockBridge:
     ) -> None:
         self.market_data._legacy_featurized_pool_cache = val
 
+    @property
+    def jobs(self) -> Any:
+        if self._jobs is None:
+            self._jobs = JobManager(max_workers=2)
+        return self._jobs
+
+    @jobs.setter
+    def jobs(self, val: Any) -> None:
+        self._jobs = val
+
+    @property
+    def backtester(self) -> Any:
+        if self._backtester is None:
+            try:
+                from stock_app.backtester import RollingBacktester as _RB
+
+                self._backtester = _RB(
+                    self.registry, self.market_data, self.inference
+                )
+            except Exception:
+                pass
+        return self._backtester
+
+    @backtester.setter
+    def backtester(self, val: Any) -> None:
+        self._backtester = val
+
+    @property
+    def multi_screener(self) -> Any:
+        if self._multi_screener is None:
+            try:
+                from stock_app.multi_pass_screener import MultiPassScreener as _MPS
+
+                self._multi_screener = _MPS(
+                    self.registry, self.market_data, self.inference
+                )
+            except Exception:
+                pass
+        return self._multi_screener
+
+    @multi_screener.setter
+    def multi_screener(self, val: Any) -> None:
+        self._multi_screener = val
+
     def resolve_checkpoint_path(self, run_id: Optional[str] = None) -> Path:
         return self.registry.resolve_checkpoint_path(run_id)
 
@@ -249,10 +322,33 @@ class MLStockBridge:
         self.registry.invalidate_caches()
 
     def list_available_models(self) -> List[Dict[str, Any]]:
-        return self.registry.list_available_models(active_run_id=self.active_run_id)
+        """Lists available models with db integration fallback."""
+        try:
+            return self.registry.list_available_models(
+                active_run_id=self.active_run_id, db=self._db
+            )
+        except TypeError:
+            return self.registry.list_available_models(
+                active_run_id=self.active_run_id
+            )
 
     def get_model_detail(self, run_id: str) -> Dict[str, Any]:
-        return self.registry.get_model_detail(run_id, active_run_id=self.active_run_id)
+        """Returns model detail for checkpoint or saved ensemble."""
+        clean_id = (run_id or "").strip()
+        if ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+            return {
+                "ok": False,
+                "error": f"Model run '{run_id}' not found.",
+            }
+
+        try:
+            return self.registry.get_model_detail(
+                clean_id, active_run_id=self.active_run_id, db=self._db
+            )
+        except TypeError:
+            return self.registry.get_model_detail(
+                clean_id, active_run_id=self.active_run_id
+            )
 
     def set_active_model(
         self, run_id: str, promote_to_root: bool = False
@@ -266,27 +362,71 @@ class MLStockBridge:
             if clean_id in ("default", "root"):
                 self.active_run_id = "default"
                 self.checkpoint_path = self.registry.default_checkpoint.resolve()
-            else:
-                if ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
-                    raise ValueError(f"Path traversal detected in model run_id: '{run_id}'")
+                self._db.set_setting("active_run_id", self.active_run_id)
+                self.market_data.invalidate_caches()
+                screener = self._ensure_screener()
+                return {
+                    "ok": True,
+                    "active_run_id": self.active_run_id,
+                    "checkpoint_path": str(self.checkpoint_path),
+                    "model_type": screener.hp.get("model_type", "patchtst"),
+                    "milestones": [int(m) for m in screener.hp.get("milestones", [1, 2])],
+                    "num_features": int(
+                        screener.hp.get("num_features", len(screener.feature_cols))
+                    ),
+                    "promoted_to_root": False,
+                }
 
-                target_path = self.registry.resolve_checkpoint_path(clean_id)
-                if not target_path.exists():
-                    raise FileNotFoundError(
-                        f"Checkpoint for run '{clean_id}' not found at {target_path}"
+            if ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+                raise ValueError(f"Path traversal detected in model run_id: '{run_id}'")
+
+            # Check if clean_id is a saved ensemble in database
+            ens_cfg: Optional[Dict[str, Any]] = None
+            if hasattr(self._db, "get_model_config"):
+                try:
+                    ens_cfg = self._db.get_model_config(clean_id)
+                except Exception:
+                    ens_cfg = None
+
+            if ens_cfg is not None:
+                if promote_to_root:
+                    raise ValueError(
+                        "Cannot promote a multi-model ensemble to single root checkpoint."
                     )
                 self.active_run_id = clean_id
-                self.checkpoint_path = target_path
+                self.checkpoint_path = self.registry.default_checkpoint.resolve()
+                self._db.set_setting("active_run_id", self.active_run_id)
+                self.market_data.invalidate_caches()
+                return {
+                    "ok": True,
+                    "active_run_id": self.active_run_id,
+                    "checkpoint_path": str(self.checkpoint_path),
+                    "kind": "ensemble",
+                    "name": ens_cfg.get("name", clean_id),
+                    "model_type": "ensemble",
+                    "milestones": [
+                        int(m) for m in ens_cfg.get("milestones", [1, 2, 5, 20])
+                    ],
+                    "quantiles": ens_cfg.get("quantiles", [0.1, 0.5, 0.9]),
+                    "num_features": 0,
+                    "members": ens_cfg.get("members", []),
+                    "promoted_to_root": False,
+                }
+
+            # Single checkpoint model switch
+            target_path = self.registry.resolve_checkpoint_path(clean_id)
+            if not target_path.exists():
+                raise FileNotFoundError(
+                    f"Checkpoint for run '{clean_id}' not found at {target_path}"
+                )
+            self.active_run_id = clean_id
+            self.checkpoint_path = target_path
 
             self._db.set_setting("active_run_id", self.active_run_id)
-
-            # Invalidate market pool cache on model switch
             self.market_data.invalidate_caches()
-
-            # Ensure screener is loaded for active path
             screener = self._ensure_screener()
 
-            if promote_to_root and clean_id not in ("default", "root"):
+            if promote_to_root:
                 self.registry.promote_checkpoint_to_root(self.checkpoint_path)
                 self.inference.evict_path(self.registry.default_checkpoint)
 
@@ -296,9 +436,183 @@ class MLStockBridge:
                 "checkpoint_path": str(self.checkpoint_path),
                 "model_type": screener.hp.get("model_type", "patchtst"),
                 "milestones": [int(m) for m in screener.hp.get("milestones", [1, 2])],
-                "num_features": int(screener.hp.get("num_features", len(screener.feature_cols))),
+                "num_features": int(
+                    screener.hp.get("num_features", len(screener.feature_cols))
+                ),
                 "promoted_to_root": promote_to_root,
             }
+
+    def list_universe_catalog(self) -> Dict[str, Any]:
+        """Lists universe catalog including presets and available constituents."""
+        if hasattr(self.market_data, "list_universe_catalog"):
+            return self.market_data.list_universe_catalog()
+
+        universes = self.market_data.universe_mgr.list_universes()
+        return {
+            "universes": universes,
+            "count": len(universes),
+            "presets": {
+                "all": "All Tracked Equities",
+                "us_core": "S&P 500 & Mega-caps",
+                "etfs": "Major Macro & Sector ETFs",
+            },
+        }
+
+    def preview_ensemble(
+        self,
+        member_run_ids: List[str],
+        optimizer_mode: str = "composite_ic_calib",
+        manual_weights: Optional[Dict[str, float]] = None,
+        trading_days: int = 63,
+        queries_per_date: int = 256,
+        full_universe: bool = False,
+        top_k: int = 5,
+        save_config: Optional[Dict[str, Any]] = None,
+        force_recompute: bool = False,
+        job_ctx: Any = None,
+    ) -> Dict[str, Any]:
+        """Evaluates or previews ensemble combination across 63d rolling window."""
+        if self.backtester is None:
+            raise RuntimeError("RollingBacktester service is not available")
+        return self.backtester.preview_or_evaluate_ensemble(
+            db=self._db,
+            member_run_ids=member_run_ids,
+            optimizer_mode=optimizer_mode,
+            manual_weights=manual_weights,
+            trading_days=trading_days,
+            queries_per_date=queries_per_date,
+            full_universe=full_universe,
+            top_k=top_k,
+            save_config=save_config,
+            force_recompute=force_recompute,
+            job_ctx=job_ctx,
+        )
+
+    def save_ensemble_config(
+        self,
+        config_id: Optional[str] = None,
+        name: str = "",
+        members: Optional[List[Dict[str, Any]]] = None,
+        optimizer_mode: str = "composite_ic_calib",
+        resolution: str = "1d",
+        horizon_unit: str = "d",
+        milestones: Optional[List[int]] = None,
+        quantiles: Optional[List[float]] = None,
+        notes: str = "",
+        is_pinned: bool = False,
+    ) -> Dict[str, Any]:
+        """Saves a configured ensemble to the database catalog."""
+        if not name:
+            name = config_id or "Ensemble"
+        clean_id = (config_id or "").strip()
+        if not clean_id:
+            slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ens"
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            clean_id = f"ens_{ts}_{slug}"
+
+        if not hasattr(self._db, "save_model_config"):
+            raise RuntimeError("Database schema does not support save_model_config")
+
+        return self._db.save_model_config(
+            config_id=clean_id,
+            name=name,
+            kind="ensemble",
+            resolution=resolution,
+            horizon_unit=horizon_unit,
+            milestones=milestones or [1, 2, 5, 20],
+            quantiles=quantiles or [0.1, 0.5, 0.9],
+            members=members or [],
+            optimizer_mode=optimizer_mode,
+            notes=notes,
+            is_pinned=is_pinned,
+        )
+
+    def delete_ensemble_config(self, config_id: str) -> bool:
+        """Deletes an ensemble configuration and resets active model if deleted."""
+        clean_id = (config_id or "").strip()
+        if not clean_id:
+            return False
+        deleted = False
+        if hasattr(self._db, "delete_model_config"):
+            deleted = self._db.delete_model_config(clean_id)
+
+        if self.active_run_id == clean_id:
+            if self.registry.should_prefer_champion_over_root():
+                self.set_active_model(CHAMPION_RUN_ID)
+            else:
+                self.set_active_model("default")
+        return deleted
+
+    def evaluate_models(
+        self,
+        run_ids: List[str],
+        trading_days: int = 63,
+        queries_per_date: int = 256,
+        full_universe: bool = False,
+        top_k: int = 5,
+        force_recompute: bool = False,
+        job_ctx: Any = None,
+    ) -> Dict[str, Any]:
+        """Evaluates single models or ensembles over a rolling standardized test window."""
+        if self.backtester is None:
+            raise RuntimeError("RollingBacktester service is not available")
+
+        results: Dict[str, Any] = {}
+        total = len(run_ids)
+        for idx, run_id in enumerate(run_ids):
+            if job_ctx:
+                if getattr(job_ctx, "check_cancelled", None):
+                    job_ctx.check_cancelled()
+                if getattr(job_ctx, "update", None):
+                    job_ctx.update(
+                        progress=idx / max(1, total),
+                        message=f"Evaluating model {idx + 1}/{total}: {run_id}",
+                        current_step=idx,
+                        total_steps=total,
+                    )
+            eval_res = self.backtester.evaluate_single_model(
+                db=self._db,
+                run_id=run_id,
+                trading_days=trading_days,
+                queries_per_date=queries_per_date,
+                full_universe=full_universe,
+                top_k=top_k,
+                force_recompute=force_recompute,
+                job_ctx=job_ctx,
+            )
+            results[run_id] = eval_res
+
+        if job_ctx and getattr(job_ctx, "update", None):
+            job_ctx.update(
+                progress=1.0,
+                message=f"Completed evaluations for {total} models",
+                current_step=total,
+                total_steps=total,
+            )
+        return {"ok": True, "evaluated_models": results, "count": len(results)}
+
+    def retest_all_configurations(
+        self,
+        trading_days: int = 63,
+        queries_per_date: int = 256,
+        full_universe: bool = False,
+        top_k: int = 5,
+        force_recompute: bool = True,
+        job_ctx: Any = None,
+    ) -> Dict[str, Any]:
+        """Retests all saved single checkpoints and ensembles across the latest 3M window."""
+        if self.backtester is None:
+            raise RuntimeError("RollingBacktester service is not available")
+
+        return self.backtester.retest_all_saved_configs(
+            db=self._db,
+            trading_days=trading_days,
+            queries_per_date=queries_per_date,
+            full_universe=full_universe,
+            top_k=top_k,
+            force_recompute=force_recompute,
+            job_ctx=job_ctx,
+        )
 
     def get_system_status(self) -> Dict[str, Any]:
         """Returns ML_stock connection status, model info, and Parquet cache stats."""
@@ -307,7 +621,28 @@ class MLStockBridge:
         universes = self.market_data.universe_mgr.list_universes()
         ckpt_exists = self.checkpoint_path.exists()
         model_info: Dict[str, Any] = {"checkpoint_exists": ckpt_exists}
-        if ckpt_exists:
+
+        # Check if active model is a saved ensemble
+        if hasattr(self._db, "get_model_config"):
+            cfg = self._db.get_model_config(self.active_run_id)
+            if cfg is not None:
+                model_info.update(
+                    {
+                        "model_type": "ensemble",
+                        "kind": "ensemble",
+                        "name": cfg.get("name", self.active_run_id),
+                        "resolution": cfg.get("resolution", "1d"),
+                        "horizon_unit": cfg.get("horizon_unit", "d"),
+                        "milestones": cfg.get("milestones", [1, 2, 5, 20]),
+                        "quantiles": cfg.get("quantiles", [0.1, 0.5, 0.9]),
+                        "members": cfg.get("members", []),
+                        "optimizer_mode": cfg.get("optimizer_mode", "composite_ic_calib"),
+                        "device": self.device_name,
+                        "active_run_id": self.active_run_id,
+                    }
+                )
+
+        if "model_type" not in model_info and ckpt_exists:
             try:
                 scr = self._ensure_screener()
                 hp = scr.hp
@@ -396,37 +731,109 @@ class MLStockBridge:
         refresh_data: bool = False,
         model_run: Optional[str] = None,
         interval: str = "1d",
+        ensemble_members: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        return self.inference.run_stock_prediction(
-            db=self._db,
-            ticker=ticker,
-            as_of_date=as_of_date,
-            num_samples=num_samples,
-            mc_dropout=mc_dropout,
-            market_resampling=market_resampling,
-            refresh_data=refresh_data,
-            model_run=model_run,
-            active_run_id=self.active_run_id,
-            interval=interval,
-        )
+        """Runs single-model or multi-model ensemble forecast for ticker."""
+        resolved_members = ensemble_members
+        resolved_run = model_run
+
+        # If model_run not explicitly provided and active model is a saved ensemble
+        if not resolved_run and not resolved_members:
+            if hasattr(self._db, "get_model_config"):
+                try:
+                    cfg = self._db.get_model_config(self.active_run_id)
+                    if cfg and cfg.get("kind") == "ensemble":
+                        resolved_members = cfg.get("members", [])
+                        resolved_run = self.active_run_id
+                except Exception:
+                    pass
+
+        kwargs: Dict[str, Any] = {
+            "db": self._db,
+            "ticker": ticker,
+            "as_of_date": as_of_date,
+            "num_samples": num_samples,
+            "mc_dropout": mc_dropout,
+            "market_resampling": market_resampling,
+            "refresh_data": refresh_data,
+            "model_run": resolved_run,
+            "active_run_id": self.active_run_id,
+            "interval": interval,
+        }
+        if resolved_members is not None:
+            kwargs["ensemble_members"] = resolved_members
+
+        try:
+            return self.inference.run_stock_prediction(**kwargs)
+        except TypeError:
+            # Fallback if inference engine in isolated branch does not accept ensemble_members
+            kwargs.pop("ensemble_members", None)
+            return self.inference.run_stock_prediction(**kwargs)
 
     def run_market_screening(
         self,
         universe: str = "all",
+        universes: Optional[Any] = None,
         top_n: int = 10,
         min_price: float = 5.0,
-        interval: str = "1d",
+        min_adv_usd: float = 0.0,
+        interval: str = "auto",
         batch_size: int = 128,
         refresh_data: bool = False,
         save_all_screened: bool = False,
         model_run: Optional[str] = None,
+        ensemble_members: Optional[List[Dict[str, Any]]] = None,
+        num_passes: int = 1,
+        cohort_fraction: float = 0.5,
+        ranking_mode: str = "q50",
+        target_horizon: Optional[int] = None,
+        require_term_alignment: bool = False,
+        max_per_sector: int = 0,
+        job_ctx: Any = None,
     ) -> Dict[str, Any]:
+        """Runs market screening delegating to multi-pass screener when available."""
+        target_universes = universes if universes is not None else universe
+
+        if self.multi_screener is not None:
+            try:
+                return self.multi_screener.run_screen(
+                    db=self._db,
+                    universes=target_universes,
+                    model_run=model_run,
+                    ensemble_members=ensemble_members,
+                    active_run_id=self.active_run_id,
+                    top_n=top_n,
+                    min_price=min_price,
+                    min_adv_usd=min_adv_usd,
+                    interval=interval,
+                    batch_size=batch_size,
+                    refresh_data=refresh_data,
+                    save_all_screened=save_all_screened,
+                    num_passes=num_passes,
+                    cohort_fraction=cohort_fraction,
+                    ranking_mode=ranking_mode,
+                    target_horizon=target_horizon,
+                    require_term_alignment=require_term_alignment,
+                    max_per_sector=max_per_sector,
+                    job_ctx=job_ctx,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "multi_screener.run_screen failed, falling back to legacy screening: %s",
+                    exc,
+                )
+
+        # Fallback to standard screening service
+        legacy_universe = target_universes
+        if isinstance(legacy_universe, list):
+            legacy_universe = legacy_universe[0] if legacy_universe else "all"
+
         return self.screening.run_market_screening(
             db=self._db,
-            universe=universe,
+            universe=str(legacy_universe),
             top_n=top_n,
             min_price=min_price,
-            interval=interval,
+            interval="1d" if interval == "auto" else interval,
             batch_size=batch_size,
             refresh_data=refresh_data,
             save_all_screened=save_all_screened,

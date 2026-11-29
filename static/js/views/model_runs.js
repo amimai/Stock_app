@@ -4,8 +4,9 @@
  */
 
 import { AppState, apiFetch, showToast } from "../state.js";
-import { escapeHtml, fmtSimplePctBadge, renderModelBadge } from "../formatters.js";
+import { escapeHtml, fmtSimplePctBadge, renderModelBadge, fmtRetBadge } from "../formatters.js";
 import { loadOverview, populateModelFilterDropdowns } from "./dashboard.js";
+import { runTrackedJob } from "../jobs_poller.js";
 
 export async function loadModels() {
   try {
@@ -133,10 +134,452 @@ export function inferModelMilestones(m, sum = null) {
   return [1, 2, 5, 20];
 }
 
+export function toggleModelSelection(runId, isChecked) {
+  if (isChecked) {
+    AppState.selectedLeaderboardRunIds.add(runId);
+  } else {
+    AppState.selectedLeaderboardRunIds.delete(runId);
+  }
+  updateEnsembleBuilderUI();
+}
+
+export function selectAllModels(isChecked) {
+  const models = AppState.availableModels || [];
+  if (isChecked) {
+    models.forEach((m) => AppState.selectedLeaderboardRunIds.add(m.run_id));
+  } else {
+    AppState.selectedLeaderboardRunIds.clear();
+  }
+  document.querySelectorAll(".chk-select-model").forEach((cb) => {
+    cb.checked = isChecked;
+  });
+  updateEnsembleBuilderUI();
+}
+
+export function setLeaderboardMetric(metric) {
+  AppState.activeLeaderboardMetric = metric;
+  document.querySelectorAll("#toggleLeaderboardMetric button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.metric === metric);
+  });
+  renderModelRunsView();
+}
+
+export function openEnsembleBuilder() {
+  const panel = document.getElementById("ensembleBuilderPanel");
+  if (panel) {
+    panel.classList.remove("hidden");
+    updateEnsembleBuilderUI();
+  }
+}
+
+export function closeEnsembleBuilder() {
+  const panel = document.getElementById("ensembleBuilderPanel");
+  panel?.classList.add("hidden");
+}
+
+export function updateEnsembleBuilderUI() {
+  const selectedIds = Array.from(AppState.selectedLeaderboardRunIds);
+  const countEl = document.getElementById("ensembleMembersCount");
+  if (countEl) countEl.textContent = `${selectedIds.length} model${selectedIds.length === 1 ? "" : "s"} selected`;
+
+  const pillsContainer = document.getElementById("ensembleMembersPills");
+  if (pillsContainer) {
+    if (!selectedIds.length) {
+      pillsContainer.innerHTML = '<span class="text-muted" style="font-size:12px;">No checkpoints selected. Check 2 or more models in the leaderboard above.</span>';
+    } else {
+      pillsContainer.innerHTML = selectedIds
+        .map((rid) => {
+          const m = (AppState.availableModels || []).find((x) => x.run_id === rid);
+          return `<span class="badge badge-universe">${renderModelBadge(rid, m)} <button type="button" class="btn-delete-card" data-action="unselect-model" data-run-id="${escapeHtml(rid)}" style="padding:0 3px;">&times;</button></span>`;
+        })
+        .join("");
+    }
+  }
+
+  // Check compatibility notices
+  const noticeBox = document.getElementById("ensembleCompatibilityNotice");
+  if (noticeBox) {
+    const selectedModels = selectedIds.map((rid) => (AppState.availableModels || []).find((x) => x.run_id === rid)).filter(Boolean);
+    const notices = [];
+    const has1h = selectedModels.some((m) => m.resolution === "1h" || m.resolution === "dual_1d_1h" || (m.run_id || "").includes("1h") || (m.run_id || "").includes("dual"));
+    const has1d = selectedModels.some((m) => m.resolution === "1d" || (!m.resolution && !(m.run_id || "").includes("1h")));
+    if (has1h && has1d) {
+      notices.push("⚡ <strong>Mixed-Resolution Blend (1D + 1H):</strong> Live hourly model anchored at live price will be blended with daily model realigned by prior close ratio.");
+    }
+    const hasM1235 = selectedModels.some((m) => (m.milestones && m.milestones.includes(3)) || (m.run_id || "").includes("m1235"));
+    const hasM12520 = selectedModels.some((m) => (m.milestones && m.milestones.includes(20)) || (m.run_id || "").includes("m12520") || (m.run_id || "").includes("headsync"));
+    if (hasM1235 && hasM12520) {
+      notices.push("🔀 <strong>Superset Horizon Blending ([1,2,3,5] + [1,2,5,20]):</strong> Tail milestones (20d) anchor forward return increments onto shared intermediate milestones to guarantee non-crossing cones.");
+    }
+    if (notices.length) {
+      noticeBox.innerHTML = notices.join("<br/>");
+      noticeBox.classList.remove("hidden");
+    } else {
+      noticeBox.classList.add("hidden");
+    }
+  }
+
+  // Update manual sliders if manual mode
+  const mode = document.getElementById("ensembleOptMode")?.value || "composite_ic_calib";
+  const slidersWrap = document.getElementById("ensembleManualSlidersWrap");
+  if (slidersWrap) {
+    if (mode === "manual" && selectedIds.length > 0) {
+      slidersWrap.classList.remove("hidden");
+      const defaultWeight = Math.round(100 / selectedIds.length);
+      slidersWrap.innerHTML = `
+        <div style="font-size:12px; font-weight:700; margin-bottom: 6px; color:#94a3b8;">Manual Member Allocations (Normalized to 100%):</div>
+        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;">
+          ${selectedIds
+            .map(
+              (rid) => `
+            <div style="background: rgba(255,255,255,0.03); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border);">
+              <div style="display:flex; justify-content:space-between; margin-bottom:4px; font-size:11px;">
+                <span>${escapeHtml(rid.slice(0, 18))}</span>
+                <span id="sliderVal_${escapeHtml(rid)}" class="font-mono text-accent">${defaultWeight}%</span>
+              </div>
+              <input type="range" class="manual-weight-slider full-width" data-run-id="${escapeHtml(rid)}" min="0" max="100" value="${defaultWeight}" />
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+      `;
+      slidersWrap.querySelectorAll(".manual-weight-slider").forEach((slider) => {
+        slider.oninput = (e) => {
+          const valEl = document.getElementById(`sliderVal_${e.target.dataset.runId}`);
+          if (valEl) valEl.textContent = `${e.target.value}%`;
+        };
+      });
+    } else {
+      slidersWrap.classList.add("hidden");
+    }
+  }
+}
+
+export async function optimizeAndPreviewEnsemble() {
+  const selectedIds = Array.from(AppState.selectedLeaderboardRunIds);
+  if (selectedIds.length < 2) {
+    showToast("Please select at least 2 member models to optimize an ensemble blend.", true);
+    return;
+  }
+  const optMode = document.getElementById("ensembleOptMode")?.value || "composite_ic_calib";
+  const fullUniverse = Boolean(document.getElementById("ensembleFullUniverse")?.checked);
+  const btn = document.getElementById("btnPreviewEnsemble");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Optimizing Blend (63d)...";
+  }
+
+  let manualWeights = null;
+  if (optMode === "manual") {
+    manualWeights = [];
+    selectedIds.forEach((rid) => {
+      const slider = document.querySelector(`.manual-weight-slider[data-run-id="${rid}"]`);
+      manualWeights.push(slider ? Number(slider.value) : 1.0);
+    });
+  }
+
+  try {
+    const payload = {
+      member_run_ids: selectedIds,
+      optimizer_mode: optMode,
+      manual_weights: manualWeights,
+      trading_days: 63,
+      queries_per_date: 256,
+      full_universe: fullUniverse,
+      top_k: 5,
+      async_job: true,
+    };
+
+    const startPromise = apiFetch("/api/ensembles/preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+
+    const res = await runTrackedJob(startPromise, {
+      onComplete: (data) => {
+        const result = data.result || data;
+        AppState.ensemblePreviewResult = result;
+        renderEnsemblePreviewResults(result);
+      },
+      onError: (err) => {
+        showToast("Ensemble optimization failed: " + err.message, true);
+      },
+    });
+
+    if (res && (res.result || res.equity_curves)) {
+      AppState.ensemblePreviewResult = res.result || res;
+      renderEnsemblePreviewResults(AppState.ensemblePreviewResult);
+    }
+  } catch (err) {
+    showToast("Optimization request failed: " + err.message, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "⚡ Optimize & Backtest on Last 3 Months (63d)";
+    }
+  }
+}
+
+export function renderEnsemblePreviewResults(res) {
+  const resultsWrap = document.getElementById("ensembleResultsWrap");
+  if (!resultsWrap || !res) return;
+  resultsWrap.classList.remove("hidden");
+
+  const tbody = document.getElementById("ensembleComparisonTbody");
+  if (!tbody) return;
+
+  const ensMetrics = res.ensemble_metrics || res.ensemble_metrics_top5 || res.metrics || {};
+  const eqMetrics = res.equal_metrics || res.equal_metrics_top5 || {};
+  const oosMetrics = res.oos_metrics || {};
+  const constituents = res.constituents || [];
+  const weightsMap = res.weights_map || (!Array.isArray(res.weights) && typeof res.weights === "object" ? res.weights : null) || {};
+  if (Array.isArray(res.weights) && Array.isArray(res.member_run_ids)) {
+    res.member_run_ids.forEach((rid, idx) => {
+      if (res.weights[idx] !== undefined) weightsMap[rid] = res.weights[idx];
+    });
+  }
+
+  const weightsSummaryStr = Object.keys(weightsMap).length
+    ? Object.entries(weightsMap)
+        .map(([k, v]) => `${k.slice(0, 12)}: ${(Number(v) * 100).toFixed(0)}%`)
+        .join(", ")
+    : "--";
+
+  const rows = [
+    {
+      name: "⚡ Auto-Optimized Blend",
+      mode: res.optimizer_mode || "composite_ic_calib",
+      ic: ensMetrics.ic ?? ensMetrics.ic_median,
+      ret: ensMetrics.top_k_return ?? ensMetrics.actual_return,
+      alpha: ensMetrics.top_k_excess ?? ensMetrics.excess_return,
+      sharpe: ensMetrics.sharpe,
+      mdd: ensMetrics.max_drawdown,
+      weights: weightsSummaryStr,
+      isPrimary: true,
+    },
+    {
+      name: "Equal-Weight Benchmark (1/N)",
+      mode: "equal",
+      ic: eqMetrics.ic ?? eqMetrics.ic_median,
+      ret: eqMetrics.top_k_return ?? eqMetrics.actual_return,
+      alpha: eqMetrics.top_k_excess ?? eqMetrics.excess_return,
+      sharpe: eqMetrics.sharpe,
+      mdd: eqMetrics.max_drawdown,
+      weights: "Equal (1 / N)",
+      isPrimary: false,
+    },
+  ];
+
+  const oosIc = oosMetrics.ic ?? oosMetrics.ic_median;
+  if (oosMetrics && oosIc !== undefined) {
+    rows.push({
+      name: "Purged OOS Walk-Forward",
+      mode: "oos_walk_forward",
+      ic: oosIc,
+      ret: oosMetrics.top_k_return ?? oosMetrics.actual_return,
+      alpha: oosMetrics.top_k_excess ?? oosMetrics.excess_return,
+      sharpe: oosMetrics.sharpe,
+      mdd: oosMetrics.max_drawdown,
+      weights: "Purged Rolling",
+      isPrimary: false,
+    });
+  }
+
+  // Add individual constituents (supports both array of dicts and object map)
+  const constEntries = Array.isArray(constituents)
+    ? constituents.map((c) => [c.run_id || "member", c])
+    : Object.entries(constituents);
+  for (const [cId, cData] of constEntries) {
+    const cMet = cData.metrics || cData;
+    const cWeight = cData.weight ?? weightsMap[cId];
+    rows.push({
+      name: `Constituent: ${escapeHtml(cId)}`,
+      mode: cData.resolution || "single",
+      ic: cMet.ic ?? cMet.ic_median ?? cMet.ic_common_horizons,
+      ret: cMet.top_k_return ?? cMet.actual_return,
+      alpha: cMet.top_k_excess ?? cMet.excess_return ?? cMet.excess_return_primary,
+      sharpe: cMet.sharpe ?? cMet.sharpe_primary,
+      mdd: cMet.max_drawdown,
+      weights: cWeight !== undefined ? `${(Number(cWeight) * 100).toFixed(1)}%` : "--",
+      isPrimary: false,
+    });
+  }
+
+  tbody.innerHTML = rows
+    .map(
+      (r) => `
+      <tr class="${r.isPrimary ? "selected-run-row" : ""}">
+        <td class="col-nowrap"><strong>${r.name}</strong></td>
+        <td class="col-nowrap font-mono text-muted" style="font-size:11px;">${escapeHtml(r.mode)}</td>
+        <td class="col-nowrap font-mono">${r.ic !== undefined && r.ic !== null ? `${Number(r.ic) >= 0 ? "+" : ""}${Number(r.ic).toFixed(3)}` : "--"}</td>
+        <td class="col-nowrap font-mono">${fmtSimplePctBadge(r.ret)}</td>
+        <td class="col-nowrap font-mono">${fmtSimplePctBadge(r.alpha)}</td>
+        <td class="col-nowrap font-mono">${r.sharpe !== undefined && r.sharpe !== null ? Number(r.sharpe).toFixed(2) : "--"}</td>
+        <td class="col-nowrap font-mono text-bear">${r.mdd !== undefined && r.mdd !== null ? `${(Number(r.mdd) * 100).toFixed(1)}%` : "--"}</td>
+        <td class="col-nowrap font-mono text-muted" style="font-size:11px;">${r.weights}</td>
+      </tr>
+    `
+    )
+    .join("");
+
+  // Render equity curves
+  const canvas = document.getElementById("ensembleEquityCanvas");
+  if (canvas && window.StockAppCharts?.renderEquityCurveChart) {
+    window.StockAppCharts.renderEquityCurveChart(canvas, res.equity_curves || res);
+  }
+}
+
+export async function saveEnsembleToCatalog() {
+  if (!AppState.ensemblePreviewResult) {
+    showToast("Please optimize and preview the ensemble blend first.", true);
+    return;
+  }
+  const res = AppState.ensemblePreviewResult;
+  const nameInput = document.getElementById("ensembleNameInput");
+  const notesInput = document.getElementById("ensembleNotesInput");
+  const setActiveCheck = document.getElementById("ensembleSetActiveCheck");
+
+  const name = nameInput?.value?.trim() || `Ensemble (${(res.member_run_ids || []).length} members)`;
+  const notes = notesInput?.value?.trim() || "";
+  const activate = Boolean(setActiveCheck?.checked);
+
+  try {
+    const payload = {
+      name,
+      member_run_ids: res.member_run_ids || Array.from(AppState.selectedLeaderboardRunIds),
+      weights: res.weights || {},
+      optimizer_mode: res.optimizer_mode || "composite_ic_calib",
+      notes,
+      evaluation_result: res,
+      activate,
+    };
+    await apiFetch("/api/ensembles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    showToast(`✓ Saved ensemble "${name}" to catalog!`);
+    await loadModels();
+    await loadOverview();
+    closeEnsembleBuilder();
+  } catch (err) {
+    showToast(`Failed saving ensemble: ${err.message}`, true);
+  }
+}
+
+export async function deleteEnsemble(configId) {
+  if (!configId) return;
+  if (!confirm(`Are you sure you want to delete ensemble "${configId}"?`)) return;
+  try {
+    await apiFetch(`/api/ensembles/${encodeURIComponent(configId)}`, { method: "DELETE" });
+    showToast(`Deleted ensemble ${configId}`);
+    await loadModels();
+    await loadOverview();
+  } catch (err) {
+    showToast(`Failed deleting ensemble: ${err.message}`, true);
+  }
+}
+
+export async function retestModels(runIds = null) {
+  try {
+    let startPromise;
+    if (runIds && runIds.length) {
+      showToast(`Triggering 3M re-test for ${runIds.length} models...`);
+      startPromise = apiFetch("/api/backtest/run", {
+        method: "POST",
+        body: JSON.stringify({
+          run_ids: runIds,
+          trading_days: 63,
+          queries_per_date: 256,
+          full_universe: false,
+          top_k: 5,
+          force_recompute: true,
+          async_job: true,
+        }),
+      });
+    } else {
+      showToast("Triggering 3M re-test for all saved models & ensembles...");
+      startPromise = apiFetch("/api/backtest/retest-all", {
+        method: "POST",
+        body: JSON.stringify({
+          trading_days: 63,
+          queries_per_date: 256,
+          full_universe: false,
+          top_k: 5,
+          force_recompute: true,
+          async_job: true,
+        }),
+      });
+    }
+
+    await runTrackedJob(startPromise, {
+      onComplete: async () => {
+        showToast("✓ 3-Month re-testing complete! Refreshing leaderboard...");
+        await loadModels();
+        await loadOverview();
+      },
+      onError: (err) => {
+        showToast(`Re-test failed: ${err.message}`, true);
+      },
+    });
+  } catch (err) {
+    showToast(`Re-test initiation error: ${err.message}`, true);
+  }
+}
+
 export function renderModelRunsView() {
   const tbody = document.getElementById("modelRunsLeaderboardTbody");
   if (!tbody) return;
   const models = AppState.availableModels || [];
+  const isRolling3m = AppState.activeLeaderboardMetric !== "checkpoint";
+
+  // Update table thead
+  const theadRow = document.getElementById("modelRunsLeaderboardTheadRow");
+  if (theadRow) {
+    if (isRolling3m) {
+      theadRow.innerHTML = `
+        <th style="width: 32px;"><input type="checkbox" id="chkSelectAllModels" title="Select / Deselect All for Ensemble" /></th>
+        <th>Status</th>
+        <th>Run ID / Tag</th>
+        <th>Kind &amp; Resolution</th>
+        <th>Milestones</th>
+        <th>3M IC</th>
+        <th>3M Top-5 Return</th>
+        <th>3M Excess (Alpha)</th>
+        <th>3M Sharpe</th>
+        <th>3M Max DD</th>
+        <th>Validation</th>
+        <th>ΔIC Lift</th>
+        <th>Action</th>
+      `;
+    } else {
+      theadRow.innerHTML = `
+        <th style="width: 32px;"><input type="checkbox" id="chkSelectAllModels" title="Select / Deselect All for Ensemble" /></th>
+        <th>Status</th>
+        <th>Run ID / Tag</th>
+        <th>Architecture</th>
+        <th>Layers (Enc / Mkt)</th>
+        <th>Milestones &amp; Heads</th>
+        <th>Best Epoch</th>
+        <th>Test Score</th>
+        <th>Test MAE</th>
+        <th>Directional Hit Rate</th>
+        <th>Test IC</th>
+        <th>80% Coverage</th>
+        <th>Calib MAE</th>
+        <th>Top-5 Backtest (Act / Excess)</th>
+        <th>Duration</th>
+        <th>Action</th>
+      `;
+    }
+
+    const selectAllCb = document.getElementById("chkSelectAllModels");
+    if (selectAllCb) {
+      selectAllCb.checked = models.length > 0 && AppState.selectedLeaderboardRunIds.size === models.length;
+      selectAllCb.onclick = (e) => selectAllModels(e.target.checked);
+    }
+  }
+
   if (!models.length) {
     tbody.innerHTML =
       '<tr><td colspan="15" style="text-align:center;padding:24px;" class="text-muted">No model runs found in ML_stock/checkpoints.</td></tr>';
@@ -175,6 +618,102 @@ export function renderModelRunsView() {
     .map((m) => {
       const isSelected = m.run_id === AppState.selectedLeaderboardRunId;
       const isActive = m.run_id === AppState.activeModelRunId;
+      const isChecked = AppState.selectedLeaderboardRunIds.has(m.run_id);
+      const safeRunId = escapeHtml(m.run_id);
+      const safeTag = escapeHtml(m.run_tag || m.run_id);
+      const isEnsemble = m.kind === "ensemble" || safeRunId.startsWith("ens_");
+
+      const runStatus = String(m.status || "completed").toLowerCase();
+      const subStatusHtml =
+        runStatus === "running"
+          ? '<span class="status-pill-running">⟳ Running</span>'
+          : runStatus === "interrupted"
+          ? '<span class="status-pill-interrupted">⏸ Partial</span>'
+          : '<span class="status-pill-completed">✓ Ready</span>';
+
+      const statusHtml = isActive
+        ? `<div style="display:flex;flex-direction:column;gap:2px;"><span class="active-run-indicator">● Active</span>${subStatusHtml}</div>`
+        : subStatusHtml;
+
+      const msList = inferModelMilestones(m);
+      const msStr = msList.join(",") + "d";
+      const msBadge = msList.includes(3)
+        ? `<span class="badge badge-model-m1235 font-mono" title="Short-term 1, 2, 3, 5-day milestones">${msStr}</span>`
+        : `<span class="badge badge-universe font-mono" title="Milestones: ${msStr}">${msStr}</span>`;
+
+      const champPill = m.champion_role
+        ? `<span class="badge badge-champion" title="Designated Best Checkpoint">${escapeHtml(m.champion_role)}</span>`
+        : "";
+
+      const checkCell = `
+        <td class="col-nowrap" style="text-align:center;">
+          <input type="checkbox" class="chk-select-model" data-run-id="${safeRunId}" ${isChecked ? "checked" : ""} />
+        </td>
+      `;
+
+      const deleteBtnHtml = isEnsemble
+        ? `<button type="button" class="btn-delete-card" data-action="delete-ensemble" data-config-id="${safeRunId}" title="Delete Saved Ensemble">✕</button>`
+        : "";
+
+      const actionCell = `
+        <td class="col-nowrap">
+          <div style="display:flex; align-items:center; gap:4px;">
+            <button class="btn btn-xs ${isActive ? "btn-secondary" : "btn-primary"}" data-action="activate-model" data-run-id="${safeRunId}">
+              ${isActive ? "Active" : "Activate"}
+            </button>
+            ${deleteBtnHtml}
+          </div>
+        </td>
+      `;
+
+      if (isRolling3m) {
+        const r3m = m.rolling_3m_eval || m.rolling_eval || m.backtest_3m || {};
+        const met = r3m.metrics || r3m;
+        const ic3m = met.ic ?? met.test_ic ?? m.test_ic;
+        const ret3m = met.top_k_return ?? met.actual_return ?? met.portfolio_return;
+        const alpha3m = met.top_k_excess ?? met.excess_return ?? met.alpha;
+        const sharpe3m = met.sharpe ?? met.annualized_sharpe;
+        const maxDd3m = met.max_drawdown ?? met.mdd;
+        const isOos = r3m.is_strictly_oos !== false && met.is_strictly_oos !== false;
+        const deltaIc = m.delta_ic ?? r3m.delta_ic ?? met.delta_ic ?? met.ic_lift_vs_best_single;
+
+        const deltaIcHtml = deltaIc !== undefined && deltaIc !== null
+          ? `<span class="badge ${Number(deltaIc) >= 0 ? "badge-bullish" : "badge-bearish"} font-mono">${Number(deltaIc) >= 0 ? "+" : ""}${Number(deltaIc).toFixed(3)}</span>`
+          : '<span class="text-muted">--</span>';
+
+        const valBadge = isOos
+          ? '<span class="badge badge-bullish" title="Purged 63-day out-of-sample window">✓ Strictly OOS</span>'
+          : '<span class="badge badge-universe">In-Sample</span>';
+
+        const resLabel = m.resolution === "dual_1d_1h" ? "Dual 1D+1H" : (m.resolution || "1d").toUpperCase();
+        const kindLabel = isEnsemble ? `Ensemble [${resLabel}]` : `Single [${resLabel}]`;
+
+        return `
+          <tr class="${isSelected ? "selected-run-row" : ""}" data-action="inspect-model" data-run-id="${safeRunId}">
+            ${checkCell}
+            <td class="col-nowrap">${statusHtml}</td>
+            <td class="col-nowrap">
+              <strong>${safeTag}</strong>
+              <div style="margin-top:2px;display:flex;gap:4px;flex-wrap:wrap;">
+                ${renderModelBadge(m.run_id, m)}
+                ${champPill}
+              </div>
+            </td>
+            <td class="col-nowrap font-mono text-muted" style="font-size:12px;">${kindLabel}</td>
+            <td class="col-nowrap">${msBadge}</td>
+            <td class="col-nowrap font-mono">${ic3m !== undefined && ic3m !== null ? `${Number(ic3m) >= 0 ? "+" : ""}${Number(ic3m).toFixed(3)}` : "--"}</td>
+            <td class="col-nowrap font-mono">${fmtSimplePctBadge(ret3m)}</td>
+            <td class="col-nowrap font-mono">${fmtSimplePctBadge(alpha3m)}</td>
+            <td class="col-nowrap font-mono">${sharpe3m !== undefined && sharpe3m !== null ? Number(sharpe3m).toFixed(2) : "--"}</td>
+            <td class="col-nowrap font-mono text-bear">${maxDd3m !== undefined && maxDd3m !== null ? `${(Number(maxDd3m) * 100).toFixed(1)}%` : "--"}</td>
+            <td class="col-nowrap">${valBadge}</td>
+            <td class="col-nowrap">${deltaIcHtml}</td>
+            ${actionCell}
+          </tr>
+        `;
+      }
+
+      // Checkpoint static test split mode:
       const isBestScore =
         m.test_score !== null &&
         m.test_score !== undefined &&
@@ -188,8 +727,6 @@ export function renderModelRunsView() {
         Number(m.test_ic) > 0.0 &&
         Number(m.test_ic) >= bestIc - 1e-5;
 
-      const safeRunId = escapeHtml(m.run_id);
-      const safeTag = escapeHtml(m.run_tag || m.run_id);
       const safeModelType = escapeHtml(m.model_type || "market_query");
       const featCount =
         m.num_features ||
@@ -204,18 +741,6 @@ export function renderModelRunsView() {
         ? " • K=256"
         : "";
 
-      const runStatus = String(m.status || "completed").toLowerCase();
-      const subStatusHtml =
-        runStatus === "running"
-          ? '<span class="status-pill-running">⟳ Running</span>'
-          : runStatus === "interrupted"
-          ? '<span class="status-pill-interrupted">⏸ Partial</span>'
-          : '<span class="status-pill-completed">✓ Ready</span>';
-
-      const statusHtml = isActive
-        ? `<div style="display:flex;flex-direction:column;gap:2px;"><span class="active-run-indicator">● Active</span>${subStatusHtml}</div>`
-        : subStatusHtml;
-
       const sLayers = Number(m.short_layers || 1);
       const lLayers = Number(m.long_layers || 1);
       const vLayers = Number(m.vol_layers || 1);
@@ -223,16 +748,6 @@ export function renderModelRunsView() {
       const headsBadge = is1Head
         ? '<span class="badge badge-model-1head">1-Head</span>'
         : `<span class="badge badge-model-3head">3-Head (${sLayers}-${lLayers}-${vLayers})</span>`;
-
-      const msList = inferModelMilestones(m);
-      const msStr = msList.join(",") + "d";
-      const msBadge = msList.includes(3)
-        ? `<span class="badge badge-model-m1235 font-mono" title="Short-term 1, 2, 3, 5-day milestones">${msStr}</span>`
-        : `<span class="badge badge-universe font-mono" title="Milestones: ${msStr}">${msStr}</span>`;
-
-      const champPill = m.champion_role
-        ? `<span class="badge badge-champion" title="Designated Best Checkpoint">${escapeHtml(m.champion_role)}</span>`
-        : "";
 
       const layersStr = `${m.num_layers || 4}L enc / ${m.market_layers || 4}L mkt`;
       const bestEpStr = m.best_epoch ? `Ep ${m.best_epoch}${m.epochs_ran ? `/${m.epochs_ran}` : ""}` : "--";
@@ -272,6 +787,7 @@ export function renderModelRunsView() {
 
       return `
         <tr class="${isSelected ? "selected-run-row" : ""}" data-action="inspect-model" data-run-id="${safeRunId}">
+          ${checkCell}
           <td class="col-nowrap">${statusHtml}</td>
           <td class="col-nowrap">
             <strong>${safeTag}</strong>
@@ -292,11 +808,7 @@ export function renderModelRunsView() {
           <td class="col-nowrap font-mono">${calibMaeStr}</td>
           <td class="col-nowrap font-mono">${btPreviewHtml}</td>
           <td class="col-nowrap font-mono text-muted" style="font-size:11.5px;">${durStr}</td>
-          <td class="col-nowrap">
-            <button class="btn btn-xs ${isActive ? "btn-secondary" : "btn-primary"}" data-action="activate-model" data-run-id="${safeRunId}">
-              ${isActive ? "Active" : "Activate"}
-            </button>
-          </td>
+          ${actionCell}
         </tr>`;
     })
     .join("");
