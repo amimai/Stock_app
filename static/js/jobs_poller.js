@@ -141,29 +141,30 @@ export async function runTrackedJob(startPromiseOrJob, options = {}) {
   const jobId = resolvedJobId;
   currentTrackingJobId = jobId;
 
+  async function handleCancel(idToCancel) {
+    const targetId = idToCancel || jobId;
+    const cancelBtn = document.getElementById("btnCancelActiveJob");
+    if (cancelBtn) {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Cancelling...";
+    }
+    try {
+      await apiFetch(`/api/jobs/${encodeURIComponent(targetId)}/cancel`, { method: "POST" });
+      showToast(`Cancellation requested for job #${targetId}`);
+    } catch (err) {
+      showToast(`Could not cancel job: ${err.message}`, true);
+      if (cancelBtn) {
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = "Cancel";
+      }
+    }
+  }
+
   // Render initial banner state
   updateJobBannerUI(job, handleCancel);
 
   return new Promise((resolve, reject) => {
     const startTime = Date.now();
-
-    async function handleCancel(idToCancel) {
-      const cancelBtn = document.getElementById("btnCancelActiveJob");
-      if (cancelBtn) {
-        cancelBtn.disabled = true;
-        cancelBtn.textContent = "Cancelling...";
-      }
-      try {
-        await apiFetch(`/api/jobs/${encodeURIComponent(idToCancel)}/cancel`, { method: "POST" });
-        showToast(`Cancellation requested for job #${idToCancel}`);
-      } catch (err) {
-        showToast(`Could not cancel job: ${err.message}`, true);
-        if (cancelBtn) {
-          cancelBtn.disabled = false;
-          cancelBtn.textContent = "Cancel";
-        }
-      }
-    }
 
     async function poll() {
       if (currentTrackingJobId !== jobId) {
@@ -177,8 +178,8 @@ export async function runTrackedJob(startPromiseOrJob, options = {}) {
           throw new Error("Job details not found");
         }
 
-        // Augment elapsed if missing from server
-        if (latestJob.elapsed_sec === undefined || latestJob.elapsed_sec === null) {
+        // Live client-side elapsed clock while job is queued/running
+        if (!Number(latestJob.elapsed_sec) && !Number(latestJob.duration_sec)) {
           latestJob.elapsed_sec = (Date.now() - startTime) / 1000;
         }
 
