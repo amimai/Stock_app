@@ -231,6 +231,43 @@ def is_cuda_oom(exc: BaseException) -> bool:
     return "cuda out of memory" in msg or "out of memory" in msg
 
 
+def _resolve_model_device(model: Any, fallback: torch.device) -> torch.device:
+    """Returns the actual device of a PyTorch model's parameters/buffers, or fallback."""
+    if isinstance(model, torch.nn.Module):
+        try:
+            param = next(model.parameters(), None)
+            if param is not None:
+                return param.device
+            buf = next(model.buffers(), None)
+            if buf is not None:
+                return buf.device
+        except Exception:
+            pass
+    return fallback
+
+
+def _offload_screener_to_cpu(scr: Any) -> None:
+    """Moves an evicted screener's model to CPU while keeping scr.device synchronized."""
+    cpu_dev = torch.device("cpu")
+    if hasattr(scr, "device"):
+        scr.device = cpu_dev
+    if hasattr(scr, "model") and scr.model is not None:
+        scr.model = scr.model.to(cpu_dev)
+
+
+def sync_screener_device(
+    scr: Any, fallback: Optional[torch.device] = None
+) -> Optional[torch.device]:
+    """Synchronizes scr.device with scr.model's actual parameter/buffer device."""
+    fb = getattr(scr, "device", None) or fallback or torch.device("cpu")
+    if not isinstance(fb, torch.device):
+        fb = torch.device(str(fb))
+    actual_dev = _resolve_model_device(getattr(scr, "model", None), fb)
+    if hasattr(scr, "device"):
+        scr.device = actual_dev
+    return actual_dev
+
+
 def select_compute_device(pref: str = STOCK_APP_DEVICE) -> str:
     """Selects 'cuda' or 'cpu' respecting STOCK_APP_DEVICE and available free VRAM."""
     clean_pref = (pref or "auto").strip().lower()
@@ -391,7 +428,7 @@ class InferenceEngine:
         self.max_models: int = max(1, int(max_gpu_models))
 
         self.lock = threading.RLock()
-        self.inference_lock = threading.Lock()
+        self.inference_lock = threading.RLock()
         self._screeners: OrderedDict[str, Tuple[MarketScreener, float]] = OrderedDict()
 
     def switch_to_cpu_on_oom(self) -> None:
@@ -407,8 +444,7 @@ class InferenceEngine:
         with self.lock:
             for key, (scr, mtime) in list(self._screeners.items()):
                 try:
-                    scr.device = self.device
-                    scr.model = scr.model.to(self.device)
+                    _offload_screener_to_cpu(scr)
                     scr.model.eval()
                     self._screeners[key] = (scr, mtime)
                 except Exception:
@@ -416,7 +452,7 @@ class InferenceEngine:
 
     def evict_path(self, ckpt_path: Path) -> None:
         """Evicts a checkpoint from the LRU cache."""
-        with self.lock:
+        with self.inference_lock, self.lock:
             keys = [
                 k for k in self._screeners
                 if k in (str(ckpt_path.resolve()), str(ckpt_path))
@@ -424,8 +460,7 @@ class InferenceEngine:
             for k in keys:
                 scr, _ = self._screeners.pop(k)
                 try:
-                    if hasattr(scr, "model") and scr.model is not None:
-                        scr.model.to("cpu")
+                    _offload_screener_to_cpu(scr)
                     del scr
                 except Exception:
                     pass
@@ -437,15 +472,31 @@ class InferenceEngine:
 
     def get_screener_for_path(self, ckpt_path: Path) -> MarketScreener:
         """Lazily loads or retrieves cached MarketScreener for a specific checkpoint file."""
-        with self.lock:
-            if not ckpt_path.exists():
-                raise FileNotFoundError(f"Model checkpoint not found at {ckpt_path}")
-            mtime = ckpt_path.stat().st_mtime
-            key = str(ckpt_path.resolve())
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Model checkpoint not found at {ckpt_path}")
+        mtime = ckpt_path.stat().st_mtime
+        key = str(ckpt_path.resolve())
 
+        with self.lock:
             if key in self._screeners:
                 scr, cached_mtime = self._screeners[key]
                 if cached_mtime == mtime:
+                    actual_dev = _resolve_model_device(getattr(scr, "model", None), scr.device)
+                    if actual_dev.type == self.device.type:
+                        scr.device = actual_dev
+                        self._screeners.move_to_end(key)
+                        return scr
+
+        with self.inference_lock, self.lock:
+            if not ckpt_path.exists():
+                raise FileNotFoundError(f"Model checkpoint not found at {ckpt_path}")
+            mtime = ckpt_path.stat().st_mtime
+            if key in self._screeners:
+                scr, cached_mtime = self._screeners[key]
+                if cached_mtime == mtime:
+                    if hasattr(scr, "model") and scr.model is not None:
+                        scr.model = scr.model.to(self.device)
+                    scr.device = _resolve_model_device(getattr(scr, "model", None), self.device)
                     self._screeners.move_to_end(key)
                     return scr
 
@@ -453,8 +504,7 @@ class InferenceEngine:
             while len(self._screeners) >= self.max_models:
                 old_key, (old_scr, _) = self._screeners.popitem(last=False)
                 try:
-                    if hasattr(old_scr, "model") and old_scr.model is not None:
-                        old_scr.model.to("cpu")
+                    _offload_screener_to_cpu(old_scr)
                     del old_scr
                 except Exception:
                     pass
@@ -754,10 +804,11 @@ class InferenceEngine:
             return sample_runs
 
         with self.inference_lock:
+            exec_dev = _resolve_model_device(model, device)
             try:
-                runs = _forward_passes(device)
+                runs = _forward_passes(exec_dev)
             except Exception as exc:
-                if is_cuda_oom(exc) and device.type != "cpu":
+                if is_cuda_oom(exc) and exec_dev.type != "cpu":
                     self.switch_to_cpu_on_oom()
                     model.to(self.device)
                     runs = _forward_passes(self.device)
@@ -897,10 +948,11 @@ class InferenceEngine:
             return runs
 
         with self.inference_lock:
+            exec_dev = sync_screener_device(screener, self.device) or self.device
             try:
-                sample_runs = _forward_passes(screener.device)
+                sample_runs = _forward_passes(exec_dev)
             except Exception as exc:
-                if is_cuda_oom(exc) and screener.device.type != "cpu":
+                if is_cuda_oom(exc) and exec_dev.type != "cpu":
                     self.switch_to_cpu_on_oom()
                     screener.device = self.device
                     model.to(self.device)
@@ -1039,16 +1091,31 @@ class InferenceEngine:
         if not ensemble_members:
             raise ValueError(f"Ensemble '{ens_config_id}' has no members.")
 
-        members_resolved: List[Tuple[MarketScreener, Path, str, float]] = []
+        def _ms_of(s: Any) -> List[int]:
+            return [int(m) for m in (getattr(s, "milestones", None) or s.hp.get("milestones") or [1, 2])]
+
+        member_specs: List[Dict[str, Any]] = []
         for m in ensemble_members:
             m_id = m.get("run_id") or m.get("checkpoint_path")
             w = float(m.get("weight", 1.0))
-            scr, pth, rid = self.resolve_screener_and_run_id(
+            scr_meta, pth, rid = self.resolve_screener_and_run_id(
                 m_id, active_run_id=active_run_id
             )
-            members_resolved.append((scr, pth, rid, w))
+            scr_ms = _ms_of(scr_meta)
+            member_specs.append(
+                {
+                    "m_id": m_id,
+                    "path": pth,
+                    "run_id": rid,
+                    "weight": w,
+                    "is_dual": bool(getattr(scr_meta, "is_dual", False)),
+                    "milestones": scr_ms,
+                    "quantiles": [float(q) for q in scr_meta.quantiles],
+                    "is_leg_2d": scr_ms == [1, 2] and scr_meta.hp.get("milestones") is None,
+                }
+            )
 
-        has_dual = any(getattr(scr, "is_dual", False) for scr, _, _, _ in members_resolved)
+        has_dual = any(spec["is_dual"] for spec in member_specs)
 
         if refresh_data:
             self.market_data.loader.fetch_and_save(ticker=sym, interval="1d")
@@ -1071,7 +1138,10 @@ class InferenceEngine:
         if has_dual:
             df_1h = self.market_data.loader.load(ticker=sym, interval="1h", auto_fetch=True)
             if not df_1h.empty:
-                dual_scr = next(scr for scr, _, _, _ in members_resolved if getattr(scr, "is_dual", False))
+                dual_spec = next(spec for spec in member_specs if spec["is_dual"])
+                dual_scr, _, _ = self.resolve_screener_and_run_id(
+                    dual_spec["m_id"], active_run_id=active_run_id
+                )
                 target_window, context_pool, exchange_tz = self._prepare_dual_context(
                     sym, df_1d, df_1h, dual_scr
                 )
@@ -1080,22 +1150,22 @@ class InferenceEngine:
                 session_ymd = str(target_window["session_ymd"])
                 bar_end_sec = int(target_window["bar_end_utc"])
 
-        def _ms_of(s: Any) -> List[int]:
-            return [int(m) for m in (getattr(s, "milestones", None) or s.hp.get("milestones") or [1, 2])]
-
         target_milestones = sorted(
-            list(set().union(*[_ms_of(scr) for scr, _, _, _ in members_resolved]))
+            list(set().union(*[spec["milestones"] for spec in member_specs]))
         )
         if has_dual and rem_session_frac > 0.0 and 0 not in target_milestones:
             target_milestones = [0] + target_milestones
 
-        quantiles = [float(q) for q in members_resolved[0][0].quantiles]
+        quantiles = list(member_specs[0]["quantiles"])
 
         aligned_member_preds: List[np.ndarray] = []
         member_milestones_list: List[List[int]] = []
-        weights_list = [w for _, _, _, w in members_resolved]
+        weights_list = [spec["weight"] for spec in member_specs]
 
-        for scr, pth, rid, w in members_resolved:
+        for spec in member_specs:
+            scr, _, _ = self.resolve_screener_and_run_id(
+                spec["m_id"], active_run_id=active_run_id
+            )
             scr_ms = _ms_of(scr)
             if getattr(scr, "is_dual", False) and target_window is not None and context_pool is not None:
                 p_ret, _ = self._execute_dual_forward(

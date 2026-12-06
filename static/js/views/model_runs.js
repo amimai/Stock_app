@@ -177,8 +177,31 @@ export function closeEnsembleBuilder() {
   panel?.classList.add("hidden");
 }
 
+function expandConstituentCheckpointIds(rawIds) {
+  const models = AppState.availableModels || [];
+  const byId = new Map(models.map((m) => [m.run_id, m]));
+  const expanded = [];
+  const visit = (rid, seen) => {
+    if (!rid || seen.has(rid)) return;
+    const m = byId.get(rid);
+    if (m && (m.kind === "ensemble" || m.model_type === "ensemble") && Array.isArray(m.members) && m.members.length) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(rid);
+      m.members.forEach((mem) => {
+        const subId = typeof mem === "string" ? mem : mem?.run_id;
+        if (subId) visit(subId, nextSeen);
+      });
+    } else if (!expanded.includes(rid)) {
+      expanded.push(rid);
+    }
+  };
+  rawIds.forEach((rid) => visit(rid, new Set()));
+  return expanded;
+}
+
 export function updateEnsembleBuilderUI() {
-  const selectedIds = Array.from(AppState.selectedLeaderboardRunIds);
+  const rawSelectedIds = Array.from(AppState.selectedLeaderboardRunIds);
+  const selectedIds = expandConstituentCheckpointIds(rawSelectedIds);
   const countEl = document.getElementById("ensembleMembersCount");
   if (countEl) countEl.textContent = `${selectedIds.length} model${selectedIds.length === 1 ? "" : "s"} selected`;
 
@@ -257,7 +280,7 @@ export function updateEnsembleBuilderUI() {
 }
 
 export async function optimizeAndPreviewEnsemble() {
-  const selectedIds = Array.from(AppState.selectedLeaderboardRunIds);
+  const selectedIds = expandConstituentCheckpointIds(Array.from(AppState.selectedLeaderboardRunIds));
   if (selectedIds.length < 2) {
     showToast("Please select at least 2 member models to optimize an ensemble blend.", true);
     return;

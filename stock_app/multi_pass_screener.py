@@ -32,7 +32,7 @@ from stock_app.cones import (
     to_yyyy_mm_dd,
 )
 from stock_app.config import ML_STOCK_DIR
-from stock_app.inference import is_cuda_oom
+from stock_app.inference import is_cuda_oom, sync_screener_device
 from stock_app.market_data import (
     compute_ticker_quant_stats,
     get_fx_to_usd_rates,
@@ -366,7 +366,14 @@ class MultiPassScreener:
         horizon_unit = "h" if active_interval == "1h" else "d"
 
         # Resolve universe candidate symbols
-        resolved_tickers = self.market_data.resolve_universe_selection(universes, interval="1d")
+        try:
+            resolved_tickers = self.market_data.resolve_universe_selection(
+                universes, interval="1d", db=db
+            )
+        except TypeError:
+            resolved_tickers = self.market_data.resolve_universe_selection(
+                universes, interval="1d"
+            )
         if not resolved_tickers:
             raise ValueError(f"No tickers resolved for universes '{universes}'.")
 
@@ -404,6 +411,8 @@ class MultiPassScreener:
         def _precompute_stats(sym: str) -> Optional[Tuple[str, Dict[str, Any], bool]]:
             try:
                 df = self.market_data.loader.load(sym, interval="1d", auto_fetch=False)
+                if (df is None or df.empty) and len(all_pool) <= 50:
+                    df = self.market_data.loader.load(sym, interval="1d", auto_fetch=True)
                 if df is None or df.empty or len(df) < getattr(primary_screener, "lookback", 60):
                     return None
                 stats = compute_ticker_quant_stats(df, sym, fx_rates=fx_rates)
@@ -464,6 +473,39 @@ class MultiPassScreener:
                         pass_cohorts.append(cohort_tickers)
 
         # Step 3: Run Passes
+        # Prepare background market context fillers when screening small pools (e.g. Shortlist)
+        max_mkt_ctx = max(
+            [64]
+            + [
+                int(getattr(s, "hp", {}).get("market_context_size", 64) or 64)
+                for s, _, _, _ in loaded_screeners
+            ]
+        )
+        ctx_anchor_priority = [
+            "SPY", "QQQ", "IWM", "DIA", "TLT", "IEF", "HYG",
+            "EURUSD=X", "JPY=X", "GC=F", "BZ=F", "^VIX",
+            "^GSPC", "^FTSE", "^GDAXI", "^N225",
+        ]
+        ctx_filler_anchors: List[str] = []
+        ctx_filler_others: List[str] = []
+        if len(all_pool) < max_mkt_ctx:
+            list_stored_fn = getattr(self.market_data.loader, "list_stored_tickers", None)
+            if callable(list_stored_fn):
+                try:
+                    stored_pool = [
+                        str(s).strip().upper()
+                        for s in list_stored_fn(interval=active_interval)
+                        if s
+                    ]
+                    all_pool_set = set(all_pool)
+                    stored_set = set(stored_pool) - all_pool_set
+                    ctx_filler_anchors = [a for a in ctx_anchor_priority if a in stored_set]
+                    anchor_set = set(ctx_filler_anchors)
+                    ctx_filler_others = sorted([s for s in stored_set if s not in anchor_set])
+                except Exception:
+                    ctx_filler_anchors = []
+                    ctx_filler_others = []
+
         # Map stock -> list of pass result rows
         stock_pass_results: Dict[str, List[Dict[str, Any]]] = {}
         index_pass_results: Dict[str, List[Dict[str, Any]]] = {}
@@ -481,13 +523,41 @@ class MultiPassScreener:
                     total_steps=num_passes,
                 )
 
-            pass_screen_pool = list(dict.fromkeys(cohort + index_symbols + macro_anchors))
+            base_pass_pool = list(dict.fromkeys(cohort + index_symbols + macro_anchors))
+            if len(base_pass_pool) < max_mkt_ctx and (ctx_filler_anchors or ctx_filler_others):
+                pool_with_anchors = list(dict.fromkeys(base_pass_pool + ctx_filler_anchors))
+                need_more = max(0, max_mkt_ctx - len(pool_with_anchors))
+                if need_more > 0 and ctx_filler_others:
+                    if len(ctx_filler_others) <= need_more:
+                        sampled_others = list(ctx_filler_others)
+                    else:
+                        pick_idx = rng.choice(len(ctx_filler_others), size=need_more, replace=False)
+                        sampled_others = [ctx_filler_others[i] for i in pick_idx]
+                    pass_screen_pool = list(dict.fromkeys(pool_with_anchors + sampled_others))
+                else:
+                    pass_screen_pool = pool_with_anchors
+            else:
+                pass_screen_pool = base_pass_pool
 
             # Run inference (single or blended ensemble)
             with self.inference_engine.inference_lock:
                 if is_ensemble:
                     member_dfs: List[Tuple[pd.DataFrame, float]] = []
-                    for s_m, w_m, _, _ in loaded_screeners:
+                    for m_idx, (s_m_cached, w_m, _, _) in enumerate(loaded_screeners):
+                        m_run = (
+                            ens_members[m_idx].get("run_id") or ens_members[m_idx].get("checkpoint_path")
+                            if m_idx < len(ens_members)
+                            else None
+                        )
+                        s_m = s_m_cached
+                        if m_run:
+                            try:
+                                s_m, _, _ = self.inference_engine.resolve_screener_and_run_id(
+                                    model_run=m_run, active_run_id=active_run_id
+                                )
+                            except Exception:
+                                s_m = s_m_cached
+                        sync_screener_device(s_m, getattr(self.inference_engine, "device", None))
                         try:
                             df_m = s_m.screen(
                                 tickers=pass_screen_pool,
@@ -567,6 +637,7 @@ class MultiPassScreener:
                     pass_df = base_df.reset_index()
                 else:
                     # Single model screening
+                    sync_screener_device(primary_screener, getattr(self.inference_engine, "device", None))
                     try:
                         pass_df = primary_screener.screen(
                             tickers=pass_screen_pool,
@@ -896,8 +967,15 @@ class MultiPassScreener:
             "max_per_sector": max_per_sector,
         }
 
+        if isinstance(universes, str):
+            universe_label = universes
+        elif isinstance(universes, (list, tuple)) and len(universes) == 1:
+            universe_label = str(universes[0])
+        else:
+            universe_label = str(universes)
+
         save_kwargs = dict(
-            universe=str(universes) if not isinstance(universes, str) else universes,
+            universe=universe_label,
             top_n=top_n,
             min_price=min_price,
             interval=active_interval,

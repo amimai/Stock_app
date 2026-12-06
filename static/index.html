@@ -100,6 +100,9 @@
                 <button type="button" class="btn btn-xs btn-shortlist-filter" id="btnFilterShortlist" title="Filter to Shortlisted stocks only">
                   ★ Shortlist <span class="badge shortlist-count-badge">0</span>
                 </button>
+                <button type="button" class="btn btn-xs btn-shortlist-action" id="btnScreenShortlistPanel" title="Run Market Screener on your Shortlisted stocks">
+                  ⚡ Screen Shortlist
+                </button>
                 <select id="trackedModelFilterSelect" class="input-select" title="Filter by Model Checkpoint">
                   <option value="all">All Models</option>
                 </select>
@@ -264,6 +267,7 @@
                 <button class="tab-btn" data-tab="tabPredictionHistory">Specific Prediction Call History</button>
               </div>
               <div class="panel-controls">
+                <button class="btn btn-sm btn-shortlist-action" id="btnQuickScreenShortlist" title="Open Market Screener pre-configured for your Shortlist">★ Screen Shortlist <span class="badge shortlist-count-badge">0</span></button>
                 <button class="btn btn-sm btn-primary" id="btnQuickRunScreen">+ New Screen</button>
               </div>
             </div>
@@ -844,6 +848,7 @@
             <label>Region &amp; Universe Presets:</label>
             <div class="universe-preset-pills" id="modalScreenPresetPills" style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">
               <button type="button" class="btn btn-xs preset-pill active" data-preset="all">Global All</button>
+              <button type="button" class="btn btn-xs preset-pill preset-pill-shortlist" data-preset="shortlist" id="btnPresetShortlist" title="Screen only stocks pinned to your Shortlist">★ Shortlist (<span class="shortlist-count-badge">0</span>)</button>
               <button type="button" class="btn btn-xs preset-pill" data-preset="us_core">US Core</button>
               <button type="button" class="btn btn-xs preset-pill" data-preset="us_broad">US Broad</button>
               <button type="button" class="btn btn-xs preset-pill" data-preset="europe">Europe</button>
@@ -856,6 +861,7 @@
             <label>Target Universe (Primary Fallback)</label>
             <select id="modalScreenUniverse" class="input-select full-width">
               <option value="all">All Universes + Local Parquet Memory</option>
+              <option value="shortlist">★ My Shortlist (Pinned Stocks)</option>
               <option value="sp500">S&amp;P 500 (US Large Cap)</option>
               <option value="nasdaq100">Nasdaq-100 (US Tech / Growth)</option>
               <option value="ftse100">FTSE 100 (UK)</option>

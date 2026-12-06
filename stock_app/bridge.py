@@ -445,7 +445,10 @@ class MLStockBridge:
     def list_universe_catalog(self) -> Dict[str, Any]:
         """Lists universe catalog including presets and available constituents."""
         if hasattr(self.market_data, "list_universe_catalog"):
-            return self.market_data.list_universe_catalog()
+            try:
+                return self.market_data.list_universe_catalog(db=self._db)
+            except TypeError:
+                return self.market_data.list_universe_catalog()
 
         universes = self.market_data.universe_mgr.list_universes()
         return {
@@ -556,6 +559,18 @@ class MLStockBridge:
         """Evaluates single models or ensembles over a rolling standardized test window."""
         if self.backtester is None:
             raise RuntimeError("RollingBacktester service is not available")
+
+        if hasattr(self.backtester, "evaluate_models"):
+            return self.backtester.evaluate_models(
+                db=self._db,
+                run_ids=run_ids,
+                trading_days=trading_days,
+                queries_per_date=queries_per_date,
+                full_universe=full_universe,
+                top_k=top_k,
+                force_recompute=force_recompute,
+                job_ctx=job_ctx,
+            )
 
         results: Dict[str, Any] = {}
         total = len(run_ids)

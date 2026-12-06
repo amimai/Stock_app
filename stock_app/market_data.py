@@ -314,7 +314,7 @@ class MarketDataService:
         rates = fx_rates or self.get_fx_to_usd_rates()
         return compute_ticker_quant_stats(df, ticker, fx_rates=rates)
 
-    def list_universe_catalog(self) -> Dict[str, Any]:
+    def list_universe_catalog(self, db: Optional[Any] = None) -> Dict[str, Any]:
         """Dynamically discovers all universe configurations in config_dir and presets."""
         universes: List[Dict[str, Any]] = []
         if self.config_dir.exists():
@@ -336,6 +336,17 @@ class MarketDataService:
                 except Exception as exc:
                     logger.debug("Failed reading universe config %s: %s", f, exc)
 
+        shortlist_tickers: List[str] = []
+        if db is not None and hasattr(db, "list_shortlist"):
+            try:
+                shortlist_tickers = [
+                    str(it["ticker"]).strip().upper()
+                    for it in db.list_shortlist()
+                    if it.get("ticker")
+                ]
+            except Exception:
+                shortlist_tickers = []
+
         presets = [
             {
                 "id": "global_all",
@@ -346,6 +357,14 @@ class MarketDataService:
                     "cac40", "smi20", "euro_leaders", "nikkei225", "kospi200",
                     "hangseng", "etf_proxies", "indexes",
                 ],
+            },
+            {
+                "id": "shortlist",
+                "name": "My Shortlist",
+                "description": "Pinned shortlist stocks saved in Stock_app",
+                "universes": ["shortlist"],
+                "count": len(shortlist_tickers),
+                "tickers": shortlist_tickers,
             },
             {
                 "id": "us_core",
@@ -389,6 +408,7 @@ class MarketDataService:
             "counts": {
                 "1d": len(stored_1d),
                 "1h": len(stored_1h),
+                "shortlist": len(shortlist_tickers),
             },
         }
 
@@ -396,8 +416,9 @@ class MarketDataService:
         self,
         universes: str | List[str],
         interval: str = "1d",
+        db: Optional[Any] = None,
     ) -> List[str]:
-        """Resolves 'all' / 'global_all', any preset ID, or comma-separated list into deduplicated sorted tickers."""
+        """Resolves 'all' / 'global_all', 'shortlist', any preset ID, or comma-separated list into deduplicated sorted tickers."""
         preset_map = {
             "global_all": [
                 "sp500", "nasdaq100", "us_extended", "ftse100", "dax40",
@@ -438,8 +459,18 @@ class MarketDataService:
                 expanded_universes.append(clean_item)
 
         selected_tickers: set[str] = set()
+        shortlist_requested = False
         for u_name in expanded_universes:
             u_clean = u_name.strip()
+            if u_clean.lower() == "shortlist":
+                shortlist_requested = True
+                if db is not None and hasattr(db, "list_shortlist"):
+                    for it in db.list_shortlist():
+                        sym = str(it.get("ticker") or "").strip().upper()
+                        if sym:
+                            selected_tickers.add(sym)
+                continue
+
             u_file = self.config_dir / f"{u_clean.lower()}.json"
             if u_file.exists():
                 try:
@@ -459,6 +490,11 @@ class MarketDataService:
                         selected_tickers.add(u_clean.upper())
                 except Exception:
                     selected_tickers.add(u_clean.upper())
+
+        if shortlist_requested and not selected_tickers:
+            raise ValueError(
+                "Shortlist is empty. Add stocks to your Shortlist (★) before running a Shortlist screen."
+            )
 
         return sorted(list(selected_tickers))
 
@@ -1012,14 +1048,23 @@ class MarketDataService:
         }
 
 
-def list_universe_catalog(config_dir: Optional[Path] = None, data_dir: Optional[Path] = None) -> Dict[str, Any]:
+def list_universe_catalog(
+    config_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+    db: Optional[Any] = None,
+) -> Dict[str, Any]:
     """Module-level helper to list the universe catalog."""
     md = MarketDataService(config_dir=config_dir, data_dir=data_dir)
-    return md.list_universe_catalog()
+    return md.list_universe_catalog(db=db)
 
 
-def resolve_universe_selection(universes: str | List[str], interval: str = "1d", config_dir: Optional[Path] = None) -> List[str]:
+def resolve_universe_selection(
+    universes: str | List[str],
+    interval: str = "1d",
+    config_dir: Optional[Path] = None,
+    db: Optional[Any] = None,
+) -> List[str]:
     """Module-level helper to resolve universe selection to tickers."""
     md = MarketDataService(config_dir=config_dir)
-    return md.resolve_universe_selection(universes=universes, interval=interval)
+    return md.resolve_universe_selection(universes=universes, interval=interval, db=db)
 

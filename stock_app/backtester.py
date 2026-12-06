@@ -873,6 +873,102 @@ class RollingBacktester:
     # Ensemble Preview & Evaluation
     # =====================================================================
 
+    @staticmethod
+    def _lookup_saved_ensemble_config(db: Any, run_id: str) -> Optional[Dict[str, Any]]:
+        """Looks up a saved ensemble configuration by ID from the database if present."""
+        if db is None or not run_id:
+            return None
+        clean_id = str(run_id).strip()
+        if not clean_id:
+            return None
+        get_fn = getattr(db, "get_model_config", None)
+        if callable(get_fn):
+            try:
+                cfg = get_fn(clean_id)
+                if cfg and (cfg.get("kind") or "ensemble") == "ensemble":
+                    return cfg
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _cfg_member_ids(cfg: Dict[str, Any]) -> List[str]:
+        if cfg.get("members"):
+            return [
+                str(m["run_id"]).strip() if isinstance(m, dict) else str(m).strip()
+                for m in cfg["members"]
+                if (m.get("run_id") if isinstance(m, dict) else m)
+            ]
+        return [str(m).strip() for m in (cfg.get("member_run_ids") or []) if str(m).strip()]
+
+    @staticmethod
+    def _cfg_weights(cfg: Dict[str, Any]) -> Optional[List[float]]:
+        if cfg.get("members") and all(isinstance(m, dict) and "weight" in m for m in cfg["members"]):
+            return [float(m["weight"]) for m in cfg["members"]]
+        return cfg.get("weights")
+
+    @classmethod
+    def _expand_member_run_ids(
+        cls,
+        db: Any,
+        member_run_ids: List[str],
+        manual_weights: Optional[Any] = None,
+    ) -> Tuple[List[str], Optional[Any]]:
+        """Expands any saved ensemble IDs in member_run_ids into constituent checkpoint run_ids."""
+        if not member_run_ids:
+            return [], manual_weights
+
+        has_any_ens = any(cls._lookup_saved_ensemble_config(db, rid) is not None for rid in member_run_ids)
+        if not has_any_ens:
+            deduped: List[str] = []
+            dedup_weights: Optional[List[float]] = [] if isinstance(manual_weights, (list, tuple)) else None
+            for i, rid in enumerate(member_run_ids):
+                clean = str(rid).strip()
+                if clean and clean not in deduped:
+                    deduped.append(clean)
+                    if dedup_weights is not None:
+                        w = float(manual_weights[i]) if i < len(manual_weights) else 1.0
+                        dedup_weights.append(w)
+            return deduped, (dedup_weights if dedup_weights is not None else manual_weights)
+
+        expanded: List[str] = []
+        weight_accum: Dict[str, float] = {}
+        use_weights = manual_weights is not None
+
+        def _visit(rid: str, parent_weight: float, seen: set[str]) -> None:
+            clean = str(rid).strip()
+            if not clean or clean in seen:
+                return
+            cfg = cls._lookup_saved_ensemble_config(db, clean)
+            if cfg is not None:
+                sub_ids = cls._cfg_member_ids(cfg)
+                sub_w = cls._cfg_weights(cfg)
+                if not sub_ids:
+                    return
+                norm_sub_w = (
+                    [float(x) for x in sub_w]
+                    if isinstance(sub_w, (list, tuple)) and len(sub_w) == len(sub_ids)
+                    else [1.0 / len(sub_ids)] * len(sub_ids)
+                )
+                next_seen = seen | {clean}
+                for s_id, s_w in zip(sub_ids, norm_sub_w):
+                    _visit(s_id, parent_weight * s_w, next_seen)
+            else:
+                if clean not in expanded:
+                    expanded.append(clean)
+                if use_weights:
+                    weight_accum[clean] = weight_accum.get(clean, 0.0) + parent_weight
+
+        for idx, rid in enumerate(member_run_ids):
+            top_w = 1.0
+            if isinstance(manual_weights, dict):
+                top_w = float(manual_weights.get(rid, 1.0))
+            elif isinstance(manual_weights, (list, tuple)) and idx < len(manual_weights):
+                top_w = float(manual_weights[idx])
+            _visit(rid, top_w, set())
+
+        return expanded, (weight_accum if use_weights else None)
+
     def preview_or_evaluate_ensemble(
         self,
         db: Any,
@@ -886,8 +982,12 @@ class RollingBacktester:
         save_config: Optional[Dict[str, Any]] = None,
         force_recompute: bool = False,
         job_ctx: Optional[Any] = None,
+        precomputed_evals: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Loads cached 63d predictions for members, aligns samples, optimizes weights, and evaluates."""
+        member_run_ids, manual_weights = self._expand_member_run_ids(
+            db=db, member_run_ids=member_run_ids, manual_weights=manual_weights
+        )
         M = len(member_run_ids)
         if M == 0:
             raise ValueError("member_run_ids cannot be empty.")
@@ -897,16 +997,19 @@ class RollingBacktester:
             if job_ctx and hasattr(job_ctx, "update"):
                 pct = int((i / M) * 40)
                 job_ctx.update(progress=pct, message=f"Evaluating constituent {i+1}/{M} ({r_id})...")
-            ev = self.evaluate_single_model(
-                db=db,
-                run_id=r_id,
-                trading_days=trading_days,
-                queries_per_date=queries_per_date,
-                full_universe=full_universe,
-                top_k=top_k,
-                force_recompute=force_recompute,
-                job_ctx=job_ctx,
-            )
+            if precomputed_evals is not None and r_id in precomputed_evals:
+                ev = precomputed_evals[r_id]
+            else:
+                ev = self.evaluate_single_model(
+                    db=db,
+                    run_id=r_id,
+                    trading_days=trading_days,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    top_k=top_k,
+                    force_recompute=force_recompute,
+                    job_ctx=job_ctx,
+                )
             member_evals.append(ev)
 
         # Extract predictions, targets, dates, milestones
@@ -1388,6 +1491,187 @@ class RollingBacktester:
                 )
             except Exception as exc:
                 logger.warning("Failed saving ensemble evaluation %s: %s", ens["config_id"], exc)
+
+    # =====================================================================
+    # Batch Evaluation of Single Models & Saved Ensembles
+    # =====================================================================
+
+    def evaluate_models(
+        self,
+        db: Any,
+        run_ids: List[str],
+        trading_days: int = 63,
+        queries_per_date: int = 256,
+        full_universe: bool = False,
+        top_k: int = 5,
+        force_recompute: bool = False,
+        job_ctx: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Evaluates a mixed list of single checkpoint run_ids and saved ensemble config_ids.
+
+        Deduplicates constituent checkpoints across requested single models and ensembles so
+        each checkpoint is evaluated at most once, builds the shared UniverseDataStore once,
+        and isolates per-model errors unless every requested model fails.
+        """
+        clean_requested: List[str] = []
+        for r in run_ids or []:
+            c = str(r).strip()
+            if c and c not in clean_requested:
+                clean_requested.append(c)
+
+        if not clean_requested:
+            raise ValueError("run_ids must contain at least one model or ensemble ID.")
+
+        def _check_and_update(progress: float, message: str, step: int = 0, total: int = 0) -> None:
+            if job_ctx is not None:
+                if getattr(job_ctx, "check_cancelled", None):
+                    job_ctx.check_cancelled()
+                if getattr(job_ctx, "update", None):
+                    job_ctx.update(
+                        progress=progress,
+                        message=message,
+                        current_step=step,
+                        total_steps=total,
+                    )
+
+        requested_ensembles: List[Dict[str, Any]] = []
+        requested_singles: List[str] = []
+        for rid in clean_requested:
+            cfg = self._lookup_saved_ensemble_config(db, rid)
+            if cfg is not None:
+                requested_ensembles.append(cfg)
+            else:
+                requested_singles.append(rid)
+
+        requested_singles_set = set(requested_singles)
+
+        # Deduplicated union of directly requested checkpoints + constituent checkpoints of requested ensembles
+        unique_ckpt_ids: List[str] = list(requested_singles)
+        for cfg in requested_ensembles:
+            expanded_members, _ = self._expand_member_run_ids(db, self._cfg_member_ids(cfg))
+            for m_id in expanded_members:
+                if m_id not in unique_ckpt_ids:
+                    unique_ckpt_ids.append(m_id)
+
+        total_steps = max(1, len(unique_ckpt_ids) + len(requested_ensembles))
+
+        # Pre-build shared 1d UniverseDataStore once if any valid 1d checkpoint is involved
+        if len(unique_ckpt_ids) > 1 or requested_ensembles:
+            has_1d_ckpt = False
+            for r in unique_ckpt_ids:
+                try:
+                    scr, _, _ = self.inference_engine.resolve_screener_and_run_id(r)
+                    if not self._is_dual_checkpoint(getattr(scr, "hp", {}) or {}, scr):
+                        has_1d_ckpt = True
+                        break
+                except Exception:
+                    continue
+            if has_1d_ckpt:
+                _check_and_update(
+                    0.02,
+                    f"Preparing shared universe store for {len(unique_ckpt_ids)} checkpoints...",
+                    0,
+                    total_steps,
+                )
+                self.get_or_build_shared_universe_store(
+                    force_rebuild=force_recompute, job_ctx=job_ctx
+                )
+
+        results: Dict[str, Any] = {}
+        precomputed_evals: Dict[str, Dict[str, Any]] = {}
+        errors: Dict[str, str] = {}
+        first_exc: Optional[BaseException] = None
+        step_idx = 0
+
+        for r_id in unique_ckpt_ids:
+            _check_and_update(
+                step_idx / total_steps,
+                f"Evaluating checkpoint {step_idx + 1}/{total_steps}: {r_id}",
+                step_idx,
+                total_steps,
+            )
+            try:
+                ev = self.evaluate_single_model(
+                    db=db,
+                    run_id=r_id,
+                    trading_days=trading_days,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    top_k=top_k,
+                    force_recompute=force_recompute,
+                    job_ctx=job_ctx if len(clean_requested) == 1 and not requested_ensembles else None,
+                )
+                precomputed_evals[r_id] = ev
+                if r_id in requested_singles_set:
+                    results[r_id] = sanitize_for_json(
+                        {kk: vv for kk, vv in ev.items() if not kk.startswith("_")}
+                    )
+            except Exception as exc:
+                if exc.__class__.__name__ == "JobCancelledError":
+                    raise
+                if first_exc is None:
+                    first_exc = exc
+                logger.warning("Error evaluating checkpoint %s: %s", r_id, exc)
+                errors[r_id] = str(exc)
+            step_idx += 1
+
+        for cfg in requested_ensembles:
+            cid = str(cfg.get("config_id") or "")
+            cname = cfg.get("name") or cid
+            _check_and_update(
+                step_idx / total_steps,
+                f"Evaluating ensemble {step_idx + 1}/{total_steps}: {cname}",
+                step_idx,
+                total_steps,
+            )
+            try:
+                mode = cfg.get("optimizer_mode") or "composite_ic_calib"
+                member_ids = self._cfg_member_ids(cfg)
+                cfg_weights = self._cfg_weights(cfg)
+                ens_ev = self.preview_or_evaluate_ensemble(
+                    db=db,
+                    member_run_ids=member_ids,
+                    optimizer_mode=mode,
+                    manual_weights=cfg_weights if mode == "manual" else None,
+                    trading_days=trading_days,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    top_k=top_k,
+                    save_config={
+                        "config_id": cid,
+                        "name": cfg.get("name"),
+                        "notes": cfg.get("notes", ""),
+                        "is_pinned": cfg.get("is_pinned", False),
+                    },
+                    force_recompute=False,
+                    job_ctx=None,
+                    precomputed_evals=precomputed_evals,
+                )
+                results[cid] = sanitize_for_json(ens_ev)
+            except Exception as exc:
+                if exc.__class__.__name__ == "JobCancelledError":
+                    raise
+                if first_exc is None:
+                    first_exc = exc
+                logger.warning("Error evaluating ensemble %s (%s): %s", cname, cid, exc)
+                errors[cid] = str(exc)
+            step_idx += 1
+
+        if not results and first_exc is not None:
+            raise first_exc
+
+        _check_and_update(
+            1.0,
+            f"Completed evaluations for {len(results)}/{len(clean_requested)} models",
+            total_steps,
+            total_steps,
+        )
+        return {
+            "ok": True,
+            "evaluated_models": results,
+            "count": len(results),
+            "errors": errors,
+        }
 
     # =====================================================================
     # Retest All Saved Configurations

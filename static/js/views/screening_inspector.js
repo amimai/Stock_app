@@ -31,29 +31,7 @@ export async function loadUniversesCatalog() {
   }
 }
 
-export function renderUniversePresetsAndCheckboxes() {
-  const cat = AppState.universesCatalog;
-  const container = document.getElementById("modalScreenUniverseCheckboxes");
-  if (!cat || !container) return;
-
-  const universes = cat.universes || [];
-  if (!universes.length) return;
-
-  container.innerHTML = universes
-    .map((u) => {
-      const uId = typeof u === "string" ? u : u.id || u.name;
-      const uLabel = typeof u === "string" ? u.toUpperCase() : u.label || u.name || u.id;
-      const countStr = u.count ? ` (${u.count})` : "";
-      return `
-        <label class="universe-chk-label">
-          <input type="checkbox" name="screen_univ" value="${escapeHtml(uId)}" checked />
-          ${escapeHtml(uLabel)}${countStr}
-        </label>
-      `;
-    })
-    .join("");
-
-  // Preset button handlers
+function bindScreenPresetControls() {
   document.querySelectorAll("#modalScreenPresetPills .preset-pill").forEach((btn) => {
     btn.onclick = () => {
       document.querySelectorAll("#modalScreenPresetPills .preset-pill").forEach((b) => b.classList.remove("active"));
@@ -61,12 +39,110 @@ export function renderUniversePresetsAndCheckboxes() {
       applyUniversePreset(btn.dataset.preset);
     };
   });
+
+  const univSelect = document.getElementById("modalScreenUniverse");
+  if (univSelect && !univSelect.dataset.shortlistBound) {
+    univSelect.dataset.shortlistBound = "1";
+    univSelect.addEventListener("change", () => {
+      if (univSelect.value === "shortlist") {
+        document.querySelectorAll("#modalScreenPresetPills .preset-pill").forEach((b) => {
+          b.classList.toggle("active", b.dataset.preset === "shortlist");
+        });
+        applyUniversePreset("shortlist");
+      } else {
+        document.getElementById("btnPresetShortlist")?.classList.remove("active");
+      }
+    });
+  }
+}
+
+export function renderUniversePresetsAndCheckboxes() {
+  bindScreenPresetControls();
+  const cat = AppState.universesCatalog;
+  const container = document.getElementById("modalScreenUniverseCheckboxes");
+  if (!cat || !container) return;
+
+  const universes = cat.universes || [];
+  if (!universes.length) return;
+
+  const isShortlistActive = document.getElementById("modalScreenUniverse")?.value === "shortlist";
+  container.innerHTML = universes
+    .map((u) => {
+      const uId = typeof u === "string" ? u : u.id || u.name;
+      const uLabel = typeof u === "string" ? u.toUpperCase() : u.label || u.name || u.id;
+      const countStr = u.count ? ` (${u.count})` : "";
+      return `
+        <label class="universe-chk-label">
+          <input type="checkbox" name="screen_univ" value="${escapeHtml(uId)}" ${isShortlistActive ? "" : "checked"} />
+          ${escapeHtml(uLabel)}${countStr}
+        </label>
+      `;
+    })
+    .join("");
+
+  container.querySelectorAll('input[name="screen_univ"]').forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        const univSelect = document.getElementById("modalScreenUniverse");
+        if (univSelect && univSelect.value === "shortlist") {
+          univSelect.value = "all";
+        }
+        document.getElementById("btnPresetShortlist")?.classList.remove("active");
+      }
+    });
+  });
 }
 
 export function applyUniversePreset(presetKey) {
   const checkboxes = document.querySelectorAll('#modalScreenUniverseCheckboxes input[name="screen_univ"]');
+  const univSelect = document.getElementById("modalScreenUniverse");
+  const wasShortlist = univSelect?.value === "shortlist";
+
+  if (presetKey === "shortlist") {
+    checkboxes.forEach((cb) => {
+      cb.checked = false;
+    });
+    if (univSelect) univSelect.value = "shortlist";
+
+    const shortlistSize = AppState.shortlistTickers?.size || 0;
+    const minPriceEl = document.getElementById("modalScreenMinPrice");
+    const minAdvEl = document.getElementById("modalScreenMinAdv");
+    const maxSecEl = document.getElementById("modalScreenMaxSector");
+    const cohortEl = document.getElementById("modalScreenCohortFraction");
+    const termEl = document.getElementById("modalScreenTermAlignment");
+    const saveAllEl = document.getElementById("modalScreenSaveAll");
+    const topNEl = document.getElementById("modalScreenTopN");
+
+    if (minPriceEl) minPriceEl.value = "0";
+    if (minAdvEl) minAdvEl.value = "0";
+    if (maxSecEl) maxSecEl.value = "0";
+    if (cohortEl) cohortEl.value = "1.0";
+    if (termEl) termEl.checked = false;
+    if (saveAllEl) saveAllEl.checked = true;
+    if (topNEl && shortlistSize > 0) {
+      topNEl.value = String(Math.max(10, Math.min(50, shortlistSize)));
+    }
+    return;
+  }
+
+  if (wasShortlist) {
+    if (univSelect) univSelect.value = presetKey === "indexes" ? "indexes" : "all";
+    const minPriceEl = document.getElementById("modalScreenMinPrice");
+    const minAdvEl = document.getElementById("modalScreenMinAdv");
+    const maxSecEl = document.getElementById("modalScreenMaxSector");
+    const cohortEl = document.getElementById("modalScreenCohortFraction");
+    const termEl = document.getElementById("modalScreenTermAlignment");
+    const saveAllEl = document.getElementById("modalScreenSaveAll");
+    if (minPriceEl && minPriceEl.value === "0") minPriceEl.value = "5.0";
+    if (minAdvEl && minAdvEl.value === "0") minAdvEl.value = "5.0";
+    if (maxSecEl && maxSecEl.value === "0") maxSecEl.value = "3";
+    if (cohortEl && cohortEl.value === "1.0") cohortEl.value = "0.50";
+    if (termEl) termEl.checked = true;
+    if (saveAllEl) saveAllEl.checked = false;
+  }
+
   const cat = AppState.universesCatalog;
-  const presets = cat?.presets || [];
+  const presets = Array.isArray(cat?.presets) ? cat.presets : [];
   const foundPreset = presets.find((p) => p.id === presetKey);
 
   let targetUniverses = [];
@@ -90,6 +166,20 @@ export function applyUniversePreset(presetKey) {
   checkboxes.forEach((cb) => {
     cb.checked = targetUniverses.some((u) => cb.value.toLowerCase().includes(u.toLowerCase()));
   });
+}
+
+export function openScreenModalForShortlist() {
+  const count = AppState.shortlistTickers?.size || 0;
+  if (count === 0) {
+    showToast("Your Shortlist is empty — star (★) stocks first to screen your shortlist.", true);
+    return;
+  }
+  bindScreenPresetControls();
+  document.querySelectorAll("#modalScreenPresetPills .preset-pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.preset === "shortlist");
+  });
+  applyUniversePreset("shortlist");
+  document.getElementById("screenModal")?.classList.remove("hidden");
 }
 
 export function updateRankingPreviewBox() {
@@ -360,6 +450,15 @@ export async function submitScreenModal() {
   ).map((cb) => cb.value);
   const dropdownUniv = document.getElementById("modalScreenUniverse")?.value || "all";
   const universes = checkedUnivs.length ? checkedUnivs : [dropdownUniv];
+
+  if (
+    universes.length === 1 &&
+    String(universes[0]).toLowerCase() === "shortlist" &&
+    (AppState.shortlistTickers?.size || 0) === 0
+  ) {
+    showToast("Your Shortlist is empty — star (★) stocks first to screen your shortlist.", true);
+    return;
+  }
 
   const topN = parseInt(document.getElementById("modalScreenTopN")?.value || "10", 10);
   const minPrice = parseFloat(document.getElementById("modalScreenMinPrice")?.value || "5.0");

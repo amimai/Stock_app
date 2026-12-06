@@ -23,7 +23,7 @@ from stock_app.cones import (
     to_yyyy_mm_dd,
 )
 from stock_app.config import ML_STOCK_DIR
-from stock_app.inference import is_cuda_oom
+from stock_app.inference import is_cuda_oom, sync_screener_device
 
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
@@ -250,7 +250,12 @@ class ScreeningService:
         top_n = max(1, min(100, int(top_n)))
         min_price = max(0.0, float(min_price))
 
-        tickers = screener.resolve_tickers(u_clean)
+        if u_clean == "shortlist" and hasattr(self.market_data, "resolve_universe_selection"):
+            tickers = self.market_data.resolve_universe_selection(
+                "shortlist", interval=interval, db=db
+            )
+        else:
+            tickers = screener.resolve_tickers(u_clean)
         if not tickers:
             raise ValueError(f"No tickers resolved for universe '{u_clean}'.")
 
@@ -261,6 +266,7 @@ class ScreeningService:
             self.market_data.invalidate_caches()
 
         with self.inference_engine.inference_lock:
+            sync_screener_device(screener, getattr(self.inference_engine, "device", None))
             try:
                 df_results = screener.screen(
                     tickers=tickers,

@@ -61,7 +61,7 @@ PORT: int = int(os.environ.get("STOCK_APP_PORT", "8050"))
 STOCK_APP_DEVICE: str = os.environ.get("STOCK_APP_DEVICE", "auto").strip().lower()
 
 # Maximum number of models to cache in GPU memory concurrently
-STOCK_APP_MAX_GPU_MODELS: int = int(os.environ.get("STOCK_APP_MAX_GPU_MODELS", "3"))
+STOCK_APP_MAX_GPU_MODELS: int = int(os.environ.get("STOCK_APP_MAX_GPU_MODELS", "6"))
 
 # Designated best completed checkpoints in ML_stock
 CHAMPION_RUN_ID: str = os.environ.get(

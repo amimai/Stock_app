@@ -845,5 +845,530 @@ class TestHttpApiAndCsrfProtection(unittest.TestCase):
         self.assertFalse(data.get("ok"))
 
 
+# =====================================================================
+# 6. GPU Cache Eviction & >3-Member Ensemble Device Sync Regression Tests
+# =====================================================================
+
+class TestEnsembleGpuEvictionDeviceSync(unittest.TestCase):
+    """Verifies >max_gpu_models ensembles never hit CUDA/CPU tensor device mismatches."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        self.db = db_cls(Path(self.temp_dir.name) / "test_gpu_eviction.db")
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_offload_and_sync_screener_device_helpers(self) -> None:
+        import torch
+        from stock_app.inference import _offload_screener_to_cpu, sync_screener_device
+
+        class _DummyScreener:
+            def __init__(self, dev: torch.device) -> None:
+                self.device = dev
+                self.model = torch.nn.Linear(4, 2).to(dev)
+
+        init_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        scr = _DummyScreener(init_dev)
+
+        # Simulate legacy bug: model moved to cpu while scr.device still points to init_dev
+        scr.model = scr.model.to("cpu")
+        scr.device = init_dev
+        synced = sync_screener_device(scr)
+        self.assertEqual(synced.type, "cpu")
+        self.assertEqual(scr.device.type, "cpu")
+
+        # Verify _offload_screener_to_cpu keeps both model and scr.device on cpu
+        scr2 = _DummyScreener(init_dev)
+        _offload_screener_to_cpu(scr2)
+        self.assertEqual(scr2.device.type, "cpu")
+        self.assertEqual(next(scr2.model.parameters()).device.type, "cpu")
+
+    def test_four_member_ensemble_prediction_with_constrained_gpu_cache(self) -> None:
+        """Runs a real 4-member ensemble single-stock prediction with max_gpu_models=2."""
+        from stock_app.config import (
+            ML_STOCK_CHECKPOINT,
+            ML_STOCK_CHECKPOINTS_DIR,
+            ML_STOCK_CONFIG_DIR,
+            ML_STOCK_DATA_DIR,
+        )
+        from stock_app.inference import InferenceEngine
+        from stock_app.market_data import MarketDataService
+        from stock_app.model_registry import ModelRegistry
+
+        candidate_runs = [
+            "2026-11-10_17-03-05_15y_20feat_m1235_ic_e65",
+            "2026-11-12_02-07-55_15y_20feat_m1235_deep_ic",
+            "2026-11-14_13-58-28_15y_20feat_m1235_broad_ic",
+            "2026-11-20_05-53-57_15y_20feat_m1235_v2_base_ic",
+        ]
+        registry = ModelRegistry(
+            checkpoints_dir=ML_STOCK_CHECKPOINTS_DIR,
+            default_checkpoint=ML_STOCK_CHECKPOINT,
+        )
+        available = []
+        for r in candidate_runs:
+            try:
+                if registry.resolve_checkpoint_path(r).exists():
+                    available.append(r)
+            except Exception:
+                pass
+
+        if len(available) < 4:
+            self.skipTest("Fewer than 4 m1235 checkpoints available locally")
+
+        market_data = MarketDataService(
+            data_dir=ML_STOCK_DATA_DIR,
+            config_dir=ML_STOCK_CONFIG_DIR,
+        )
+        stored = market_data.loader.list_stored_tickers(interval="1d")
+        if "AAPL" not in stored and not stored:
+            self.skipTest("No stored daily Parquet tickers available")
+        ticker = "AAPL" if "AAPL" in stored else stored[0]
+
+        # Force aggressive LRU eviction (max_gpu_models=2 < 4 ensemble members)
+        engine = InferenceEngine(
+            registry=registry,
+            market_data=market_data,
+            max_gpu_models=2,
+            data_dir=ML_STOCK_DATA_DIR,
+            config_dir=ML_STOCK_CONFIG_DIR,
+        )
+        members = [{"run_id": r, "weight": 0.25} for r in available[:4]]
+        pred = engine.run_stock_prediction(
+            db=self.db,
+            ticker=ticker,
+            num_samples=1,
+            mc_dropout=False,
+            market_resampling=False,
+            refresh_data=False,
+            model_run="ens_4member_eviction_test",
+            ensemble_members=members,
+        )
+        self.assertEqual(pred["ticker"], ticker)
+        self.assertEqual(pred["model_type"], "ensemble")
+        self.assertIn("cone", pred)
+        self.assertLessEqual(len(engine._screeners), 2)
+
+    def test_four_member_multipass_screen_no_dropped_members_on_eviction(self) -> None:
+        """Simulates LRU eviction during 4-member ensemble screening and ensures all 4 run."""
+        import pandas as pd
+        import torch
+
+        mps_cls = _load_multi_pass_screener_class()
+        if mps_cls is None:
+            self.skipTest("MultiPassScreener not available")
+
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        executed_members: List[str] = []
+
+        class _FakeModelScreener:
+            def __init__(self, name: str, ret_val: float) -> None:
+                self.name = name
+                self.ret_val = ret_val
+                self.device = dev
+                self.model = torch.nn.Linear(4, 2).to(dev)
+                self.hp = {"milestones": [1, 2]}
+                self.quantiles = [0.1, 0.5, 0.9]
+                self.lookback = 10
+                self.is_dual = False
+
+            def screen(self, tickers: List[str], **kwargs: Any) -> pd.DataFrame:
+                # Verify input tensor placed on self.device matches self.model's device
+                x = torch.ones((1, 4), device=self.device)
+                _ = self.model(x)
+                executed_members.append(self.name)
+                rows = [
+                    {
+                        "ticker": t,
+                        "name": t,
+                        "sector": "Tech",
+                        "universe": "sp500",
+                        "is_index": False,
+                        "last_date": "2026-11-20",
+                        "last_close": 100.0,
+                        "ret_1d_10": self.ret_val - 0.01,
+                        "ret_1d_50": self.ret_val,
+                        "ret_1d_90": self.ret_val + 0.01,
+                        "ret_2d_10": self.ret_val * 2 - 0.01,
+                        "ret_2d_50": self.ret_val * 2,
+                        "ret_2d_90": self.ret_val * 2 + 0.01,
+                    }
+                    for t in tickers
+                ]
+                return pd.DataFrame(rows)
+
+        from stock_app.inference import _offload_screener_to_cpu
+
+        class _EvictingFakeEngine:
+            def __init__(self) -> None:
+                self.device = dev
+                self.inference_lock = threading.RLock()
+                self.cache: Dict[str, _FakeModelScreener] = {}
+                self.specs = {
+                    "m1": 0.01,
+                    "m2": 0.02,
+                    "m3": 0.03,
+                    "m4": 0.04,
+                }
+
+            def resolve_screener_and_run_id(
+                self, model_run: Optional[str] = None, active_run_id: str = "default"
+            ) -> tuple[Any, Path, str]:
+                rid = str(model_run)
+                if rid in self.cache:
+                    s = self.cache.pop(rid)
+                    s.model = s.model.to(self.device)
+                    s.device = self.device
+                    self.cache[rid] = s
+                    return s, Path(f"/tmp/{rid}.pt"), rid
+                while len(self.cache) >= 2:
+                    old_k = next(iter(self.cache))
+                    old_s = self.cache.pop(old_k)
+                    _offload_screener_to_cpu(old_s)
+                s = _FakeModelScreener(rid, self.specs[rid])
+                self.cache[rid] = s
+                return s, Path(f"/tmp/{rid}.pt"), rid
+
+        idx = pd.date_range("2026-10-01", periods=30, freq="B")
+        dummy_df = pd.DataFrame(
+            {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0, "Volume": 1_000_000.0},
+            index=idx,
+        )
+
+        class _FakeLoader:
+            def load(self, ticker: str, interval: str = "1d", auto_fetch: bool = False) -> pd.DataFrame:
+                return dummy_df
+
+        class _FakeMarketData:
+            def __init__(self) -> None:
+                self.data_dir = Path(tempfile.gettempdir())
+                self.loader = _FakeLoader()
+
+            def resolve_universe_selection(self, universes: Any, interval: str = "1d") -> List[str]:
+                return ["AAPL", "MSFT"]
+
+        mps = mps_cls(
+            registry=None,
+            market_data=_FakeMarketData(),
+            inference_engine=_EvictingFakeEngine(),
+        )
+        res = mps.run_screen(
+            db=self.db,
+            universes="sp500",
+            top_n=2,
+            min_price=1.0,
+            num_passes=2,
+            cohort_fraction=1.0,
+            ensemble_members=[
+                {"run_id": "m1", "weight": 0.25},
+                {"run_id": "m2", "weight": 0.25},
+                {"run_id": "m3", "weight": 0.25},
+                {"run_id": "m4", "weight": 0.25},
+            ],
+        )
+        # All 4 members must have executed on both passes (8 total executions, none dropped)
+        self.assertEqual(executed_members, ["m1", "m2", "m3", "m4", "m1", "m2", "m3", "m4"])
+        self.assertEqual(res["total_screened"], 2)
+
+
+# =====================================================================
+# 7. Shortlist Screening Resolution, Context Augmentation & API Tests
+# =====================================================================
+
+class TestShortlistScreening(unittest.TestCase):
+    """Verifies screening against the saved Shortlist universe and context filler behavior."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        self.db = db_cls(Path(self.temp_dir.name) / "test_shortlist_screen.db")
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_resolve_shortlist_universe_empty_and_populated(self) -> None:
+        md_mod = _load_market_data_module()
+        md = md_mod.MarketDataService()
+
+        # Empty shortlist raises clear ValueError instead of treating "SHORTLIST" as a ticker
+        with self.assertRaises(ValueError) as ctx:
+            md.resolve_universe_selection("shortlist", db=self.db)
+        self.assertIn("Shortlist is empty", str(ctx.exception))
+
+        # Populate shortlist
+        self.db.upsert_shortlist_item(ticker="nvda", name="NVIDIA")
+        self.db.upsert_shortlist_item(ticker="AAPL", name="Apple")
+
+        resolved = md.resolve_universe_selection(["shortlist"], db=self.db)
+        self.assertEqual(resolved, ["AAPL", "NVDA"])
+
+        catalog = md.list_universe_catalog(db=self.db)
+        shortlist_preset = next(
+            (p for p in catalog.get("presets", []) if p.get("id") == "shortlist"),
+            None,
+        )
+        self.assertIsNotNone(shortlist_preset)
+        self.assertEqual(shortlist_preset["count"], 2)
+        self.assertEqual(sorted(shortlist_preset["tickers"]), ["AAPL", "NVDA"])
+
+    def test_shortlist_multipass_screen_augments_context_and_filters_output(self) -> None:
+        import pandas as pd
+        import torch
+
+        mps_cls = _load_multi_pass_screener_class()
+        md_mod = _load_market_data_module()
+        self.db.upsert_shortlist_item(ticker="AAPL", name="Apple", sector="Technology")
+        self.db.upsert_shortlist_item(ticker="MSFT", name="Microsoft", sector="Technology")
+
+        seen_pool_sizes: List[int] = []
+        idx = pd.date_range("2026-09-01", periods=70, freq="B")
+        dummy_df = pd.DataFrame(
+            {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0, "Volume": 2_000_000.0},
+            index=idx,
+        )
+
+        stored_universe = ["AAPL", "MSFT", "SPY", "QQQ", "^VIX"] + [f"CTX{i:03d}" for i in range(80)]
+
+        class _CtxFakeLoader:
+            def list_stored_tickers(self, interval: str = "1d") -> List[str]:
+                return list(stored_universe)
+
+            def load(self, ticker: str, interval: str = "1d", auto_fetch: bool = False) -> pd.DataFrame:
+                return dummy_df
+
+        md = md_mod.MarketDataService()
+        md.loader = _CtxFakeLoader()
+
+        class _SingleScreener:
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.model = torch.nn.Linear(4, 2)
+                self.hp = {"milestones": [1, 2], "market_context_size": 64}
+                self.quantiles = [0.1, 0.5, 0.9]
+                self.lookback = 60
+                self.is_dual = False
+
+            def screen(self, tickers: List[str], **kwargs: Any) -> pd.DataFrame:
+                seen_pool_sizes.append(len(tickers))
+                rows = [
+                    {
+                        "ticker": t,
+                        "name": t,
+                        "sector": "Technology",
+                        "universe": "sp500",
+                        "is_index": t.startswith("^"),
+                        "last_date": "2026-11-20",
+                        "last_close": 100.0,
+                        "ret_1d_10": -0.01,
+                        "ret_1d_50": 0.02 if t == "AAPL" else 0.01,
+                        "ret_1d_90": 0.04,
+                        "ret_2d_10": -0.015,
+                        "ret_2d_50": 0.03 if t == "AAPL" else 0.015,
+                        "ret_2d_90": 0.06,
+                    }
+                    for t in tickers
+                ]
+                return pd.DataFrame(rows)
+
+        class _SimpleEngine:
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.inference_lock = threading.RLock()
+                self.scr = _SingleScreener()
+
+            def resolve_screener_and_run_id(
+                self, model_run: Optional[str] = None, active_run_id: str = "default"
+            ) -> tuple[Any, Path, str]:
+                return self.scr, Path("/tmp/mock.pt"), "mock_run"
+
+        mps = mps_cls(registry=None, market_data=md, inference_engine=_SimpleEngine())
+        saved = mps.run_screen(
+            db=self.db,
+            universes=["shortlist"],
+            top_n=10,
+            min_price=0.0,
+            min_adv_usd=0.0,
+            num_passes=2,
+            cohort_fraction=1.0,
+            require_term_alignment=False,
+            max_per_sector=0,
+            save_all_screened=True,
+        )
+
+        # Screener received full >=64 context pool, while saved results contain ONLY the 2 shortlist stocks
+        self.assertEqual(seen_pool_sizes, [64, 64])
+        self.assertEqual(saved["universe"], "shortlist")
+        self.assertEqual(saved["total_candidates"], 2)
+        self.assertEqual(saved["total_screened"], 2)
+        bull_tickers = [r["ticker"] for r in saved["results"]["top_bullish"]]
+        self.assertEqual(bull_tickers, ["AAPL", "MSFT"])
+
+
+# =====================================================================
+# 8. Multi-Model & Saved Ensemble Backtest Regression Tests
+# =====================================================================
+
+class TestMixedModelAndEnsembleBacktest(unittest.TestCase):
+    """Verifies evaluate_models and preview_or_evaluate_ensemble handle saved ens_* configs."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        self.db = db_cls(Path(self.temp_dir.name) / "test_mixed_backtest.db")
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    @staticmethod
+    def _make_synthetic_single_eval(run_id: str, seed: int) -> Dict[str, Any]:
+        rng = np.random.default_rng(seed)
+        n_dates = 15
+        n_stocks = 8
+        N = n_dates * n_stocks
+        dates = np.repeat([f"2026-10-{d + 1:02d}" for d in range(n_dates)], n_stocks)
+        tickers = np.tile([f"SYM{k}" for k in range(n_stocks)], n_dates)
+        targets = rng.normal(0.002, 0.015, size=(N, 2)).astype(np.float32)
+        noise = rng.normal(0.0, 0.01, size=(N, 2, 1)).astype(np.float32)
+        med = targets[..., None] * 0.4 + noise
+        preds = np.concatenate([med - 0.02, med, med + 0.02], axis=-1).astype(np.float32)
+        return {
+            "run_id": run_id,
+            "checkpoint_path": f"/tmp/{run_id}.pt",
+            "ckpt_mtime": 1.0,
+            "window_start": "2026-10-01",
+            "window_end": "2026-10-15",
+            "trading_days": 15,
+            "queries_per_date": n_stocks,
+            "full_universe": False,
+            "is_strictly_oos": True,
+            "loaded_from_cache": False,
+            "milestones": [1, 2],
+            "quantiles": [0.1, 0.5, 0.9],
+            "metrics_top5": {"ic_median": 0.06, "ic_h1": 0.05, "ic_h2": 0.07},
+            "metrics_top10": {"ic_median": 0.05},
+            "per_horizon": {
+                "1d": {"top5": {"portfolio_nav": [1.0, 1.02], "benchmark_nav": [1.0, 1.01]}, "top10": {"portfolio_nav": [1.0, 1.01], "benchmark_nav": [1.0, 1.01]}},
+                "2d": {"top5": {"portfolio_nav": [1.0, 1.03], "benchmark_nav": [1.0, 1.01]}, "top10": {"portfolio_nav": [1.0, 1.02], "benchmark_nav": [1.0, 1.01]}},
+            },
+            "primary_horizon": "2d",
+            "equity_curves": {"dates": ["2026-10-01", "2026-10-15"], "portfolio_nav": [1.0, 1.03], "benchmark_nav": [1.0, 1.01], "horizon": "2d"},
+            "evaluated_at": "2026-12-02T00:00:00+00:00",
+            "_raw_preds": preds,
+            "_raw_targets": targets,
+            "_dates": dates,
+            "_tickers": tickers,
+        }
+
+    def test_evaluate_models_with_saved_ensemble_deduplicates_and_persists(self) -> None:
+        from stock_app.backtester import RollingBacktester
+
+        ens_id = "ens_20261130_142139_composite_daily_optimised_modle"
+        self.db.save_model_config(
+            config_id=ens_id,
+            name="Composite Daily Optimised modle",
+            kind="ensemble",
+            resolution="1d",
+            horizon_unit="d",
+            milestones=[1, 2],
+            quantiles=[0.1, 0.5, 0.9],
+            members=[
+                {"run_id": "ckpt_m1", "weight": 0.55},
+                {"run_id": "ckpt_m2", "weight": 0.45},
+            ],
+            optimizer_mode="composite_ic_calib",
+        )
+
+        call_counts: Dict[str, int] = {}
+
+        class _StubEngine:
+            def resolve_screener_and_run_id(self, r: str, **kwargs: Any) -> Any:
+                raise FileNotFoundError(r)
+
+        bt = RollingBacktester(
+            registry=None,
+            market_data=None,
+            inference_engine=_StubEngine(),
+            eval_cache_dir=Path(self.temp_dir.name) / "eval_cache",
+        )
+
+        def _fake_eval_single(db: Any, run_id: str, **kwargs: Any) -> Dict[str, Any]:
+            if run_id == "missing_ckpt":
+                raise FileNotFoundError(f"Model checkpoint '{run_id}' not found")
+            call_counts[run_id] = call_counts.get(run_id, 0) + 1
+            return self._make_synthetic_single_eval(run_id, seed=100 + len(run_id))
+
+        bt.evaluate_single_model = _fake_eval_single  # type: ignore[method-assign]
+
+        # Include saved ensemble FIRST (matching leaderboard order), overlapping member, extra single, and 1 missing run
+        res = bt.evaluate_models(
+            db=self.db,
+            run_ids=[ens_id, "ckpt_m1", "ckpt_m3", "missing_ckpt"],
+            trading_days=15,
+            queries_per_date=8,
+            force_recompute=True,
+        )
+
+        self.assertTrue(res["ok"])
+        self.assertIn(ens_id, res["evaluated_models"])
+        self.assertIn("ckpt_m1", res["evaluated_models"])
+        self.assertIn("ckpt_m3", res["evaluated_models"])
+        # ckpt_m2 was only needed as an ensemble constituent, not directly requested
+        self.assertNotIn("ckpt_m2", res["evaluated_models"])
+        # Internal numpy arrays must be stripped from JSON output
+        self.assertNotIn("_raw_preds", res["evaluated_models"]["ckpt_m1"])
+        # Each constituent checkpoint evaluated exactly ONCE even with force_recompute=True
+        self.assertEqual(call_counts, {"ckpt_m1": 1, "ckpt_m2": 1, "ckpt_m3": 1})
+        # Missing checkpoint isolated into errors without aborting valid evaluations
+        self.assertIn("missing_ckpt", res["errors"])
+        # Saved ensemble evaluation persisted to SQLite
+        evals = self.db.get_model_evaluations(ens_id)
+        self.assertEqual(len(evals), 1)
+
+        # If ALL requested models fail, evaluate_models still raises the underlying error
+        with self.assertRaises(FileNotFoundError):
+            bt.evaluate_models(db=self.db, run_ids=["missing_ckpt"])
+
+    def test_preview_ensemble_expands_nested_saved_ensemble_ids(self) -> None:
+        from stock_app.backtester import RollingBacktester
+
+        self.db.save_model_config(
+            config_id="ens_nested",
+            name="Nested Blend",
+            kind="ensemble",
+            resolution="1d",
+            horizon_unit="d",
+            milestones=[1, 2],
+            quantiles=[0.1, 0.5, 0.9],
+            members=[
+                {"run_id": "ckpt_a", "weight": 0.6},
+                {"run_id": "ckpt_b", "weight": 0.4},
+            ],
+        )
+
+        bt = RollingBacktester(
+            registry=None,
+            market_data=None,
+            inference_engine=None,
+            eval_cache_dir=Path(self.temp_dir.name) / "eval_cache2",
+        )
+        bt.evaluate_single_model = lambda db, run_id, **kw: self._make_synthetic_single_eval(  # type: ignore[method-assign]
+            run_id, seed=sum(ord(c) for c in run_id)
+        )
+
+        # Simulates clicking Select All on leaderboard where "ens_nested" is checked alongside checkpoints
+        preview = bt.preview_or_evaluate_ensemble(
+            db=self.db,
+            member_run_ids=["ens_nested", "ckpt_b", "ckpt_c"],
+            optimizer_mode="manual",
+            manual_weights=[0.5, 0.2, 0.3],
+            trading_days=15,
+            queries_per_date=8,
+        )
+        self.assertEqual(preview["member_run_ids"], ["ckpt_a", "ckpt_b", "ckpt_c"])
+        self.assertEqual(len(preview["weights"]), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,7 @@ import {
   submitScreenModal,
   loadUniversesCatalog,
   updateRankingPreviewBox,
+  openScreenModalForShortlist,
 } from "./views/screening_inspector.js";
 import {
   openStockDetail,
@@ -193,6 +194,7 @@ window.openEnsembleBuilder = openEnsembleBuilder;
 window.retestModels = retestModels;
 window.initTooltips = initTooltips;
 window.runTrackedJob = runTrackedJob;
+window.openScreenModalForShortlist = openScreenModalForShortlist;
 
 window.addEventListener("DOMContentLoaded", async () => {
   initTooltips();
@@ -523,6 +525,8 @@ window.addEventListener("DOMContentLoaded", async () => {
   const screenModal = document.getElementById("screenModal");
   document.getElementById("btnOpenScreenModal")?.addEventListener("click", () => screenModal?.classList.remove("hidden"));
   document.getElementById("btnQuickRunScreen")?.addEventListener("click", () => screenModal?.classList.remove("hidden"));
+  document.getElementById("btnQuickScreenShortlist")?.addEventListener("click", openScreenModalForShortlist);
+  document.getElementById("btnScreenShortlistPanel")?.addEventListener("click", openScreenModalForShortlist);
   document.getElementById("btnCloseScreenModal")?.addEventListener("click", () => screenModal?.classList.add("hidden"));
   document.getElementById("btnCancelScreenModal")?.addEventListener("click", () => screenModal?.classList.add("hidden"));
   document.getElementById("btnSubmitScreenModal")?.addEventListener("click", submitScreenModal);
