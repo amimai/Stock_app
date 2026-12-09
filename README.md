@@ -62,7 +62,7 @@ Stock_app/
 
 Activate the Python environment containing `ML_stock` dependencies:
 ```bash
-source /home/amilap2/code/ML_stock/.venv/bin/activate
+source /home/ami/code/ML_stock/.venv/bin/activate
 ```
 
 Launch the server using either the top-level launcher:

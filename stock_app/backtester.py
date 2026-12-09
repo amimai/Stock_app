@@ -6,11 +6,15 @@ and ensembles over the latest trading_days = 63 realized trading dates with disk
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 import copy
+import gc
 import hashlib
+import inspect
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import sys
@@ -31,8 +35,13 @@ from stock_app.config import (
     ML_STOCK_DIR,
 )
 from stock_app.optimizer import (
+    DEFAULT_RISK_FREE_RATE,
+    DEFAULT_SHORT_BORROW_RATE,
     blend_aligned_quantiles,
+    build_spy_forward_returns,
+    compute_backtest_ranking_scores,
     compute_portfolio_curve_and_risk,
+    normalize_book_sizing,
     optimize_ensemble_weights,
 )
 from stock_app.serialization import safe_json_dumps, sanitize_for_json
@@ -111,6 +120,7 @@ class RollingBacktester:
         self._shared_store: Optional[Any] = None
         self._shared_store_key: Optional[str] = None
         self._calendar_cache: Optional[List[str]] = None
+        self._spy_series_cache: Optional[Tuple[List[str], np.ndarray]] = None
         self._store_views: Dict[Any, Any] = {}
 
     def invalidate_cache(self) -> None:
@@ -119,7 +129,46 @@ class RollingBacktester:
             self._shared_store = None
             self._shared_store_key = None
             self._calendar_cache = None
+            self._spy_series_cache = None
             self._store_views.clear()
+
+    def get_spy_forward_returns(self, milestones: List[int]) -> Dict[int, Dict[str, float]]:
+        """Loads SPY daily closes and builds exact m-step forward simple return maps."""
+        with self._lock:
+            cached = self._spy_series_cache
+        if cached is None:
+            spy_dates: List[str] = []
+            spy_closes_list: List[float] = []
+            spy_df: Optional[pd.DataFrame] = None
+            if hasattr(self.market_data, "loader") and self.market_data.loader is not None:
+                try:
+                    spy_df = self.market_data.loader.load("SPY", interval="1d", auto_fetch=False)
+                except Exception:
+                    spy_df = None
+            if (spy_df is None or spy_df.empty):
+                p_dir = Path(getattr(self.market_data, "data_dir", ML_STOCK_DATA_DIR))
+                for cand in (p_dir / "1d" / "SPY.parquet", p_dir / "SPY.parquet"):
+                    if cand.exists():
+                        try:
+                            spy_df = pd.read_parquet(cand)
+                            break
+                        except Exception:
+                            pass
+            if spy_df is not None and not spy_df.empty and "Close" in spy_df.columns:
+                clean_spy = spy_df["Close"].dropna()
+                spy_dates = [
+                    d.strftime("%Y-%m-%d") if isinstance(d, pd.Timestamp) else str(d)[:10]
+                    for d in clean_spy.index
+                ]
+                spy_closes_list = [float(v) for v in clean_spy.values]
+            cached = (spy_dates, np.asarray(spy_closes_list, dtype=np.float64))
+            with self._lock:
+                self._spy_series_cache = cached
+
+        dates_s, closes_s = cached
+        if not dates_s or len(closes_s) == 0:
+            return {}
+        return build_spy_forward_returns(dates_s, closes_s, milestones)
 
     # =====================================================================
     # Window & Calendar Determination
@@ -281,19 +330,114 @@ class RollingBacktester:
     def _get_model_store_view(self, store: Any, milestones: List[int]) -> Any:
         """Returns a lightweight view of the shared store whose targets only contain this model's
         milestones (so NaN 20d targets don't discard recent dates for short-horizon models)."""
+        is_temp = bool(getattr(store, "_is_temp_subcohort", False))
         key = (id(store), tuple(milestones))
-        with self._lock:
-            view = self._store_views.get(key)
-            if view is not None:
-                return view
+        if not is_temp:
+            with self._lock:
+                view = self._store_views.get(key)
+                if view is not None:
+                    return view
         sup = list(self.SUPERSET_MILESTONES)
         idxs = [sup.index(m) for m in milestones]
         view = copy.copy(store)
         view.targets = [t[:, idxs] for t in store.targets]
         view.target_cols = [f"target_ret_{m}" for m in milestones]
-        with self._lock:
-            self._store_views[key] = view
+        if not is_temp:
+            with self._lock:
+                self._store_views[key] = view
         return view
+
+    @staticmethod
+    def _build_subcohort_store_view(store: Any, keep_indices: List[int]) -> Any:
+        """Builds a zero-copy lightweight UniverseDataStore view restricted to `keep_indices`."""
+        if not hasattr(store, "features") or not hasattr(store, "targets"):
+            return store
+        sub = copy.copy(store)
+        sub._is_temp_subcohort = True
+        sub.tickers = [store.tickers[i] for i in keep_indices]
+        sub.ticker_to_idx = {sym: new_i for new_i, sym in enumerate(sub.tickers)}
+        sub.features = [store.features[i] for i in keep_indices]
+        sub.targets = [store.targets[i] for i in keep_indices]
+        sub.date_strings = [store.date_strings[i] for i in keep_indices]
+        sub.raw_close = [store.raw_close[i] for i in keep_indices]
+        sub.raw_timestamps = [store.raw_timestamps[i] for i in keep_indices]
+        sub.ticker_meta = [store.ticker_meta[i] for i in keep_indices]
+        if hasattr(store, "is_context_only") and len(store.is_context_only) == len(store.tickers):
+            sub.is_context_only = [store.is_context_only[i] for i in keep_indices]
+        if hasattr(store, "session_regions") and len(store.session_regions) == len(store.tickers):
+            sub.session_regions = [store.session_regions[i] for i in keep_indices]
+        if hasattr(store, "bar_close_utc") and len(store.bar_close_utc) == len(store.tickers):
+            sub.bar_close_utc = [store.bar_close_utc[i] for i in keep_indices]
+        return sub
+
+    @staticmethod
+    def _build_balanced_regional_cohorts(
+        store: Any,
+        num_passes: int,
+        cohort_fraction: float,
+        seed: int = 42,
+    ) -> List[List[int]]:
+        """Builds `num_passes` balanced, shuffled per-region ticker index sub-cohorts.
+
+        Sampling proportionally within every session region (AMER/APAC/EMEA) ensures
+        MultiQueryMarketDataset never hits the `len(tradable_list) <= queries_per_date`
+        full-region bypass and that BOTH `x_market` context and `x_queries` candidates
+        vary genuinely across every pass.
+        """
+        n_total = len(getattr(store, "tickers", []) or [])
+        if n_total == 0 or not hasattr(store, "features"):
+            return [[] for _ in range(max(1, int(num_passes)))]
+
+        eff_p = max(1, int(num_passes))
+        cf_use = max(0.10, min(0.85, float(cohort_fraction))) if eff_p > 1 else max(0.10, min(1.0, float(cohort_fraction)))
+        rng = np.random.default_rng(int(seed))
+
+        ctx_flags = getattr(store, "is_context_only", None)
+        regions = getattr(store, "session_regions", None)
+        ctx_only_idxs: List[int] = []
+        tradable_by_region: Dict[str, List[int]] = {}
+
+        for i in range(n_total):
+            is_ctx = bool(ctx_flags[i]) if (ctx_flags is not None and i < len(ctx_flags)) else False
+            if is_ctx:
+                ctx_only_idxs.append(i)
+            else:
+                reg = str(regions[i]) if (regions is not None and i < len(regions)) else "AMER"
+                tradable_by_region.setdefault(reg, []).append(i)
+
+        pass_lists: List[List[int]] = [[] for _ in range(eff_p)]
+        for reg_key in sorted(tradable_by_region.keys()):
+            reg_idxs = tradable_by_region[reg_key]
+            n_r = len(reg_idxs)
+            if n_r == 0:
+                continue
+            c_size = max(1, int(round(n_r * cf_use)))
+            if eff_p > 1 and n_r >= 4 and c_size >= n_r:
+                c_size = max(2, n_r // 2)
+
+            target_apps = max(1, int(math.ceil(eff_p * c_size / max(1, n_r))))
+            all_perm = np.concatenate([rng.permutation(n_r) for _ in range(target_apps + 1)])
+            cursor = 0
+            for p_i in range(eff_p):
+                if cursor + c_size > len(all_perm):
+                    all_perm = np.concatenate([all_perm, rng.permutation(n_r)])
+                picked_local = all_perm[cursor : cursor + c_size]
+                cursor += c_size
+                seen_local = set()
+                for loc_i in picked_local:
+                    gi = reg_idxs[int(loc_i)]
+                    if gi not in seen_local:
+                        seen_local.add(gi)
+                        pass_lists[p_i].append(gi)
+
+        # Include context-only macro series (e.g. ^VIX) and shuffle pass ticker ordering
+        for p_i in range(eff_p):
+            combined = list(dict.fromkeys(pass_lists[p_i] + ctx_only_idxs))
+            if len(combined) > 1:
+                order = rng.permutation(len(combined))
+                combined = [combined[int(k)] for k in order]
+            pass_lists[p_i] = combined
+        return pass_lists
 
     # =====================================================================
     # Single Model Evaluation & Disk Cache
@@ -307,12 +451,21 @@ class RollingBacktester:
         window_end: str,
         queries_per_date: int,
         full_universe: bool,
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        is_dual: bool = False,
     ) -> Path:
-        """Computes cache file path keyed by evaluation parameters."""
+        """Computes cache file path keyed by evaluation and multi-pass sampling parameters."""
         safe_id = _sanitize_slug(run_id)
         mtime_int = int(ckpt_mtime)
         u_flag = 1 if full_universe else 0
-        fname = f"{safe_id}_{mtime_int}_{window_start}_{window_end}_{queries_per_date}_{u_flag}.npz"
+        eff_p = max(1, int(num_passes))
+        cf_pct = int(round(max(0.05, min(1.0, float(cohort_fraction))) * 100))
+        dual_tag = "_open1h" if is_dual else ""
+        if eff_p == 1 and cf_pct == 100:
+            fname = f"{safe_id}_{mtime_int}_{window_start}_{window_end}_{queries_per_date}_{u_flag}{dual_tag}.npz"
+        else:
+            fname = f"{safe_id}_{mtime_int}_{window_start}_{window_end}_{queries_per_date}_{u_flag}{dual_tag}_mpv2_p{eff_p}_c{cf_pct}.npz"
         return self.eval_cache_dir / fname
 
     @staticmethod
@@ -369,6 +522,60 @@ class RollingBacktester:
             logger.debug("Could not build ckpt meta LUT: %s", exc)
             return None
 
+    @staticmethod
+    def _is_oom_error(exc: BaseException) -> bool:
+        """Returns True if an exception indicates CUDA / driver out-of-memory."""
+        oom_cls = getattr(torch.cuda, "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+        accel_err = getattr(torch, "AcceleratorError", None)
+        msg = str(exc).lower()
+        if accel_err is not None and isinstance(exc, accel_err) and (
+            "out of memory" in msg or "cudaerrormemoryallocation" in msg
+        ):
+            return True
+        return (
+            "cuda out of memory" in msg
+            or "out of memory" in msg
+            or "cudaerrormemoryallocation" in msg
+        )
+
+    @staticmethod
+    def _build_query_chunk_ranges(num_queries: int, chunk_size: int) -> List[Tuple[int, int]]:
+        """Splits [0, num_queries) into micro-chunks while merging any M==1 tail into the prior chunk."""
+        n = int(num_queries)
+        if n <= 0:
+            return []
+        cs = max(1, int(chunk_size))
+        ranges = [(i, min(i + cs, n)) for i in range(0, n, cs)]
+        if len(ranges) >= 2 and (ranges[-1][1] - ranges[-1][0]) == 1:
+            ranges[-2] = (ranges[-2][0], ranges[-1][1])
+            ranges.pop()
+        return ranges
+
+    @staticmethod
+    def _default_query_chunk_size(model: Any, total_queries: int) -> int:
+        """Selects VRAM-safe query chunk size while preserving cross-query blocks when present."""
+        q_blocks = getattr(model, "query_blocks", None)
+        has_q_blocks = bool(q_blocks is not None and len(q_blocks) > 0)
+        has_factor_demean = bool(getattr(model, "factor_decomposed_head", False))
+        if has_q_blocks or has_factor_demean:
+            return min(max(64, int(total_queries)), 256)
+        return 128
+
+    @staticmethod
+    def _autocast_context(device: Any) -> Any:
+        """Enables bf16/fp16 mixed-precision autocast on CUDA to cut activation VRAM ~2-3x."""
+        dev_str = str(device).lower()
+        if dev_str.startswith("cuda") and torch.cuda.is_available():
+            amp_dtype = (
+                torch.bfloat16
+                if getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+                else torch.float16
+            )
+            return torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=True)
+        return contextlib.nullcontext()
+
     def _compute_raw_predictions_1d(
         self,
         screener: Any,
@@ -379,11 +586,17 @@ class RollingBacktester:
         full_universe: bool,
         device: torch.device,
         job_ctx: Optional[Any] = None,
+        seed: int = 42,
+        date_batch_size: int = 1,
+        query_chunk_size: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Runs forward passes through MultiQueryMarketDataset.
+        """Runs VRAM-efficient forward passes through MultiQueryMarketDataset.
 
+        Encodes market context once per date and streams queries in micro-chunks under
+        torch.inference_mode() + CUDA AMP autocast.
         Returns (preds [N, H, Q], targets [N, H], dates [N], tickers [N]).
         """
+        dev = device if isinstance(device, torch.device) else torch.device(str(device))
         model = screener.model
         hp = screener.hp
         lookback = screener.lookback
@@ -405,13 +618,14 @@ class RollingBacktester:
             max_milestone=max(milestones),
             max_target_date=None,
             min_active_stocks=1,
-            seed=42,
+            seed=int(seed),
             is_train=False,
         )
         if len(dataset) == 0:
             raise RuntimeError("Rolling evaluation dataset is empty for the requested window.")
 
-        loader = DataLoader(dataset, batch_size=4, shuffle=False, num_workers=0)
+        eff_bs = max(1, int(date_batch_size))
+        loader = DataLoader(dataset, batch_size=eff_bs, shuffle=False, num_workers=0)
 
         all_preds: List[np.ndarray] = []
         all_targets: List[np.ndarray] = []
@@ -420,60 +634,92 @@ class RollingBacktester:
 
         total_batches = len(loader)
         meta_lut = self._build_ckpt_meta_lut(
-            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), device
+            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), dev
         )
         model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             for b_idx, batch in enumerate(loader):
-                if job_ctx is not None and hasattr(job_ctx, "update"):
-                    job_ctx.update(
-                        progress=0.50 + (b_idx / max(1, total_batches)) * 0.30,
-                        message=f"Evaluating batch {b_idx + 1}/{total_batches}...",
-                    )
-                x_m = batch["x_market"].to(device)[..., col_indices]
-                x_q = batch["x_queries"].to(device)[..., col_indices]
-                y = batch["y"].to(device)
-                mask = batch.get("key_padding_mask")
-                mask = mask.to(device) if mask is not None else None
-                q_mask = batch.get("query_padding_mask")
-                q_mask = q_mask.to(device) if q_mask is not None else None
-                meta_m = batch.get("meta_market")
-                meta_m = meta_m.to(device) if meta_m is not None else None
-                meta_q = batch.get("meta_queries")
-                meta_q_dev = meta_q.to(device) if meta_q is not None else None
+                if job_ctx is not None:
+                    if hasattr(job_ctx, "check_cancelled"):
+                        job_ctx.check_cancelled()
+                    if hasattr(job_ctx, "update") and (b_idx % max(1, total_batches // 12) == 0):
+                        job_ctx.update(
+                            progress=0.50 + (b_idx / max(1, total_batches)) * 0.30,
+                            message=f"Evaluating date {b_idx + 1}/{total_batches}...",
+                        )
+                # Slice required feature columns on CPU BEFORE transferring to GPU
+                x_m_cpu = batch["x_market"][..., col_indices]
+                x_q_cpu = batch["x_queries"][..., col_indices]
+                y_cpu = batch["y"]
+                B, M, H = y_cpu.shape
 
-                if meta_lut is not None:
-                    if meta_m is not None:
-                        m_tid = meta_m[..., 0].clamp(0, meta_lut.shape[0] - 1)
-                        meta_m = meta_lut[m_tid]
-                        if mask is not None:
-                            meta_m = meta_m.masked_fill(mask.unsqueeze(-1), 0)
-                    if meta_q_dev is not None:
-                        q_tid = meta_q_dev[..., 0].clamp(0, meta_lut.shape[0] - 1)
-                        meta_q_dev = meta_lut[q_tid]
-                        if q_mask is not None:
-                            meta_q_dev = meta_q_dev.masked_fill(q_mask.unsqueeze(-1), 0)
+                mask_cpu = batch.get("key_padding_mask")
+                mask = mask_cpu.to(dev, non_blocking=True) if mask_cpu is not None else None
+                q_mask_cpu = batch.get("query_padding_mask")
+                meta_m_cpu = batch.get("meta_market")
+                meta_m = meta_m_cpu.to(dev, non_blocking=True) if meta_m_cpu is not None else None
+                meta_q_cpu = batch.get("meta_queries")
 
-                B, M, H = y.shape
+                if meta_lut is not None and meta_m is not None:
+                    m_tid = meta_m[..., 0].clamp(0, meta_lut.shape[0] - 1)
+                    meta_m = meta_lut[m_tid]
+                    if mask is not None:
+                        meta_m = meta_m.masked_fill(mask.unsqueeze(-1), 0)
+
                 batch_dates = [str(d)[:10] for d in batch["date"]]
                 expanded_dates = np.repeat(np.array(batch_dates, dtype=object), M)
-                if meta_q is not None:
-                    tick_syms = self._ticker_symbols_from_meta(store, meta_q[..., 0].numpy())
+                if meta_q_cpu is not None:
+                    tick_syms = self._ticker_symbols_from_meta(store, meta_q_cpu[..., 0].numpy())
                 else:
                     tick_syms = np.array([f"slot{j}" for _ in range(B) for j in range(M)], dtype=object)
 
-                if hasattr(model, "encode_market"):
-                    h_m = model.encode_market(x_m, key_padding_mask=mask, meta_market=meta_m)
-                    preds = model.forward_with_market_state(
-                        x_q, h_m, key_padding_mask=mask, meta_queries=meta_q_dev, query_padding_mask=q_mask
-                    )
-                else:
-                    preds = model(x_q.reshape(B * M, x_q.shape[2], x_q.shape[3])).reshape(B, M, H, -1)
+                q_chunk = (
+                    int(query_chunk_size)
+                    if (query_chunk_size is not None and int(query_chunk_size) > 0)
+                    else self._default_query_chunk_size(model, M)
+                )
 
-                p_flat = preds.reshape(B * M, H, -1).float().cpu().numpy()
-                y_flat = y.reshape(B * M, H).float().cpu().numpy()
-                if q_mask is not None and q_mask.any():
-                    valid_np = (~q_mask.reshape(-1)).cpu().numpy()
+                with self._autocast_context(dev):
+                    if hasattr(model, "encode_market"):
+                        x_m = x_m_cpu.to(dev, non_blocking=True)
+                        h_m = model.encode_market(x_m, key_padding_mask=mask, meta_market=meta_m)
+                        del x_m
+                        chunk_preds: List[np.ndarray] = []
+                        for s, e in self._build_query_chunk_ranges(M, q_chunk):
+                            xq_c = x_q_cpu[:, s:e].to(dev, non_blocking=True)
+                            qm_c = q_mask_cpu[:, s:e].to(dev, non_blocking=True) if q_mask_cpu is not None else None
+                            mq_c = None
+                            if meta_q_cpu is not None:
+                                mq_c = meta_q_cpu[:, s:e].to(dev, non_blocking=True)
+                                if meta_lut is not None:
+                                    q_tid = mq_c[..., 0].clamp(0, meta_lut.shape[0] - 1)
+                                    mq_c = meta_lut[q_tid]
+                                    if qm_c is not None:
+                                        mq_c = mq_c.masked_fill(qm_c.unsqueeze(-1), 0)
+                            p_c = model.forward_with_market_state(
+                                xq_c,
+                                h_m,
+                                key_padding_mask=mask,
+                                meta_queries=mq_c,
+                                query_padding_mask=qm_c,
+                            )
+                            chunk_preds.append(p_c.float().cpu().numpy())
+                            del xq_c, qm_c, mq_c, p_c
+                        del h_m
+                        p_flat = np.concatenate(chunk_preds, axis=1).reshape(B * M, H, -1)
+                    else:
+                        xq_all = x_q_cpu.reshape(B * M, x_q_cpu.shape[2], x_q_cpu.shape[3])
+                        chunk_preds = []
+                        for s, e in self._build_query_chunk_ranges(B * M, q_chunk):
+                            xq_c = xq_all[s:e].to(dev, non_blocking=True)
+                            p_c = model(xq_c)
+                            chunk_preds.append(p_c.reshape(e - s, H, -1).float().cpu().numpy())
+                            del xq_c, p_c
+                        p_flat = np.concatenate(chunk_preds, axis=0)
+
+                y_flat = y_cpu.reshape(B * M, H).float().numpy()
+                if q_mask_cpu is not None and q_mask_cpu.any():
+                    valid_np = (~q_mask_cpu.reshape(-1)).numpy()
                 else:
                     valid_np = np.ones(B * M, dtype=bool)
                 all_preds.append(p_flat[valid_np])
@@ -558,6 +804,57 @@ class RollingBacktester:
             self._store_views[key] = store
         return store
 
+    @staticmethod
+    def _filter_dual_eod_buckets(sample_buckets: List[Any]) -> List[Any]:
+        """Filters DualResMultiQueryDataset._sample_buckets to each (date, region)'s first hourly bar.
+
+        Sampling the first hourly bar of the trading day (min `tau_sec` per `(utc_ymd, region)`)
+        ensures `rem_session_frac > 0` and `target_ret_0 = log(EOD_close / Hour1_close)` measures
+        the true intraday rest-of-day return (rather than 0.0 at the closing bar).
+        Supports both current `(tau_sec, region)` tuple buckets and legacy scalar `tau_sec` buckets.
+        """
+        if not sample_buckets:
+            return []
+
+        def _extract_tau_reg(bucket: Any) -> Optional[Tuple[int, str]]:
+            if not bucket:
+                return None
+            # Buckets are lists of (tau_sec, region) tuples or scalar ints; take min tau in bucket
+            best_tau: Optional[int] = None
+            best_reg = ""
+            for item in bucket:
+                if isinstance(item, (tuple, list)) and len(item) >= 2:
+                    t_val = int(item[0])
+                    r_val = str(item[1])
+                else:
+                    t_val = int(item)
+                    r_val = ""
+                if best_tau is None or t_val < best_tau:
+                    best_tau = t_val
+                    best_reg = r_val
+            return (best_tau, best_reg) if best_tau is not None else None
+
+        day_region_first: Dict[Tuple[int, str], int] = {}
+        parsed_buckets: List[Tuple[Any, Optional[Tuple[int, str]]]] = []
+        for b in sample_buckets:
+            tr = _extract_tau_reg(b)
+            parsed_buckets.append((b, tr))
+            if tr is None:
+                continue
+            tau, reg = tr
+            d_ymd = int(datetime.fromtimestamp(tau, tz=timezone.utc).strftime("%Y%m%d"))
+            key = (d_ymd, reg)
+            prev = day_region_first.get(key)
+            if prev is None or tau < prev:
+                day_region_first[key] = tau
+
+        keep_keys = {(tau, reg) for (_, reg), tau in day_region_first.items()}
+        kept: List[Any] = []
+        for b, tr in parsed_buckets:
+            if tr is not None and tr in keep_keys:
+                kept.append(b)
+        return kept
+
     def _compute_raw_predictions_dual(
         self,
         screener: Any,
@@ -567,8 +864,12 @@ class RollingBacktester:
         full_universe: bool,
         device: torch.device,
         job_ctx: Optional[Any] = None,
+        seed: int = 42,
+        date_batch_size: int = 1,
+        query_chunk_size: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluates a dual_1d_1h checkpoint at the EOD closing hourly bar of each trading date."""
+        """Evaluates a dual_1d_1h checkpoint at the EOD closing hourly bar with micro-chunked queries."""
+        dev = device if isinstance(device, torch.device) else torch.device(str(device))
         hp = screener.hp
         model = screener.model
         store = self.get_or_build_dual_store(screener, job_ctx=job_ctx)
@@ -587,75 +888,613 @@ class RollingBacktester:
             horizon=len(milestones),
             min_active_stocks=1,
             intraday_samples_per_day=None,
-            seed=42,
+            seed=int(seed),
             is_train=False,
         )
-        # Keep only the EOD closing timestamp (max UTC tau) of each trading session date
-        day_last: Dict[int, int] = {}
-        for tau in ds.valid_utc_timestamps:
-            d = int(datetime.fromtimestamp(tau, tz=timezone.utc).strftime("%Y%m%d"))
-            if tau > day_last.get(d, -1):
-                day_last[d] = tau
-        keep = set(day_last.values())
-        ds._sample_buckets = [b for b in ds._sample_buckets if int(b[0]) in keep]
+        # Keep only the EOD closing timestamp (max UTC tau) per (date, region)
+        ds._sample_buckets = self._filter_dual_eod_buckets(ds._sample_buckets)
         if len(ds) == 0:
             raise RuntimeError("Dual-resolution rolling evaluation dataset is empty.")
 
-        loader = DataLoader(ds, batch_size=2, shuffle=False, num_workers=0)
+        eff_bs = max(1, int(date_batch_size))
+        loader = DataLoader(ds, batch_size=eff_bs, shuffle=False, num_workers=0)
         sym_of = {int(meta[0]): store.tickers[i] for i, meta in enumerate(store.ticker_meta)}
         meta_lut = self._build_ckpt_meta_lut(
-            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), device
+            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), dev
         )
         P, T, D, K = [], [], [], []
         model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             for batch in loader:
-                g = lambda k: batch[k].to(device)  # noqa: E731
-                mask_d = g("key_padding_mask")
-                q_mask_d = g("query_padding_mask")
-                mm_d = g("meta_market")
-                mq_d = g("meta_queries")
+                if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
+                    job_ctx.check_cancelled()
+                mask_d = batch["key_padding_mask"].to(dev, non_blocking=True)
+                mm_d = batch["meta_market"].to(dev, non_blocking=True)
                 if meta_lut is not None:
                     mm_d = meta_lut[mm_d[..., 0].clamp(0, meta_lut.shape[0] - 1)].masked_fill(mask_d.unsqueeze(-1), 0)
-                    mq_d = meta_lut[mq_d[..., 0].clamp(0, meta_lut.shape[0] - 1)].masked_fill(q_mask_d.unsqueeze(-1), 0)
-                h_m = model.encode_market(
-                    g("x_market_daily"), g("x_market_hourly"),
-                    session_market=g("session_market"),
-                    key_padding_mask=mask_d,
-                    meta_market=mm_d,
+
+                M_q = int(batch["x_queries_daily"].shape[1])
+                q_chunk = (
+                    int(query_chunk_size)
+                    if (query_chunk_size is not None and int(query_chunk_size) > 0)
+                    else self._default_query_chunk_size(model, M_q)
                 )
-                preds = model.forward_with_market_state(
-                    g("x_queries_daily"), g("x_queries_hourly"), h_m,
-                    session_queries=g("session_queries"),
-                    rem_session_frac=g("rem_session_frac"),
-                    key_padding_mask=mask_d,
-                    meta_queries=mq_d,
-                    query_padding_mask=q_mask_d,
-                )
-                B, M, H, Qn = preds.shape
+
+                with self._autocast_context(dev):
+                    xmd = batch["x_market_daily"].to(dev, non_blocking=True)
+                    xmh = batch["x_market_hourly"].to(dev, non_blocking=True)
+                    sm = batch["session_market"].to(dev, non_blocking=True)
+                    h_m = model.encode_market(
+                        xmd,
+                        xmh,
+                        session_market=sm,
+                        key_padding_mask=mask_d,
+                        meta_market=mm_d,
+                    )
+                    del xmd, xmh, sm, mm_d
+
+                    chunk_preds: List[np.ndarray] = []
+                    rem_all = batch["rem_session_frac"]
+                    for s, e in self._build_query_chunk_ranges(M_q, q_chunk):
+                        xqd_c = batch["x_queries_daily"][:, s:e].to(dev, non_blocking=True)
+                        xqh_c = batch["x_queries_hourly"][:, s:e].to(dev, non_blocking=True)
+                        sq_c = batch["session_queries"][:, s:e].to(dev, non_blocking=True)
+                        rem_c = (rem_all[:, s:e] if rem_all.ndim >= 2 else rem_all).to(dev, non_blocking=True)
+                        qm_c = batch["query_padding_mask"][:, s:e].to(dev, non_blocking=True)
+                        mq_c = batch["meta_queries"][:, s:e].to(dev, non_blocking=True)
+                        if meta_lut is not None:
+                            mq_c = meta_lut[mq_c[..., 0].clamp(0, meta_lut.shape[0] - 1)].masked_fill(
+                                qm_c.unsqueeze(-1), 0
+                            )
+                        p_c = model.forward_with_market_state(
+                            xqd_c,
+                            xqh_c,
+                            h_m,
+                            session_queries=sq_c,
+                            rem_session_frac=rem_c,
+                            key_padding_mask=mask_d,
+                            meta_queries=mq_c,
+                            query_padding_mask=qm_c,
+                        )
+                        chunk_preds.append(p_c.float().cpu().numpy())
+                        del xqd_c, xqh_c, sq_c, rem_c, qm_c, mq_c, p_c
+                    del h_m, mask_d
+
+                preds_np = np.concatenate(chunk_preds, axis=1)
+                B, M, H, Qn = preds_np.shape
                 valid = (~batch["query_padding_mask"].reshape(-1)).numpy()
                 dates_b = np.repeat(np.array([str(x)[:10] for x in batch["date"]], dtype=object), M)
-                ticks = np.array([sym_of.get(int(t), f"id{int(t)}") for t in batch["meta_queries"][..., 0].reshape(-1).numpy()], dtype=object)
-                P.append(preds.reshape(B * M, H, Qn).float().cpu().numpy()[valid])
+                ticks = np.array(
+                    [sym_of.get(int(t), f"id{int(t)}") for t in batch["meta_queries"][..., 0].reshape(-1).numpy()],
+                    dtype=object,
+                )
+                P.append(preds_np.reshape(B * M, H, Qn)[valid])
                 T.append(batch["y"].reshape(B * M, H).float().numpy()[valid])
                 D.append(dates_b[valid])
                 K.append(ticks[valid])
         p_cat = np.sort(np.concatenate(P, axis=0), axis=-1)
         return p_cat.astype(np.float32), np.concatenate(T).astype(np.float32), np.concatenate(D), np.concatenate(K)
 
+    def _run_raw_pass_with_oom_recovery(
+        self,
+        screener: Any,
+        store: Any,
+        is_dual: bool,
+        eval_dates: List[str],
+        milestones: List[int],
+        queries_per_date: int,
+        full_universe: bool,
+        job_ctx: Optional[Any] = None,
+        seed: int = 42,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Executes a 1d or dual backtest pass with proactive VRAM trim and 3-stage OOM auto-recovery.
+
+        Stage 1: GPU normal (date_batch_size=1, query_chunk_size=128/256, CUDA AMP autocast).
+        Stage 2: On CUDA OOM, evicts all idle cached models, clears CUDA cache, retries with query_chunk_size=32.
+        Stage 3: If external GPU contention leaves <40 MiB, offloads current model to CPU and finishes pass cleanly.
+        """
+        ckpt_p = getattr(screener, "checkpoint_path", None)
+        trim_fn = getattr(self.inference_engine, "trim_gpu_cache_for_backtest", None)
+        if callable(trim_fn):
+            try:
+                trim_fn(keep_path=ckpt_p, min_free_mb=1500, force=False)
+            except Exception:
+                pass
+
+        raw_dev = getattr(screener, "device", torch.device("cpu"))
+        dev = raw_dev if isinstance(raw_dev, torch.device) else torch.device(str(raw_dev))
+
+        def _invoke(
+            target_dev: torch.device,
+            d_bs: Optional[int] = None,
+            q_cs: Optional[int] = None,
+        ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            fn = self._compute_raw_predictions_dual if is_dual else self._compute_raw_predictions_1d
+            base_kwargs: Dict[str, Any] = {
+                "screener": screener,
+                "eval_dates": eval_dates,
+                "milestones": milestones,
+                "queries_per_date": queries_per_date,
+                "full_universe": full_universe,
+                "device": target_dev,
+                "job_ctx": job_ctx,
+                "seed": seed,
+            }
+            if not is_dual:
+                base_kwargs["store"] = store
+            if d_bs is not None or q_cs is not None:
+                try:
+                    sig_params = inspect.signature(fn).parameters
+                except Exception:
+                    sig_params = {}
+                if d_bs is not None and "date_batch_size" in sig_params:
+                    base_kwargs["date_batch_size"] = d_bs
+                if q_cs is not None and "query_chunk_size" in sig_params:
+                    base_kwargs["query_chunk_size"] = q_cs
+            return fn(**base_kwargs)
+
+        try:
+            return _invoke(dev)
+        except Exception as exc1:
+            if not (self._is_oom_error(exc1) and dev.type == "cuda"):
+                raise
+            logger.warning(
+                "CUDA OOM during backtest pass (stage 1: %s); trimming GPU cache and retrying with micro-chunk=32...",
+                exc1,
+            )
+            if callable(trim_fn):
+                try:
+                    trim_fn(keep_path=ckpt_p, force=True)
+                except Exception:
+                    pass
+            gc.collect()
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
+            try:
+                return _invoke(dev, d_bs=1, q_cs=32)
+            except Exception as exc2:
+                if not self._is_oom_error(exc2):
+                    raise
+                logger.warning(
+                    "CUDA OOM persisted at micro-chunk=32 (%s); falling back to CPU for this backtest pass.",
+                    exc2,
+                )
+                cpu_dev = torch.device("cpu")
+                if hasattr(screener, "model") and screener.model is not None:
+                    screener.model = screener.model.to(cpu_dev)
+                if hasattr(screener, "device"):
+                    screener.device = cpu_dev
+                gc.collect()
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                if job_ctx is not None and hasattr(job_ctx, "update"):
+                    job_ctx.update(
+                        progress=0.50,
+                        message="GPU memory busy (external process); completing backtest pass on CPU...",
+                    )
+                return _invoke(cpu_dev, d_bs=2, q_cs=128)
+
+    _CURVE_ARRAY_KEYS = (
+        "portfolio_nav",
+        "benchmark_nav",
+        "spy_nav",
+        "universe_nav",
+        "drawdown_curve",
+        "curve_dates",
+        "dates",
+    )
+
     @staticmethod
+    def _normalize_backtest_mode(
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+    ) -> Tuple[str, int, float, str, float]:
+        """Normalizes screen_mode, num_passes, cohort_fraction, ranking_mode, and risk_free_rate."""
+        mode_raw = str(screen_mode or "single").strip().lower()
+        p_raw = max(1, int(num_passes or 1))
+        if mode_raw in ("multi_pass", "multipass", "multi", "consensus"):
+            eff_mode = "multi_pass"
+            eff_passes = max(2, p_raw) if p_raw == 1 else p_raw
+        elif p_raw > 1:
+            eff_mode = "multi_pass"
+            eff_passes = p_raw
+        else:
+            eff_mode = "single"
+            eff_passes = 1
+        cf_val = float(cohort_fraction if cohort_fraction is not None else 1.0)
+        if cf_val > 1.0 and cf_val <= 100.0:
+            cf_val = cf_val / 100.0
+        eff_cf = max(0.05, min(1.0, cf_val))
+        rm_raw = str(ranking_mode or "q50").strip().lower()
+        if rm_raw not in ("q50", "median", "cone_sharpe", "sharpe", "win_prob", "prob_positive", "convexity", "conviction", "consensus"):
+            rm_raw = "q50"
+        rf_val = float(risk_free_rate if risk_free_rate is not None else DEFAULT_RISK_FREE_RATE)
+        if rf_val > 1.0:  # Allow percentage input like 4.0 -> 0.04
+            rf_val = rf_val / 100.0
+        rf_val = max(-0.05, min(0.25, rf_val))
+        return eff_mode, eff_passes, eff_cf, rm_raw, rf_val
+
+    _meta_registry_singleton: Optional[Any] = None
+
+    @classmethod
+    def _is_context_only_symbol(cls, sym: str) -> bool:
+        """Checks whether a ticker symbol is a macro context-only or index (^...) series."""
+        clean = str(sym or "").strip()
+        if not clean:
+            return False
+        if clean.startswith("^"):
+            return True
+        if StockMetadataRegistry is None:
+            return False
+        if cls._meta_registry_singleton is None:
+            try:
+                cls._meta_registry_singleton = StockMetadataRegistry(config_dir=ML_STOCK_CONFIG_DIR)
+            except Exception:
+                cls._meta_registry_singleton = False
+        reg = cls._meta_registry_singleton
+        if reg and hasattr(reg, "is_context_only"):
+            try:
+                return bool(reg.is_context_only(clean))
+            except Exception:
+                return False
+        return False
+
+    @classmethod
+    def _filter_tradable_equities(
+        cls,
+        preds: np.ndarray,
+        targets: np.ndarray,
+        dates: np.ndarray,
+        tickers: Optional[np.ndarray],
+        hit_rates: Optional[np.ndarray] = None,
+        sign_consistency: Optional[np.ndarray] = None,
+        short_hit_rates: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        """Filters out macro context-only and index (^...) symbols before Top-K portfolio simulation."""
+        if tickers is None or len(tickers) != len(dates) or len(dates) == 0:
+            return preds, targets, dates, tickers, hit_rates, sign_consistency, short_hit_rates
+
+        keep = np.ones(len(tickers), dtype=bool)
+        real_symbol_seen = False
+        for idx, sym_raw in enumerate(tickers):
+            sym = str(sym_raw or "").strip()
+            if not sym or sym.startswith("slot") or sym.startswith("id"):
+                continue
+            real_symbol_seen = True
+            if cls._is_context_only_symbol(sym):
+                keep[idx] = False
+
+        if not real_symbol_seen or not np.any(keep) or np.all(keep):
+            return preds, targets, dates, tickers, hit_rates, sign_consistency, short_hit_rates
+
+        return (
+            preds[keep],
+            targets[keep],
+            dates[keep],
+            tickers[keep],
+            hit_rates[keep] if hit_rates is not None and len(hit_rates) == len(keep) else hit_rates,
+            sign_consistency[keep] if sign_consistency is not None and len(sign_consistency) == len(keep) else sign_consistency,
+            short_hit_rates[keep] if short_hit_rates is not None and len(short_hit_rates) == len(keep) else short_hit_rates,
+        )
+
+    def _compute_single_or_multipass_predictions(
+        self,
+        screener: Any,
+        is_dual: bool,
+        eval_dates: List[str],
+        milestones: List[int],
+        quantiles: List[float],
+        queries_per_date: int,
+        full_universe: bool,
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        top_k: int = 5,
+        job_ctx: Optional[Any] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        """Runs single-pass or multi-pass randomized cohort inference and aggregates consensus stats."""
+        eff_passes = max(1, int(num_passes))
+        eff_cf = max(0.05, min(1.0, float(cohort_fraction)))
+
+        store = None
+        if not is_dual:
+            store = self.get_or_build_shared_universe_store(force_rebuild=False, job_ctx=job_ctx)
+            if store is None:
+                raise RuntimeError("Failed to build UniverseDataStore for rolling backtester.")
+
+        if eff_passes == 1:
+            run_full = bool(full_universe and eff_cf >= 0.999)
+            if run_full:
+                pass_q = queries_per_date
+            elif full_universe:
+                pool_n = len(getattr(store, "tickers", []) or []) if store is not None else max(queries_per_date, 512)
+                pass_q = max(16, int(round(max(pool_n, queries_per_date) * eff_cf)))
+            else:
+                pass_q = queries_per_date if eff_cf >= 0.999 else max(16, int(round(queries_per_date * eff_cf)))
+
+            p, t, d, k = self._run_raw_pass_with_oom_recovery(
+                screener=screener,
+                store=store,
+                is_dual=is_dual,
+                eval_dates=eval_dates,
+                milestones=milestones,
+                queries_per_date=pass_q,
+                full_universe=run_full,
+                job_ctx=job_ctx,
+                seed=42,
+            )
+            return p, t, d, k, None, None, None
+
+        # Multi-pass randomized regional sub-cohort consensus aggregation
+        # Always enforce strict subsampling (<= 50% when user left 100% selected) so each pass
+        # evaluates a distinct randomized peer context AND query cohort across every region.
+        cf_use = eff_cf if eff_cf < 0.999 else 0.50
+        has_real_1d_store = bool(not is_dual and store is not None and hasattr(store, "features"))
+        regional_cohorts: List[List[int]] = (
+            self._build_balanced_regional_cohorts(store, eff_passes, cf_use, seed=42)
+            if has_real_1d_store
+            else []
+        )
+        if full_universe:
+            pass_q = max(16, int(round(max(queries_per_date, 256) * cf_use)))
+        else:
+            pass_q = max(16, int(round(queries_per_date * cf_use)))
+
+        q_arr = np.asarray(quantiles, dtype=np.float64)
+        med_idx = int(np.argmin(np.abs(q_arr - 0.5))) if len(q_arr) else 0
+        H = len(milestones)
+        Q = len(quantiles)
+
+        pred_sums: Dict[Tuple[str, str], np.ndarray] = {}
+        target_map: Dict[Tuple[str, str], np.ndarray] = {}
+        app_counts: Dict[Tuple[str, str], int] = {}
+        top_hits: Dict[Tuple[str, str], np.ndarray] = {}
+        bottom_hits: Dict[Tuple[str, str], np.ndarray] = {}
+        pos_counts: Dict[Tuple[str, str], np.ndarray] = {}
+
+        for p_idx in range(eff_passes):
+            seed = 42 + p_idx * 1009
+            pass_store = store
+            pass_full = False
+            pass_q_eff = pass_q
+            if has_real_1d_store and p_idx < len(regional_cohorts) and regional_cohorts[p_idx]:
+                pass_store = self._build_subcohort_store_view(store, regional_cohorts[p_idx])
+                if full_universe:
+                    # Evaluate 100% of this pass's randomized ~cf_use regional sub-cohort
+                    pass_full = True
+                    pass_q_eff = len(pass_store.tickers)
+                else:
+                    pass_full = False
+                    pass_q_eff = max(16, int(round(queries_per_date * cf_use)))
+            elif is_dual:
+                pass_full = False
+                pass_q_eff = max(16, int(round(min(queries_per_date, 128) * cf_use)))
+
+            if job_ctx is not None:
+                if hasattr(job_ctx, "check_cancelled"):
+                    job_ctx.check_cancelled()
+                if hasattr(job_ctx, "update"):
+                    cohort_lbl = f"{int(round(cf_use * 100))}% sub-cohort"
+                    job_ctx.update(
+                        progress=int(15 + (p_idx / eff_passes) * 65),
+                        message=f"Multi-pass backtest pass {p_idx + 1}/{eff_passes} ({cohort_lbl})...",
+                    )
+            p_arr, t_arr, d_arr, k_arr = self._run_raw_pass_with_oom_recovery(
+                screener=screener,
+                store=pass_store,
+                is_dual=is_dual,
+                eval_dates=eval_dates,
+                milestones=milestones,
+                queries_per_date=pass_q_eff,
+                full_universe=pass_full,
+                job_ctx=None,
+                seed=seed,
+            )
+
+            if len(d_arr) == 0:
+                continue
+
+            date_strs = np.array([str(x)[:10] for x in d_arr], dtype=object)
+            sym_strs = np.array([str(x) for x in k_arr], dtype=object)
+            med_preds = p_arr[:, :, med_idx]  # [Np, H]
+            is_top_pass = np.zeros((len(d_arr), H), dtype=np.float64)
+            is_bottom_pass = np.zeros((len(d_arr), H), dtype=np.float64)
+
+            date_buckets: Dict[str, List[int]] = {}
+            for row_i, ds in enumerate(date_strs):
+                date_buckets.setdefault(ds, []).append(row_i)
+
+            for ds, idxs in date_buckets.items():
+                idx_np = np.asarray(idxs, dtype=np.int64)
+                for h_i in range(H):
+                    scores_h = med_preds[idx_np, h_i]
+                    pos_mask = scores_h > 0.0
+                    if np.any(pos_mask):
+                        pos_rows = idx_np[pos_mask]
+                        pos_scores = scores_h[pos_mask]
+                        k_take = min(top_k, len(pos_rows))
+                        if len(pos_rows) > k_take:
+                            order = np.argsort(pos_scores)[::-1][:k_take]
+                            winners = pos_rows[order]
+                        else:
+                            winners = pos_rows
+                        is_top_pass[winners, h_i] = 1.0
+
+                    neg_mask = scores_h < 0.0
+                    if np.any(neg_mask):
+                        neg_rows = idx_np[neg_mask]
+                        neg_scores = -scores_h[neg_mask]
+                        k_short_take = min(top_k, len(neg_rows))
+                        if len(neg_rows) > k_short_take:
+                            s_order = np.argsort(neg_scores)[::-1][:k_short_take]
+                            s_winners = neg_rows[s_order]
+                        else:
+                            s_winners = neg_rows
+                        is_bottom_pass[s_winners, h_i] = 1.0
+
+            for row_i in range(len(d_arr)):
+                key = (str(date_strs[row_i]), str(sym_strs[row_i]))
+                p_row = p_arr[row_i].astype(np.float64)
+                pos_row = (p_row[:, med_idx] > 0.0).astype(np.float64)
+                if key not in pred_sums:
+                    pred_sums[key] = p_row.copy()
+                    target_map[key] = t_arr[row_i].astype(np.float32)
+                    app_counts[key] = 1
+                    top_hits[key] = is_top_pass[row_i].copy()
+                    bottom_hits[key] = is_bottom_pass[row_i].copy()
+                    pos_counts[key] = pos_row
+                else:
+                    pred_sums[key] += p_row
+                    app_counts[key] += 1
+                    top_hits[key] += is_top_pass[row_i]
+                    bottom_hits[key] += is_bottom_pass[row_i]
+                    pos_counts[key] += pos_row
+
+        sorted_keys = sorted(pred_sums.keys())
+        N = len(sorted_keys)
+        if N == 0:
+            return (
+                np.zeros((0, H, Q), dtype=np.float32),
+                np.zeros((0, H), dtype=np.float32),
+                np.array([], dtype=object),
+                np.array([], dtype=object),
+                np.zeros((0, H), dtype=np.float32),
+                np.zeros((0, H), dtype=np.float32),
+                np.zeros((0, H), dtype=np.float32),
+            )
+
+        out_preds = np.empty((N, H, Q), dtype=np.float32)
+        out_targets = np.empty((N, H), dtype=np.float32)
+        out_dates = np.empty(N, dtype=object)
+        out_tickers = np.empty(N, dtype=object)
+        out_hit_rates = np.empty((N, H), dtype=np.float32)
+        out_short_hit_rates = np.empty((N, H), dtype=np.float32)
+        out_sign_cons = np.empty((N, H), dtype=np.float32)
+
+        expected_apps = max(1.0, float(eff_passes) * float(cf_use))
+        for i, key in enumerate(sorted_keys):
+            cnt = float(max(1, app_counts[key]))
+            out_preds[i] = np.sort((pred_sums[key] / cnt).astype(np.float32), axis=-1)
+            out_targets[i] = target_map[key]
+            out_dates[i] = key[0]
+            out_tickers[i] = key[1]
+            # Per-appearance Top-K hit rate scaled by coverage confidence vs expected_apps
+            coverage_w = min(1.0, cnt / expected_apps)
+            out_hit_rates[i] = ((top_hits[key] / cnt) * coverage_w).astype(np.float32)
+            out_short_hit_rates[i] = ((bottom_hits[key] / cnt) * coverage_w).astype(np.float32)
+            pos_frac = pos_counts[key] / cnt
+            out_sign_cons[i] = np.maximum(pos_frac, 1.0 - pos_frac).astype(np.float32)
+
+        return out_preds, out_targets, out_dates, out_tickers, out_hit_rates, out_sign_cons, out_short_hit_rates
+
+    @classmethod
+    def _build_v2_equity_curves(
+        cls,
+        primary_h: str,
+        curves_top5: Dict[str, Any],
+        curves_top10: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Builds canonical schema_version=2 multi-horizon, multi-tranche NAV & drawdown curves."""
+        primary_c = curves_top5.get(primary_h, {})
+        c_dates = primary_c.get("curve_dates") or primary_c.get("dates", [])
+        scalar_keys = (
+            "actual_return", "annualized_return", "benchmark_return", "universe_return",
+            "excess_return", "excess_return_universe",
+            "alpha", "alpha_annualized", "alpha_daily", "alpha_t_stat",
+            "beta", "beta_active", "r_squared",
+            "sharpe", "benchmark_sharpe", "information_ratio", "sortino", "calmar",
+            "max_drawdown", "win_rate", "up_capture", "down_capture",
+            "active_days", "total_days", "risk_free_rate", "ranking_mode", "benchmark_ticker",
+            "position_mode", "long_k", "short_k", "long_weight", "short_weight", "short_borrow_rate",
+            "long_leg_return", "short_leg_return", "long_win_rate", "short_win_rate",
+            "long_active_days", "short_active_days",
+        )
+
+        def _pack_tranche(c_obj: Dict[str, Any]) -> Dict[str, Any]:
+            tr: Dict[str, Any] = {
+                "dates": c_obj.get("dates", []),
+                "curve_dates": c_obj.get("curve_dates") or c_obj.get("dates", []),
+                "portfolio_nav": c_obj.get("portfolio_nav", []),
+                "long_leg_nav": c_obj.get("long_leg_nav", []),
+                "short_leg_nav": c_obj.get("short_leg_nav", []),
+                "benchmark_nav": c_obj.get("benchmark_nav", []),
+                "spy_nav": c_obj.get("spy_nav", []),
+                "universe_nav": c_obj.get("universe_nav", []),
+                "drawdown_curve": c_obj.get("drawdown_curve", []),
+            }
+            for sk in scalar_keys:
+                if sk in c_obj:
+                    tr[sk] = c_obj[sk]
+            return tr
+
+        per_h_curves: Dict[str, Any] = {}
+        for h_key in curves_top5.keys():
+            c5 = curves_top5.get(h_key, {})
+            c10 = curves_top10.get(h_key, {})
+            per_h_curves[h_key] = {
+                "dates": c5.get("dates", []),
+                "curve_dates": c5.get("curve_dates") or c5.get("dates", []),
+                "top5": _pack_tranche(c5),
+                "top10": _pack_tranche(c10),
+            }
+
+        primary_block = _pack_tranche(primary_c)
+        primary_block["horizon"] = primary_h
+        return {
+            "schema_version": 2,
+            "dates": primary_c.get("dates", []),
+            "curve_dates": c_dates,
+            "horizon": primary_h,
+            "portfolio_nav": primary_c.get("portfolio_nav", []),
+            "benchmark_nav": primary_c.get("benchmark_nav", []),
+            "spy_nav": primary_c.get("spy_nav", []),
+            "universe_nav": primary_c.get("universe_nav", []),
+            "drawdown_curve": primary_c.get("drawdown_curve", []),
+            "primary": primary_block,
+            "per_horizon": per_h_curves,
+        }
+
+    @classmethod
     def _format_per_horizon(
+        cls,
         metrics: Dict[str, Any],
         curves5: Dict[str, Any],
         curves10: Dict[str, Any],
         milestones: List[int],
     ) -> Dict[str, Dict[str, Any]]:
-        """Formats per-horizon keys (`1d`, `2d`, ...) combining quantile metrics + Top-5/Top-10 curves."""
+        """Formats per-horizon keys (`1d`, `2d`, ...) combining quantile metrics + Top-5/Top-10 curves & CAPM factors."""
         out: Dict[str, Dict[str, Any]] = {}
+        str_keys = ("ranking_mode", "benchmark_ticker", "position_mode")
         risk_keys = (
-            "actual_return", "benchmark_return", "excess_return", "win_rate", "active_days",
-            "total_days", "max_drawdown", "sharpe", "sortino", "portfolio_nav", "benchmark_nav",
+            "actual_return", "annualized_return", "benchmark_return", "universe_return",
+            "excess_return", "excess_return_universe",
+            "alpha", "alpha_annualized", "alpha_daily", "alpha_t_stat",
+            "beta", "beta_active", "r_squared",
+            "win_rate", "active_days", "total_days", "max_drawdown",
+            "sharpe", "benchmark_sharpe", "information_ratio", "sortino", "calmar",
+            "up_capture", "down_capture", "risk_free_rate", "ranking_mode", "benchmark_ticker",
+            "position_mode", "long_k", "short_k", "long_weight", "short_weight", "short_borrow_rate",
+            "long_leg_return", "short_leg_return", "long_win_rate", "short_win_rate",
+            "long_active_days", "short_active_days",
+            "portfolio_nav", "long_leg_nav", "short_leg_nav", "benchmark_nav", "spy_nav", "universe_nav", "drawdown_curve", "curve_dates",
         )
+
+        def _default_for(k: str) -> Any:
+            if k in cls._CURVE_ARRAY_KEYS:
+                return []
+            if k in str_keys:
+                return ""
+            return 0.0
+
         for h_idx, m in enumerate(milestones):
             h_key = f"{m}d"
             i = h_idx + 1
@@ -675,14 +1514,131 @@ class RollingBacktester:
                 "width_50": metrics.get(f"width_50_h{i}"),
                 "coverage_90": metrics.get(f"coverage_90_h{i}"),
                 "width_90": metrics.get(f"width_90_h{i}"),
-                "top5": {k: c5.get(k, [] if k.endswith("_nav") else 0.0) for k in risk_keys},
-                "top10": {k: c10.get(k, [] if k.endswith("_nav") else 0.0) for k in risk_keys},
+                "top5": {k: c5.get(k, _default_for(k)) for k in risk_keys},
+                "top10": {k: c10.get(k, _default_for(k)) for k in risk_keys},
             }
             for k in risk_keys:
-                if not k.endswith("_nav"):
-                    entry[k] = c5.get(k, 0.0)
+                if k not in cls._CURVE_ARRAY_KEYS:
+                    entry[k] = c5.get(k, _default_for(k))
             out[h_key] = entry
         return out
+
+    def _load_or_compute_cached_pass_arrays(
+        self,
+        screener: Any,
+        resolved_id: str,
+        ckpt_mtime: float,
+        is_dual: bool,
+        eval_dates: List[str],
+        window_start: str,
+        window_end: str,
+        milestones: List[int],
+        quantiles: List[float],
+        queries_per_date: int,
+        full_universe: bool,
+        num_passes: int,
+        cohort_fraction: float,
+        top_k: int,
+        force_recompute: bool,
+        job_ctx: Optional[Any] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], List[int], List[float], bool]:
+        """Loads cached raw/multi-pass arrays from disk or runs inference and persists them."""
+        cache_path = self._get_cache_path(
+            run_id=resolved_id,
+            ckpt_mtime=ckpt_mtime,
+            window_start=window_start,
+            window_end=window_end,
+            queries_per_date=queries_per_date,
+            full_universe=full_universe,
+            num_passes=num_passes,
+            cohort_fraction=cohort_fraction,
+            is_dual=is_dual,
+        )
+        loaded_from_cache = False
+        raw_preds: Optional[np.ndarray] = None
+        raw_targets: Optional[np.ndarray] = None
+        sample_dates: Optional[np.ndarray] = None
+        sample_tickers: Optional[np.ndarray] = None
+        hit_rates: Optional[np.ndarray] = None
+        sign_consistency: Optional[np.ndarray] = None
+        short_hit_rates: Optional[np.ndarray] = None
+
+        if not force_recompute and cache_path.exists():
+            try:
+                with np.load(cache_path, allow_pickle=False) as data:
+                    raw_preds = data["preds"]
+                    raw_targets = data["targets"]
+                    sample_dates = data["dates"]
+                    sample_tickers = data["tickers"] if "tickers" in data.files else None
+                    hit_rates = data["hit_rates"] if "hit_rates" in data.files else None
+                    sign_consistency = data["sign_consistency"] if "sign_consistency" in data.files else None
+                    short_hit_rates = data["short_hit_rates"] if "short_hit_rates" in data.files else None
+                    milestones = [int(x) for x in data["milestones"]]
+                    quantiles = [float(x) for x in data["quantiles"]]
+                    loaded_from_cache = True
+                    logger.debug("Loaded cached 63d predictions for %s from %s", resolved_id, cache_path)
+            except Exception as e:
+                logger.debug("Failed loading cache at %s: %s", cache_path, e)
+                loaded_from_cache = False
+
+        if not loaded_from_cache:
+            if job_ctx and hasattr(job_ctx, "update"):
+                job_ctx.update(progress=10, message=f"Running backtest inference for {resolved_id}...")
+            raw_preds, raw_targets, sample_dates, sample_tickers, hit_rates, sign_consistency, short_hit_rates = (
+                self._compute_single_or_multipass_predictions(
+                    screener=screener,
+                    is_dual=is_dual,
+                    eval_dates=eval_dates,
+                    milestones=milestones,
+                    quantiles=quantiles,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    num_passes=num_passes,
+                    cohort_fraction=cohort_fraction,
+                    top_k=top_k,
+                    job_ctx=job_ctx,
+                )
+            )
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            try:
+                save_kwargs: Dict[str, Any] = {
+                    "preds": raw_preds,
+                    "targets": raw_targets,
+                    "dates": np.asarray(sample_dates, dtype=str),
+                    "tickers": np.asarray(
+                        sample_tickers if sample_tickers is not None else [""] * len(sample_dates),
+                        dtype=str,
+                    ),
+                    "milestones": np.array(milestones, dtype=np.int32),
+                    "quantiles": np.array(quantiles, dtype=np.float32),
+                }
+                if hit_rates is not None:
+                    save_kwargs["hit_rates"] = hit_rates
+                if sign_consistency is not None:
+                    save_kwargs["sign_consistency"] = sign_consistency
+                if short_hit_rates is not None:
+                    save_kwargs["short_hit_rates"] = short_hit_rates
+                np.savez_compressed(cache_path, **save_kwargs)
+            except Exception as e:
+                logger.warning("Could not save evaluation cache to %s: %s", cache_path, e)
+
+        assert raw_preds is not None and raw_targets is not None and sample_dates is not None
+        return (
+            raw_preds,
+            raw_targets,
+            sample_dates,
+            sample_tickers,
+            hit_rates,
+            sign_consistency,
+            short_hit_rates,
+            milestones,
+            quantiles,
+            loaded_from_cache,
+        )
 
     def evaluate_single_model(
         self,
@@ -694,13 +1650,40 @@ class RollingBacktester:
         top_k: int = 5,
         force_recompute: bool = False,
         job_ctx: Optional[Any] = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+        compare_single_vs_multipass: bool = False,
+        persist: bool = True,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
-        """Evaluates a single model checkpoint over the latest realized 63 trading days.
+        """Evaluates a single model checkpoint over the latest realized trading window.
 
-        Caches raw predictions and targets in eval_cache_dir. Computes comprehensive
-        quantile metrics and NAV portfolio curves for both top_k=5 and top_k=10.
-        Persists evaluation to db.save_model_evaluation if available.
+        Supports both Single-Screen (1-Pass) and Multi-Pass Randomized Cohort Consensus,
+        Long-Only / Long-Short / Short-Only books with annualized borrow cost,
+        SPY-benchmarked CAPM factor attribution + multi-horizon NAV & Drawdown curves,
+        and persists to SQLite.
         """
+        eff_mode, eff_passes, eff_cf, eff_ranking, eff_rf = self._normalize_backtest_mode(
+            screen_mode=screen_mode,
+            num_passes=num_passes,
+            cohort_fraction=cohort_fraction,
+            ranking_mode=ranking_mode,
+            risk_free_rate=risk_free_rate,
+        )
+        eff_long_k, eff_short_k, position_mode, long_w, short_w, eff_borrow = normalize_book_sizing(
+            long_k=long_k,
+            short_k=short_k,
+            top_k=top_k,
+            short_borrow_rate=short_borrow_rate,
+        )
+        eff_top_k_hits = max(eff_long_k, eff_short_k, int(top_k or 5))
+
         screener, ckpt_path, resolved_id = self.inference_engine.resolve_screener_and_run_id(run_id)
         hp = screener.hp
         milestones = [int(m) for m in (hp.get("milestones") or [1, 2])]
@@ -719,120 +1702,262 @@ class RollingBacktester:
         cutoff_date = hp.get("val_end") or hp.get("train_end") or "2026-05-31"
         is_strictly_oos = bool(window_start > cutoff_date)
 
-        cache_path = self._get_cache_path(
-            run_id=resolved_id,
+        (
+            raw_preds,
+            raw_targets,
+            sample_dates,
+            sample_tickers,
+            hit_rates,
+            sign_consistency,
+            short_hit_rates,
+            milestones,
+            quantiles,
+            loaded_from_cache,
+        ) = self._load_or_compute_cached_pass_arrays(
+            screener=screener,
+            resolved_id=resolved_id,
             ckpt_mtime=ckpt_mtime,
+            is_dual=is_dual,
+            eval_dates=eval_dates,
             window_start=window_start,
             window_end=window_end,
+            milestones=milestones,
+            quantiles=quantiles,
             queries_per_date=queries_per_date,
             full_universe=full_universe,
+            num_passes=eff_passes,
+            cohort_fraction=eff_cf,
+            top_k=eff_top_k_hits,
+            force_recompute=force_recompute,
+            job_ctx=job_ctx,
         )
 
-        loaded_from_cache = False
-        raw_preds: Optional[np.ndarray] = None
-        raw_targets: Optional[np.ndarray] = None
-        sample_dates: Optional[np.ndarray] = None
-        sample_tickers: Optional[np.ndarray] = None
+        trad_preds, trad_targets, trad_dates, _, trad_hits, trad_signs, trad_short_hits = self._filter_tradable_equities(
+            raw_preds, raw_targets, sample_dates, sample_tickers, hit_rates, sign_consistency, short_hit_rates
+        )
+        spy_fwd = self.get_spy_forward_returns(milestones)
 
-        if not force_recompute and cache_path.exists():
-            try:
-                with np.load(cache_path, allow_pickle=False) as data:
-                    raw_preds = data["preds"]
-                    raw_targets = data["targets"]
-                    sample_dates = data["dates"]
-                    sample_tickers = data["tickers"] if "tickers" in data.files else None
-                    milestones = [int(x) for x in data["milestones"]]
-                    quantiles = [float(x) for x in data["quantiles"]]
-                    loaded_from_cache = True
-                    logger.debug("Loaded cached 63d predictions for %s from %s", resolved_id, cache_path)
-            except Exception as e:
-                logger.debug("Failed loading cache at %s: %s", cache_path, e)
-                loaded_from_cache = False
-
-        if not loaded_from_cache:
-            if job_ctx and hasattr(job_ctx, "update"):
-                job_ctx.update(progress=10, message=f"Loading data store for {resolved_id}...")
-
-            if is_dual:
-                raw_preds, raw_targets, sample_dates, sample_tickers = self._compute_raw_predictions_dual(
-                    screener=screener,
-                    eval_dates=eval_dates,
-                    milestones=milestones,
-                    queries_per_date=queries_per_date,
-                    full_universe=full_universe,
-                    device=screener.device,
-                    job_ctx=job_ctx,
-                )
-            else:
-                store = self.get_or_build_shared_universe_store(force_rebuild=False, job_ctx=job_ctx)
-                if store is None:
-                    raise RuntimeError("Failed to build UniverseDataStore for rolling backtester.")
-                raw_preds, raw_targets, sample_dates, sample_tickers = self._compute_raw_predictions_1d(
-                    screener=screener,
-                    store=store,
-                    eval_dates=eval_dates,
-                    milestones=milestones,
-                    queries_per_date=queries_per_date,
-                    full_universe=full_universe,
-                    device=screener.device,
-                    job_ctx=job_ctx,
-                )
-
-            # Persist to disk cache
-            try:
-                np.savez_compressed(
-                    cache_path,
-                    preds=raw_preds,
-                    targets=raw_targets,
-                    dates=np.asarray(sample_dates, dtype=str),
-                    tickers=np.asarray(sample_tickers if sample_tickers is not None else [""] * len(sample_dates), dtype=str),
-                    milestones=np.array(milestones, dtype=np.int32),
-                    quantiles=np.array(quantiles, dtype=np.float32),
-                )
-            except Exception as e:
-                logger.warning("Could not save evaluation cache to %s: %s", cache_path, e)
-
-        # Compute comprehensive metrics for top_k = 5 and top_k = 10
+        # Compute comprehensive metrics for configured book (primary) and expanded Top-10 reference
         metrics_top5 = compute_quantile_metrics(
-            y_pred=raw_preds,
-            y_true=raw_targets,
+            y_pred=trad_preds,
+            y_true=trad_targets,
             quantiles=quantiles,
             milestones=milestones,
-            dates=sample_dates,
-            backtest_top_k=5,
+            dates=trad_dates,
+            backtest_top_k=max(1, eff_long_k if eff_long_k > 0 else eff_short_k),
         ) if compute_quantile_metrics is not None else {}
 
         curves_top5 = compute_portfolio_curve_and_risk(
-            y_pred=raw_preds,
-            y_true=raw_targets,
-            dates=sample_dates,
+            y_pred=trad_preds,
+            y_true=trad_targets,
+            dates=trad_dates,
             quantiles=quantiles,
             milestones=milestones,
-            top_k=5,
+            top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+            spy_forward_returns=spy_fwd,
+            risk_free_rate=eff_rf,
+            ranking_mode=eff_ranking,
+            hit_rates=trad_hits,
+            sign_consistency=trad_signs,
+            long_k=eff_long_k,
+            short_k=eff_short_k,
+            short_borrow_rate=eff_borrow,
+            short_hit_rates=trad_short_hits,
         )
 
         metrics_top10 = compute_quantile_metrics(
-            y_pred=raw_preds,
-            y_true=raw_targets,
+            y_pred=trad_preds,
+            y_true=trad_targets,
             quantiles=quantiles,
             milestones=milestones,
-            dates=sample_dates,
+            dates=trad_dates,
             backtest_top_k=10,
         ) if compute_quantile_metrics is not None else {}
 
         curves_top10 = compute_portfolio_curve_and_risk(
-            y_pred=raw_preds,
-            y_true=raw_targets,
-            dates=sample_dates,
+            y_pred=trad_preds,
+            y_true=trad_targets,
+            dates=trad_dates,
             quantiles=quantiles,
             milestones=milestones,
             top_k=10,
+            spy_forward_returns=spy_fwd,
+            risk_free_rate=eff_rf,
+            ranking_mode=eff_ranking,
+            hit_rates=trad_hits,
+            sign_consistency=trad_signs,
+            long_k=10 if eff_long_k > 0 else 0,
+            short_k=10 if eff_short_k > 0 else 0,
+            short_borrow_rate=eff_borrow,
+            short_hit_rates=trad_short_hits,
         )
 
         per_horizon = self._format_per_horizon(metrics_top5, curves_top5, curves_top10, milestones)
-
         primary_h = "2d" if 2 in milestones else f"{milestones[0]}d"
         primary_curve = curves_top5.get(primary_h, {})
+        equity_curves = self._build_v2_equity_curves(primary_h, curves_top5, curves_top10)
+
+        if compare_long_short and eff_short_k > 0:
+            lo_k = eff_long_k if eff_long_k > 0 else eff_short_k
+            lo_curves = compute_portfolio_curve_and_risk(
+                y_pred=trad_preds,
+                y_true=trad_targets,
+                dates=trad_dates,
+                quantiles=quantiles,
+                milestones=milestones,
+                top_k=lo_k,
+                spy_forward_returns=spy_fwd,
+                risk_free_rate=eff_rf,
+                ranking_mode=eff_ranking,
+                hit_rates=trad_hits,
+                sign_consistency=trad_signs,
+                long_k=lo_k,
+                short_k=0,
+                short_borrow_rate=0.0,
+            )
+            lo_prim = lo_curves.get(primary_h, {})
+            equity_curves["long_only_baseline"] = {
+                "label": f"Long-Only (Top {lo_k})",
+                "portfolio_nav": lo_prim.get("portfolio_nav", []),
+                "dates": lo_prim.get("curve_dates") or lo_prim.get("dates", []),
+                "actual_return": lo_prim.get("actual_return", 0.0),
+                "alpha": lo_prim.get("alpha", 0.0),
+                "alpha_annualized": lo_prim.get("alpha_annualized", 0.0),
+                "beta": lo_prim.get("beta", 0.0),
+                "sharpe": lo_prim.get("sharpe", 0.0),
+                "max_drawdown": lo_prim.get("max_drawdown", 0.0),
+            }
+            for h_key in equity_curves["per_horizon"].keys():
+                lo_h = lo_curves.get(h_key, {})
+                equity_curves["per_horizon"][h_key]["top5"]["long_only_nav"] = lo_h.get("portfolio_nav", [])
+
+        mode_comparison: Optional[Dict[str, Any]] = None
+        if compare_single_vs_multipass:
+            if eff_mode == "single":
+                alt_passes = max(6, int(num_passes) if int(num_passes) > 1 else 6)
+                alt_cf = eff_cf if eff_cf < 0.999 else 0.50
+                alt_ranking = eff_ranking
+                single_c5, single_c10 = curves_top5, curves_top10
+                (
+                    alt_p, alt_t, alt_d, alt_k, alt_hits, alt_signs, alt_short_hits, _, _, _
+                ) = self._load_or_compute_cached_pass_arrays(
+                    screener=screener,
+                    resolved_id=resolved_id,
+                    ckpt_mtime=ckpt_mtime,
+                    is_dual=is_dual,
+                    eval_dates=eval_dates,
+                    window_start=window_start,
+                    window_end=window_end,
+                    milestones=milestones,
+                    quantiles=quantiles,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    num_passes=alt_passes,
+                    cohort_fraction=alt_cf,
+                    top_k=eff_top_k_hits,
+                    force_recompute=force_recompute,
+                    job_ctx=job_ctx,
+                )
+                ap, at, ad, _, ah, asg, ash = self._filter_tradable_equities(alt_p, alt_t, alt_d, alt_k, alt_hits, alt_signs, alt_short_hits)
+                multi_c5 = compute_portfolio_curve_and_risk(
+                    y_pred=ap, y_true=at, dates=ad, quantiles=quantiles, milestones=milestones,
+                    top_k=max(1, eff_long_k if eff_long_k > 0 else 5), spy_forward_returns=spy_fwd, risk_free_rate=eff_rf,
+                    ranking_mode=alt_ranking, hit_rates=ah, sign_consistency=asg,
+                    long_k=eff_long_k, short_k=eff_short_k, short_borrow_rate=eff_borrow, short_hit_rates=ash,
+                )
+                multi_c10 = compute_portfolio_curve_and_risk(
+                    y_pred=ap, y_true=at, dates=ad, quantiles=quantiles, milestones=milestones,
+                    top_k=10, spy_forward_returns=spy_fwd, risk_free_rate=eff_rf,
+                    ranking_mode=alt_ranking, hit_rates=ah, sign_consistency=asg,
+                    long_k=10 if eff_long_k > 0 else 0, short_k=10 if eff_short_k > 0 else 0,
+                    short_borrow_rate=eff_borrow, short_hit_rates=ash,
+                )
+                mp_meta = {"num_passes": alt_passes, "cohort_fraction": alt_cf, "ranking_mode": alt_ranking}
+                ss_meta = {"num_passes": 1, "cohort_fraction": eff_cf, "ranking_mode": eff_ranking}
+            else:
+                ss_ranking = "q50" if eff_ranking in ("conviction", "consensus") else eff_ranking
+                multi_c5, multi_c10 = curves_top5, curves_top10
+                (
+                    alt_p, alt_t, alt_d, alt_k, alt_hits, alt_signs, alt_short_hits, _, _, _
+                ) = self._load_or_compute_cached_pass_arrays(
+                    screener=screener,
+                    resolved_id=resolved_id,
+                    ckpt_mtime=ckpt_mtime,
+                    is_dual=is_dual,
+                    eval_dates=eval_dates,
+                    window_start=window_start,
+                    window_end=window_end,
+                    milestones=milestones,
+                    quantiles=quantiles,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    num_passes=1,
+                    cohort_fraction=1.0,
+                    top_k=eff_top_k_hits,
+                    force_recompute=force_recompute,
+                    job_ctx=job_ctx,
+                )
+                ap, at, ad, _, ah, asg, ash = self._filter_tradable_equities(alt_p, alt_t, alt_d, alt_k, alt_hits, alt_signs, alt_short_hits)
+                single_c5 = compute_portfolio_curve_and_risk(
+                    y_pred=ap, y_true=at, dates=ad, quantiles=quantiles, milestones=milestones,
+                    top_k=max(1, eff_long_k if eff_long_k > 0 else 5), spy_forward_returns=spy_fwd, risk_free_rate=eff_rf,
+                    ranking_mode=ss_ranking, hit_rates=ah, sign_consistency=asg,
+                    long_k=eff_long_k, short_k=eff_short_k, short_borrow_rate=eff_borrow, short_hit_rates=ash,
+                )
+                single_c10 = compute_portfolio_curve_and_risk(
+                    y_pred=ap, y_true=at, dates=ad, quantiles=quantiles, milestones=milestones,
+                    top_k=10, spy_forward_returns=spy_fwd, risk_free_rate=eff_rf,
+                    ranking_mode=ss_ranking, hit_rates=ah, sign_consistency=asg,
+                    long_k=10 if eff_long_k > 0 else 0, short_k=10 if eff_short_k > 0 else 0,
+                    short_borrow_rate=eff_borrow, short_hit_rates=ash,
+                )
+                mp_meta = {"num_passes": eff_passes, "cohort_fraction": eff_cf, "ranking_mode": eff_ranking}
+                ss_meta = {"num_passes": 1, "cohort_fraction": 1.0, "ranking_mode": ss_ranking}
+
+            s_prim = single_c5.get(primary_h, {})
+            m_prim = multi_c5.get(primary_h, {})
+            equity_curves["single_screen_blend"] = {
+                "label": "Single Screen (1-Pass)",
+                "portfolio_nav": s_prim.get("portfolio_nav", []),
+                "dates": s_prim.get("curve_dates") or s_prim.get("dates", []),
+                "actual_return": s_prim.get("actual_return", 0.0),
+                "alpha": s_prim.get("alpha", 0.0),
+                "alpha_annualized": s_prim.get("alpha_annualized", 0.0),
+                "beta": s_prim.get("beta", 0.0),
+                "sharpe": s_prim.get("sharpe", 0.0),
+                "max_drawdown": s_prim.get("max_drawdown", 0.0),
+                **ss_meta,
+            }
+            equity_curves["multi_pass_blend"] = {
+                "label": f"Multi-Pass ({mp_meta['num_passes']}x Consensus)",
+                "portfolio_nav": m_prim.get("portfolio_nav", []),
+                "dates": m_prim.get("curve_dates") or m_prim.get("dates", []),
+                "actual_return": m_prim.get("actual_return", 0.0),
+                "alpha": m_prim.get("alpha", 0.0),
+                "alpha_annualized": m_prim.get("alpha_annualized", 0.0),
+                "beta": m_prim.get("beta", 0.0),
+                "sharpe": m_prim.get("sharpe", 0.0),
+                "max_drawdown": m_prim.get("max_drawdown", 0.0),
+                **mp_meta,
+            }
+            for h_key in equity_curves["per_horizon"].keys():
+                s5_h, m5_h = single_c5.get(h_key, {}), multi_c5.get(h_key, {})
+                s10_h, m10_h = single_c10.get(h_key, {}), multi_c10.get(h_key, {})
+                equity_curves["per_horizon"][h_key]["top5"]["single_screen_nav"] = s5_h.get("portfolio_nav", [])
+                equity_curves["per_horizon"][h_key]["top5"]["multi_pass_nav"] = m5_h.get("portfolio_nav", [])
+                equity_curves["per_horizon"][h_key]["top10"]["single_screen_nav"] = s10_h.get("portfolio_nav", [])
+                equity_curves["per_horizon"][h_key]["top10"]["multi_pass_nav"] = m10_h.get("portfolio_nav", [])
+
+            mode_comparison = {
+                "horizon": primary_h,
+                "single_screen": equity_curves["single_screen_blend"],
+                "multi_pass": equity_curves["multi_pass_blend"],
+                "delta_return": round(float(m_prim.get("actual_return", 0.0)) - float(s_prim.get("actual_return", 0.0)), 6),
+                "delta_alpha": round(float(m_prim.get("alpha", 0.0)) - float(s_prim.get("alpha", 0.0)), 6),
+                "delta_alpha_annualized": round(float(m_prim.get("alpha_annualized", 0.0)) - float(s_prim.get("alpha_annualized", 0.0)), 6),
+                "delta_sharpe": round(float(m_prim.get("sharpe", 0.0)) - float(s_prim.get("sharpe", 0.0)), 4),
+                "delta_max_drawdown": round(float(m_prim.get("max_drawdown", 0.0)) - float(s_prim.get("max_drawdown", 0.0)), 6),
+            }
 
         eval_result: Dict[str, Any] = {
             "run_id": resolved_id,
@@ -845,27 +1970,53 @@ class RollingBacktester:
             "full_universe": full_universe,
             "is_strictly_oos": is_strictly_oos,
             "loaded_from_cache": loaded_from_cache,
+            "screen_mode": eff_mode,
+            "num_passes": eff_passes,
+            "cohort_fraction": eff_cf,
+            "ranking_mode": eff_ranking,
+            "risk_free_rate": eff_rf,
+            "position_mode": position_mode,
+            "long_k": eff_long_k,
+            "short_k": eff_short_k,
+            "long_weight": round(long_w, 4),
+            "short_weight": round(short_w, 4),
+            "short_borrow_rate": eff_borrow,
+            "eval_source": "rolling_backtest",
             "milestones": milestones,
             "quantiles": quantiles,
             "metrics_top5": metrics_top5,
             "metrics_top10": metrics_top10,
             "per_horizon": per_horizon,
             "primary_horizon": primary_h,
-            "equity_curves": {
-                "dates": primary_curve.get("dates", []),
-                "curve_dates": primary_curve.get("curve_dates", []),
-                "portfolio_nav": primary_curve.get("portfolio_nav", []),
-                "benchmark_nav": primary_curve.get("benchmark_nav", []),
-                "horizon": primary_h,
-            },
+            "alpha": primary_curve.get("alpha", 0.0),
+            "alpha_annualized": primary_curve.get("alpha_annualized", 0.0),
+            "alpha_t_stat": primary_curve.get("alpha_t_stat", 0.0),
+            "beta": primary_curve.get("beta", 0.0),
+            "beta_active": primary_curve.get("beta_active", 0.0),
+            "r_squared": primary_curve.get("r_squared", 0.0),
+            "sharpe": primary_curve.get("sharpe", 0.0),
+            "benchmark_sharpe": primary_curve.get("benchmark_sharpe", 0.0),
+            "information_ratio": primary_curve.get("information_ratio", 0.0),
+            "sortino": primary_curve.get("sortino", 0.0),
+            "calmar": primary_curve.get("calmar", 0.0),
+            "actual_return": primary_curve.get("actual_return", 0.0),
+            "benchmark_return": primary_curve.get("benchmark_return", 0.0),
+            "excess_return": primary_curve.get("excess_return", 0.0),
+            "max_drawdown": primary_curve.get("max_drawdown", 0.0),
+            "mode_comparison": mode_comparison,
+            "equity_curves": equity_curves,
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
             "_raw_preds": raw_preds,
             "_raw_targets": raw_targets,
             "_dates": sample_dates,
             "_tickers": sample_tickers,
+            "_hit_rates": hit_rates,
+            "_short_hit_rates": short_hit_rates,
+            "_sign_consistency": sign_consistency,
         }
 
-        self._persist_single_evaluation(db, eval_result, top_k)
+        if persist:
+            self._persist_single_evaluation(db, eval_result, top_k)
 
         return eval_result
 
@@ -983,8 +2134,35 @@ class RollingBacktester:
         force_recompute: bool = False,
         job_ctx: Optional[Any] = None,
         precomputed_evals: Optional[Dict[str, Dict[str, Any]]] = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+        compare_single_vs_multipass: bool = False,
+        _is_comparison_subrun: bool = False,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
         """Loads cached 63d predictions for members, aligns samples, optimizes weights, and evaluates."""
+        eff_mode, eff_passes, eff_cf, eff_ranking, eff_rf = self._normalize_backtest_mode(
+            screen_mode=screen_mode,
+            num_passes=num_passes,
+            cohort_fraction=cohort_fraction,
+            ranking_mode=ranking_mode,
+            risk_free_rate=risk_free_rate,
+        )
+        eff_long_k, eff_short_k, position_mode, long_w, short_w, eff_borrow = normalize_book_sizing(
+            long_k=long_k,
+            short_k=short_k,
+            top_k=top_k,
+            short_borrow_rate=short_borrow_rate,
+        )
+
+        orig_member_ids = list(member_run_ids)
+        orig_manual_weights = manual_weights
         member_run_ids, manual_weights = self._expand_member_run_ids(
             db=db, member_run_ids=member_run_ids, manual_weights=manual_weights
         )
@@ -997,8 +2175,13 @@ class RollingBacktester:
             if job_ctx and hasattr(job_ctx, "update"):
                 pct = int((i / M) * 40)
                 job_ctx.update(progress=pct, message=f"Evaluating constituent {i+1}/{M} ({r_id})...")
-            if precomputed_evals is not None and r_id in precomputed_evals:
-                ev = precomputed_evals[r_id]
+            cached_ev = precomputed_evals.get(r_id) if precomputed_evals is not None else None
+            if (
+                cached_ev is not None
+                and int(cached_ev.get("num_passes", 1)) == eff_passes
+                and abs(float(cached_ev.get("cohort_fraction", 1.0)) - eff_cf) < 1e-3
+            ):
+                ev = cached_ev
             else:
                 ev = self.evaluate_single_model(
                     db=db,
@@ -1009,13 +2192,26 @@ class RollingBacktester:
                     top_k=top_k,
                     force_recompute=force_recompute,
                     job_ctx=job_ctx,
+                    screen_mode=eff_mode,
+                    num_passes=eff_passes,
+                    cohort_fraction=eff_cf,
+                    ranking_mode=eff_ranking,
+                    risk_free_rate=eff_rf,
+                    compare_single_vs_multipass=False,
+                    persist=not _is_comparison_subrun,
+                    long_k=eff_long_k,
+                    short_k=eff_short_k,
+                    short_borrow_rate=eff_borrow,
+                    compare_long_short=False,
                 )
             member_evals.append(ev)
 
         # Extract predictions, targets, dates, milestones
         p_raw_list = [ev["_raw_preds"] for ev in member_evals]
         t_raw_list = [ev["_raw_targets"] for ev in member_evals]
-        d_raw_list = [ev["_dates"] for ev in member_evals]
+        hit_raw_list = [ev.get("_hit_rates") for ev in member_evals]
+        short_hit_raw_list = [ev.get("_short_hit_rates") for ev in member_evals]
+        sign_raw_list = [ev.get("_sign_consistency") for ev in member_evals]
         member_ms = [ev["milestones"] for ev in member_evals]
         quantiles = member_evals[0]["quantiles"]
 
@@ -1025,14 +2221,12 @@ class RollingBacktester:
             all_ms.update(ms)
         target_milestones = sorted(all_ms)
 
-        # Align on common (date, ticker) pairs across members (ticker-level alignment so that every
-        # member scores exactly the same stock on the same date, regardless of sampling differences)
+        # Align on common (date, ticker) pairs across members
         key_maps: List[Dict[Tuple[str, str], int]] = []
         for ev in member_evals:
             d_arr = ev["_dates"]
             k_arr = ev.get("_tickers")
             if k_arr is None or len(k_arr) != len(d_arr) or (len(k_arr) and str(k_arr[0]) == ""):
-                # Legacy cache without tickers: fall back to per-date slot index
                 counters: Dict[str, int] = {}
                 k_arr = []
                 for d in d_arr:
@@ -1048,11 +2242,34 @@ class RollingBacktester:
         if not common_sorted:
             raise RuntimeError("No overlapping (date, ticker) samples found across ensemble members.")
 
+        # Filter out macro context-only / index tickers from common_sorted
+        filtered_common = [
+            (ds, sym)
+            for (ds, sym) in common_sorted
+            if sym.startswith("slot")
+            or sym.startswith("id")
+            or not self._is_context_only_symbol(sym)
+        ]
+        if filtered_common:
+            common_sorted = filtered_common
+
         idx_per_member = [np.array([km[k] for k in common_sorted], dtype=np.int64) for km in key_maps]
         aligned_p = [p_raw_list[i][idx_per_member[i]] for i in range(M)]
+        aligned_hits = [
+            hit_raw_list[i][idx_per_member[i]] if hit_raw_list[i] is not None else None
+            for i in range(M)
+        ]
+        aligned_short_hits = [
+            short_hit_raw_list[i][idx_per_member[i]] if short_hit_raw_list[i] is not None else None
+            for i in range(M)
+        ]
+        aligned_signs = [
+            sign_raw_list[i][idx_per_member[i]] if sign_raw_list[i] is not None else None
+            for i in range(M)
+        ]
         aligned_dates = np.array([k[0] for k in common_sorted], dtype=object)
 
-        # Targets on the superset milestone grid: take from the first member that covers each milestone
+        # Targets on the superset milestone grid
         aligned_targets = np.full((len(common_sorted), len(target_milestones)), np.nan, dtype=np.float32)
         for j, m in enumerate(target_milestones):
             for i in range(M):
@@ -1062,6 +2279,9 @@ class RollingBacktester:
         valid_rows = ~np.isnan(aligned_targets).any(axis=1)
         if not valid_rows.all():
             aligned_p = [p[valid_rows] for p in aligned_p]
+            aligned_hits = [h[valid_rows] if h is not None else None for h in aligned_hits]
+            aligned_short_hits = [h[valid_rows] if h is not None else None for h in aligned_short_hits]
+            aligned_signs = [s[valid_rows] if s is not None else None for s in aligned_signs]
             aligned_targets = aligned_targets[valid_rows]
             aligned_dates = aligned_dates[valid_rows]
         if len(aligned_dates) == 0:
@@ -1089,15 +2309,18 @@ class RollingBacktester:
             milestones=target_milestones,
             mode=optimizer_mode,
             manual_weights=norm_manual_weights,
-            top_k=top_k,
+            top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
             member_milestones=member_ms,
+            long_k=eff_long_k,
+            short_k=eff_short_k,
+            short_borrow_rate=eff_borrow,
         )
 
         weights = opt_result["weights"]
         equal_weights = opt_result["equal_weights"]
 
         # Blend with optimized weights
-        blended_opt, med_std_opt = blend_aligned_quantiles(
+        blended_opt, _ = blend_aligned_quantiles(
             member_preds=aligned_p,
             weights=weights,
             member_milestones=member_ms,
@@ -1105,12 +2328,44 @@ class RollingBacktester:
         )
 
         # Blend with equal weights
-        blended_eq, med_std_eq = blend_aligned_quantiles(
+        blended_eq, _ = blend_aligned_quantiles(
             member_preds=aligned_p,
             weights=equal_weights,
             member_milestones=member_ms,
             target_milestones=target_milestones,
         )
+
+        def _blend_consensus_matrix(
+            mats: List[Optional[np.ndarray]], w_vec: List[float]
+        ) -> Optional[np.ndarray]:
+            if not any(m_arr is not None for m_arr in mats):
+                return None
+            N_s = len(aligned_dates)
+            H_t = len(target_milestones)
+            out_m = np.zeros((N_s, H_t), dtype=np.float64)
+            w_sum = np.zeros(H_t, dtype=np.float64)
+            for m_i in range(M):
+                arr = mats[m_i]
+                if arr is None:
+                    continue
+                for h_j, m_val in enumerate(target_milestones):
+                    if m_val in member_ms[m_i]:
+                        src_col = member_ms[m_i].index(m_val)
+                        out_m[:, h_j] += float(w_vec[m_i]) * arr[:, src_col].astype(np.float64)
+                        w_sum[h_j] += float(w_vec[m_i])
+            for h_j in range(H_t):
+                if w_sum[h_j] > 0:
+                    out_m[:, h_j] /= w_sum[h_j]
+            return out_m.astype(np.float32)
+
+        blended_hits_opt = _blend_consensus_matrix(aligned_hits, weights)
+        blended_short_hits_opt = _blend_consensus_matrix(aligned_short_hits, weights)
+        blended_signs_opt = _blend_consensus_matrix(aligned_signs, weights)
+        blended_hits_eq = _blend_consensus_matrix(aligned_hits, equal_weights)
+        blended_short_hits_eq = _blend_consensus_matrix(aligned_short_hits, equal_weights)
+        blended_signs_eq = _blend_consensus_matrix(aligned_signs, equal_weights)
+
+        spy_fwd = self.get_spy_forward_returns(target_milestones)
 
         # Evaluate ensemble metrics
         ens_metrics_top5 = compute_quantile_metrics(
@@ -1119,7 +2374,7 @@ class RollingBacktester:
             quantiles=quantiles,
             milestones=target_milestones,
             dates=aligned_dates,
-            backtest_top_k=5,
+            backtest_top_k=max(1, eff_long_k if eff_long_k > 0 else eff_short_k),
         ) if compute_quantile_metrics is not None else {}
 
         ens_curves_top5 = compute_portfolio_curve_and_risk(
@@ -1128,7 +2383,16 @@ class RollingBacktester:
             dates=aligned_dates,
             quantiles=quantiles,
             milestones=target_milestones,
-            top_k=5,
+            top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+            spy_forward_returns=spy_fwd,
+            risk_free_rate=eff_rf,
+            ranking_mode=eff_ranking,
+            hit_rates=blended_hits_opt,
+            sign_consistency=blended_signs_opt,
+            long_k=eff_long_k,
+            short_k=eff_short_k,
+            short_borrow_rate=eff_borrow,
+            short_hit_rates=blended_short_hits_opt,
         )
 
         ens_metrics_top10 = compute_quantile_metrics(
@@ -1147,6 +2411,15 @@ class RollingBacktester:
             quantiles=quantiles,
             milestones=target_milestones,
             top_k=10,
+            spy_forward_returns=spy_fwd,
+            risk_free_rate=eff_rf,
+            ranking_mode=eff_ranking,
+            hit_rates=blended_hits_opt,
+            sign_consistency=blended_signs_opt,
+            long_k=10 if eff_long_k > 0 else 0,
+            short_k=10 if eff_short_k > 0 else 0,
+            short_borrow_rate=eff_borrow,
+            short_hit_rates=blended_short_hits_opt,
         )
 
         eq_metrics_top5 = compute_quantile_metrics(
@@ -1155,7 +2428,7 @@ class RollingBacktester:
             quantiles=quantiles,
             milestones=target_milestones,
             dates=aligned_dates,
-            backtest_top_k=5,
+            backtest_top_k=max(1, eff_long_k if eff_long_k > 0 else eff_short_k),
         ) if compute_quantile_metrics is not None else {}
 
         eq_curves_top5 = compute_portfolio_curve_and_risk(
@@ -1164,7 +2437,16 @@ class RollingBacktester:
             dates=aligned_dates,
             quantiles=quantiles,
             milestones=target_milestones,
-            top_k=5,
+            top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+            spy_forward_returns=spy_fwd,
+            risk_free_rate=eff_rf,
+            ranking_mode=eff_ranking,
+            hit_rates=blended_hits_eq,
+            sign_consistency=blended_signs_eq,
+            long_k=eff_long_k,
+            short_k=eff_short_k,
+            short_borrow_rate=eff_borrow,
+            short_hit_rates=blended_short_hits_eq,
         )
 
         ens_per_horizon = self._format_per_horizon(ens_metrics_top5, ens_curves_top5, ens_curves_top10, target_milestones)
@@ -1177,6 +2459,7 @@ class RollingBacktester:
         member_curves: Dict[str, Any] = {}
         member_common_ic: List[float] = []
         member_primary_alpha: List[float] = []
+        member_primary_capm_alpha: List[float] = []
         for i, ev in enumerate(member_evals):
             cols = [t_index[m] for m in member_ms[i]]
             m_targets = aligned_targets[:, cols]
@@ -1186,14 +2469,20 @@ class RollingBacktester:
             ) if compute_quantile_metrics is not None else {}
             m_curves = compute_portfolio_curve_and_risk(
                 y_pred=aligned_p[i], y_true=m_targets, dates=aligned_dates,
-                quantiles=quantiles, milestones=member_ms[i], top_k=5,
+                quantiles=quantiles, milestones=member_ms[i], top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+                spy_forward_returns=spy_fwd, risk_free_rate=eff_rf,
+                ranking_mode=eff_ranking, hit_rates=aligned_hits[i], sign_consistency=aligned_signs[i],
+                long_k=eff_long_k, short_k=eff_short_k, short_borrow_rate=eff_borrow,
+                short_hit_rates=aligned_short_hits[i],
             )
             ic_common = float(np.mean([m_met.get(f"ic_h{member_ms[i].index(m) + 1}", 0.0) for m in common_ms]))
-            alpha_primary = float(m_curves.get(primary_h, {}).get("excess_return", 0.0))
+            m_prim = m_curves.get(primary_h, {})
+            alpha_primary = float(m_prim.get("excess_return", 0.0))
+            capm_alpha_primary = float(m_prim.get("alpha", 0.0))
             member_common_ic.append(ic_common)
             member_primary_alpha.append(alpha_primary)
+            member_primary_capm_alpha.append(capm_alpha_primary)
             res_tag = "dual_1d_1h" if 0 in member_ms[i] else "1d"
-            m_prim = m_curves.get(primary_h, {})
             constituents.append({
                 "run_id": ev["run_id"],
                 "weight": weights[i],
@@ -1204,10 +2493,16 @@ class RollingBacktester:
                 "ic_median": float(m_met.get("ic_median", 0.0)),
                 "ic_common_horizons": ic_common,
                 "actual_return": float(m_prim.get("actual_return", 0.0)),
+                "benchmark_return": float(m_prim.get("benchmark_return", 0.0)),
                 "excess_return": alpha_primary,
                 "excess_return_primary": alpha_primary,
+                "alpha": capm_alpha_primary,
+                "alpha_annualized": float(m_prim.get("alpha_annualized", 0.0)),
+                "beta": float(m_prim.get("beta", 0.0)),
                 "sharpe": float(m_prim.get("sharpe", 0.0)),
                 "sharpe_primary": float(m_prim.get("sharpe", 0.0)),
+                "information_ratio": float(m_prim.get("information_ratio", 0.0)),
+                "sortino": float(m_prim.get("sortino", 0.0)),
                 "max_drawdown": float(m_prim.get("max_drawdown", 0.0)),
                 "own_window_ic_median": float(ev["metrics_top5"].get("ic_median", 0.0)),
             })
@@ -1220,44 +2515,207 @@ class RollingBacktester:
                 "dates": m_curve_obj.get("curve_dates") or m_curve_obj.get("dates", []),
                 "horizon": mh,
                 "weight": weights[i],
+                "actual_return": m_curve_obj.get("actual_return", 0.0),
+                "alpha": m_curve_obj.get("alpha", 0.0),
+                "alpha_annualized": m_curve_obj.get("alpha_annualized", 0.0),
+                "beta": m_curve_obj.get("beta", 0.0),
+                "sharpe": m_curve_obj.get("sharpe", 0.0),
             }
 
         ens_ic_common = float(np.mean([ens_metrics_top5.get(f"ic_h{t_index[m] + 1}", 0.0) for m in common_ms]))
         ic_lift_vs_best_single = round(ens_ic_common - max(member_common_ic), 5)
         ens_alpha = float(ens_curves_top5.get(primary_h, {}).get("excess_return", 0.0))
         alpha_lift_vs_best_single = round(ens_alpha - max(member_primary_alpha), 5)
+        ens_capm_alpha = float(ens_curves_top5.get(primary_h, {}).get("alpha", 0.0))
+        capm_alpha_lift_vs_best_single = round(ens_capm_alpha - max(member_primary_capm_alpha), 5)
 
         primary_ens_curve = ens_curves_top5.get(primary_h, {})
         primary_eq_curve = eq_curves_top5.get(primary_h, {})
         curve_dates = primary_ens_curve.get("curve_dates") or primary_ens_curve.get("dates", [])
 
-        equity_curves = {
-            "dates": curve_dates,
-            "curve_dates": curve_dates,
+        equity_curves = self._build_v2_equity_curves(primary_h, ens_curves_top5, ens_curves_top10)
+        equity_curves.update({
             "ensemble_nav": primary_ens_curve.get("portfolio_nav", []),
             "equal_nav": primary_eq_curve.get("portfolio_nav", []),
-            "benchmark_nav": primary_ens_curve.get("benchmark_nav", []),
             "ensemble_blend": {
                 "portfolio_nav": primary_ens_curve.get("portfolio_nav", []),
                 "benchmark_nav": primary_ens_curve.get("benchmark_nav", []),
+                "spy_nav": primary_ens_curve.get("spy_nav", []),
+                "universe_nav": primary_ens_curve.get("universe_nav", []),
+                "drawdown_curve": primary_ens_curve.get("drawdown_curve", []),
                 "dates": curve_dates,
                 "actual_return": primary_ens_curve.get("actual_return", 0.0),
+                "benchmark_return": primary_ens_curve.get("benchmark_return", 0.0),
                 "excess_return": primary_ens_curve.get("excess_return", 0.0),
+                "alpha": primary_ens_curve.get("alpha", 0.0),
+                "alpha_annualized": primary_ens_curve.get("alpha_annualized", 0.0),
+                "beta": primary_ens_curve.get("beta", 0.0),
                 "sharpe": primary_ens_curve.get("sharpe", 0.0),
+                "information_ratio": primary_ens_curve.get("information_ratio", 0.0),
                 "max_drawdown": primary_ens_curve.get("max_drawdown", 0.0),
             },
             "equal_weight": {
                 "portfolio_nav": primary_eq_curve.get("portfolio_nav", []),
                 "dates": primary_eq_curve.get("curve_dates") or primary_eq_curve.get("dates", curve_dates),
                 "actual_return": primary_eq_curve.get("actual_return", 0.0),
+                "benchmark_return": primary_eq_curve.get("benchmark_return", 0.0),
                 "excess_return": primary_eq_curve.get("excess_return", 0.0),
+                "alpha": primary_eq_curve.get("alpha", 0.0),
+                "alpha_annualized": primary_eq_curve.get("alpha_annualized", 0.0),
+                "beta": primary_eq_curve.get("beta", 0.0),
                 "sharpe": primary_eq_curve.get("sharpe", 0.0),
+                "information_ratio": primary_eq_curve.get("information_ratio", 0.0),
                 "max_drawdown": primary_eq_curve.get("max_drawdown", 0.0),
             },
-            "horizon": primary_h,
             "members": member_curves,
             "constituents": member_curves,
-        }
+        })
+        for h_key in equity_curves["per_horizon"].keys():
+            eq_h = eq_curves_top5.get(h_key, {})
+            equity_curves["per_horizon"][h_key]["top5"]["equal_nav"] = eq_h.get("portfolio_nav", [])
+
+        if compare_long_short and eff_short_k > 0 and not _is_comparison_subrun:
+            lo_k = eff_long_k if eff_long_k > 0 else eff_short_k
+            lo_ens_curves = compute_portfolio_curve_and_risk(
+                y_pred=blended_opt,
+                y_true=aligned_targets,
+                dates=aligned_dates,
+                quantiles=quantiles,
+                milestones=target_milestones,
+                top_k=lo_k,
+                spy_forward_returns=spy_fwd,
+                risk_free_rate=eff_rf,
+                ranking_mode=eff_ranking,
+                hit_rates=blended_hits_opt,
+                sign_consistency=blended_signs_opt,
+                long_k=lo_k,
+                short_k=0,
+                short_borrow_rate=0.0,
+            )
+            lo_prim = lo_ens_curves.get(primary_h, {})
+            equity_curves["long_only_baseline"] = {
+                "label": f"Long-Only (Top {lo_k})",
+                "portfolio_nav": lo_prim.get("portfolio_nav", []),
+                "dates": lo_prim.get("curve_dates") or lo_prim.get("dates", curve_dates),
+                "actual_return": lo_prim.get("actual_return", 0.0),
+                "alpha": lo_prim.get("alpha", 0.0),
+                "alpha_annualized": lo_prim.get("alpha_annualized", 0.0),
+                "beta": lo_prim.get("beta", 0.0),
+                "sharpe": lo_prim.get("sharpe", 0.0),
+                "max_drawdown": lo_prim.get("max_drawdown", 0.0),
+            }
+            for h_key in equity_curves["per_horizon"].keys():
+                lo_h = lo_ens_curves.get(h_key, {})
+                equity_curves["per_horizon"][h_key]["top5"]["long_only_nav"] = lo_h.get("portfolio_nav", [])
+
+        mode_comparison: Optional[Dict[str, Any]] = None
+        if compare_single_vs_multipass and not _is_comparison_subrun:
+            if eff_mode == "single":
+                alt_passes = max(6, int(num_passes) if int(num_passes) > 1 else 6)
+                alt_cf = eff_cf if eff_cf < 0.999 else 0.50
+                alt_res = self.preview_or_evaluate_ensemble(
+                    db=db,
+                    member_run_ids=orig_member_ids,
+                    optimizer_mode=optimizer_mode,
+                    manual_weights=orig_manual_weights,
+                    trading_days=trading_days,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    top_k=top_k,
+                    save_config=None,
+                    force_recompute=force_recompute,
+                    job_ctx=job_ctx,
+                    precomputed_evals=None,
+                    screen_mode="multi_pass",
+                    num_passes=alt_passes,
+                    cohort_fraction=alt_cf,
+                    ranking_mode=eff_ranking,
+                    risk_free_rate=eff_rf,
+                    compare_single_vs_multipass=False,
+                    _is_comparison_subrun=True,
+                    long_k=eff_long_k,
+                    short_k=eff_short_k,
+                    short_borrow_rate=eff_borrow,
+                )
+                s_prim = primary_ens_curve
+                m_prim = alt_res["equity_curves"].get("primary", {})
+                ss_meta = {"num_passes": 1, "cohort_fraction": eff_cf, "ranking_mode": eff_ranking}
+                mp_meta = {"num_passes": alt_passes, "cohort_fraction": alt_cf, "ranking_mode": eff_ranking}
+                s_per_h = equity_curves["per_horizon"]
+                m_per_h = alt_res["equity_curves"].get("per_horizon", {})
+            else:
+                ss_ranking = "q50" if eff_ranking in ("conviction", "consensus") else eff_ranking
+                alt_res = self.preview_or_evaluate_ensemble(
+                    db=db,
+                    member_run_ids=orig_member_ids,
+                    optimizer_mode=optimizer_mode,
+                    manual_weights=orig_manual_weights,
+                    trading_days=trading_days,
+                    queries_per_date=queries_per_date,
+                    full_universe=full_universe,
+                    top_k=top_k,
+                    save_config=None,
+                    force_recompute=force_recompute,
+                    job_ctx=job_ctx,
+                    precomputed_evals=None,
+                    screen_mode="single",
+                    num_passes=1,
+                    cohort_fraction=1.0,
+                    ranking_mode=ss_ranking,
+                    risk_free_rate=eff_rf,
+                    compare_single_vs_multipass=False,
+                    _is_comparison_subrun=True,
+                    long_k=eff_long_k,
+                    short_k=eff_short_k,
+                    short_borrow_rate=eff_borrow,
+                )
+                s_prim = alt_res["equity_curves"].get("primary", {})
+                m_prim = primary_ens_curve
+                ss_meta = {"num_passes": 1, "cohort_fraction": 1.0, "ranking_mode": ss_ranking}
+                mp_meta = {"num_passes": eff_passes, "cohort_fraction": eff_cf, "ranking_mode": eff_ranking}
+                s_per_h = alt_res["equity_curves"].get("per_horizon", {})
+                m_per_h = equity_curves["per_horizon"]
+
+            equity_curves["single_screen_blend"] = {
+                "label": "Single Screen (1-Pass)",
+                "portfolio_nav": s_prim.get("portfolio_nav", []),
+                "dates": s_prim.get("curve_dates") or s_prim.get("dates", curve_dates),
+                "actual_return": s_prim.get("actual_return", 0.0),
+                "alpha": s_prim.get("alpha", 0.0),
+                "alpha_annualized": s_prim.get("alpha_annualized", 0.0),
+                "beta": s_prim.get("beta", 0.0),
+                "sharpe": s_prim.get("sharpe", 0.0),
+                "max_drawdown": s_prim.get("max_drawdown", 0.0),
+                **ss_meta,
+            }
+            equity_curves["multi_pass_blend"] = {
+                "label": f"Multi-Pass ({mp_meta['num_passes']}x Consensus)",
+                "portfolio_nav": m_prim.get("portfolio_nav", []),
+                "dates": m_prim.get("curve_dates") or m_prim.get("dates", curve_dates),
+                "actual_return": m_prim.get("actual_return", 0.0),
+                "alpha": m_prim.get("alpha", 0.0),
+                "alpha_annualized": m_prim.get("alpha_annualized", 0.0),
+                "beta": m_prim.get("beta", 0.0),
+                "sharpe": m_prim.get("sharpe", 0.0),
+                "max_drawdown": m_prim.get("max_drawdown", 0.0),
+                **mp_meta,
+            }
+            for h_key in equity_curves["per_horizon"].keys():
+                for tk in ("top5", "top10"):
+                    s_tr = (s_per_h.get(h_key) or {}).get(tk) or {}
+                    m_tr = (m_per_h.get(h_key) or {}).get(tk) or {}
+                    equity_curves["per_horizon"][h_key][tk]["single_screen_nav"] = s_tr.get("portfolio_nav", [])
+                    equity_curves["per_horizon"][h_key][tk]["multi_pass_nav"] = m_tr.get("portfolio_nav", [])
+            mode_comparison = {
+                "horizon": primary_h,
+                "single_screen": equity_curves["single_screen_blend"],
+                "multi_pass": equity_curves["multi_pass_blend"],
+                "delta_return": round(float(m_prim.get("actual_return", 0.0)) - float(s_prim.get("actual_return", 0.0)), 6),
+                "delta_alpha": round(float(m_prim.get("alpha", 0.0)) - float(s_prim.get("alpha", 0.0)), 6),
+                "delta_alpha_annualized": round(float(m_prim.get("alpha_annualized", 0.0)) - float(s_prim.get("alpha_annualized", 0.0)), 6),
+                "delta_sharpe": round(float(m_prim.get("sharpe", 0.0)) - float(s_prim.get("sharpe", 0.0)), 4),
+                "delta_max_drawdown": round(float(m_prim.get("max_drawdown", 0.0)) - float(s_prim.get("max_drawdown", 0.0)), 6),
+            }
 
         # Check OOS status
         all_oos = all(ev["is_strictly_oos"] for ev in member_evals)
@@ -1266,30 +2724,54 @@ class RollingBacktester:
         raw_oos = dict(opt_result.get("oos_metrics") or {})
         if "ic_median" in raw_oos and "ic" not in raw_oos:
             raw_oos["ic"] = raw_oos["ic_median"]
-        # Attach primary horizon backtest stats on OOS metrics if present
         p_idx_1 = (target_milestones.index(int(primary_h[:-1])) + 1) if primary_h[:-1].isdigit() and int(primary_h[:-1]) in target_milestones else 1
         raw_oos.setdefault("actual_return", raw_oos.get(f"backtest_actual_return_h{p_idx_1}"))
         raw_oos.setdefault("excess_return", raw_oos.get(f"backtest_excess_return_h{p_idx_1}"))
 
+        def _extract_capm_flat(c_obj: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "actual_return": c_obj.get("actual_return", 0.0),
+                "annualized_return": c_obj.get("annualized_return", 0.0),
+                "benchmark_return": c_obj.get("benchmark_return", 0.0),
+                "universe_return": c_obj.get("universe_return", 0.0),
+                "excess_return": c_obj.get("excess_return", 0.0),
+                "excess_return_universe": c_obj.get("excess_return_universe", 0.0),
+                "alpha": c_obj.get("alpha", 0.0),
+                "alpha_annualized": c_obj.get("alpha_annualized", 0.0),
+                "alpha_t_stat": c_obj.get("alpha_t_stat", 0.0),
+                "beta": c_obj.get("beta", 0.0),
+                "beta_active": c_obj.get("beta_active", 0.0),
+                "r_squared": c_obj.get("r_squared", 0.0),
+                "sharpe": c_obj.get("sharpe", 0.0),
+                "benchmark_sharpe": c_obj.get("benchmark_sharpe", 0.0),
+                "information_ratio": c_obj.get("information_ratio", 0.0),
+                "sortino": c_obj.get("sortino", 0.0),
+                "calmar": c_obj.get("calmar", 0.0),
+                "up_capture": c_obj.get("up_capture", 0.0),
+                "down_capture": c_obj.get("down_capture", 0.0),
+                "max_drawdown": c_obj.get("max_drawdown", 0.0),
+                "win_rate": c_obj.get("win_rate", 0.0),
+                "risk_free_rate": c_obj.get("risk_free_rate", eff_rf),
+                "benchmark_ticker": c_obj.get("benchmark_ticker", "SPY"),
+                "position_mode": c_obj.get("position_mode", position_mode),
+                "long_k": c_obj.get("long_k", eff_long_k),
+                "short_k": c_obj.get("short_k", eff_short_k),
+                "short_borrow_rate": c_obj.get("short_borrow_rate", eff_borrow),
+                "long_leg_return": c_obj.get("long_leg_return", 0.0),
+                "short_leg_return": c_obj.get("short_leg_return", 0.0),
+                "long_win_rate": c_obj.get("long_win_rate", 0.0),
+                "short_win_rate": c_obj.get("short_win_rate", 0.0),
+            }
+
         ensemble_metrics_flat = {
             **ens_metrics_top5,
             "ic": ens_metrics_top5.get("ic_median"),
-            "actual_return": primary_ens_curve.get("actual_return", 0.0),
-            "excess_return": primary_ens_curve.get("excess_return", 0.0),
-            "sharpe": primary_ens_curve.get("sharpe", 0.0),
-            "sortino": primary_ens_curve.get("sortino", 0.0),
-            "max_drawdown": primary_ens_curve.get("max_drawdown", 0.0),
-            "win_rate": primary_ens_curve.get("win_rate", 0.0),
+            **_extract_capm_flat(primary_ens_curve),
         }
         equal_metrics_flat = {
             **eq_metrics_top5,
             "ic": eq_metrics_top5.get("ic_median"),
-            "actual_return": primary_eq_curve.get("actual_return", 0.0),
-            "excess_return": primary_eq_curve.get("excess_return", 0.0),
-            "sharpe": primary_eq_curve.get("sharpe", 0.0),
-            "sortino": primary_eq_curve.get("sortino", 0.0),
-            "max_drawdown": primary_eq_curve.get("max_drawdown", 0.0),
-            "win_rate": primary_eq_curve.get("win_rate", 0.0),
+            **_extract_capm_flat(primary_eq_curve),
         }
 
         ensemble_result: Dict[str, Any] = {
@@ -1304,6 +2786,18 @@ class RollingBacktester:
             "window_end": member_evals[0]["window_end"],
             "trading_days": trading_days,
             "queries_per_date": queries_per_date,
+            "screen_mode": eff_mode,
+            "num_passes": eff_passes,
+            "cohort_fraction": eff_cf,
+            "ranking_mode": eff_ranking,
+            "risk_free_rate": eff_rf,
+            "position_mode": position_mode,
+            "long_k": eff_long_k,
+            "short_k": eff_short_k,
+            "long_weight": round(long_w, 4),
+            "short_weight": round(short_w, 4),
+            "short_borrow_rate": eff_borrow,
+            "eval_source": "rolling_backtest",
             "n_aligned_samples": int(len(aligned_dates)),
             "primary_horizon": primary_h,
             "is_strictly_oos": all_oos,
@@ -1316,37 +2810,45 @@ class RollingBacktester:
             "equal_metrics_top5": eq_metrics_top5,
             "per_horizon": ens_per_horizon,
             "backtest": {
-                "top5": {h: {k: v for k, v in d["top5"].items() if not k.endswith("_nav")} for h, d in ens_per_horizon.items()},
-                "top10": {h: {k: v for k, v in d["top10"].items() if not k.endswith("_nav")} for h, d in ens_per_horizon.items()},
+                "top5": {h: {k: v for k, v in d["top5"].items() if k not in self._CURVE_ARRAY_KEYS} for h, d in ens_per_horizon.items()},
+                "top10": {h: {k: v for k, v in d["top10"].items() if k not in self._CURVE_ARRAY_KEYS} for h, d in ens_per_horizon.items()},
             },
             "constituents": constituents,
             "equity_curves": equity_curves,
+            "mode_comparison": mode_comparison,
             "delta_ic": ic_lift_vs_best_single,
             "ic_lift_vs_best_single": ic_lift_vs_best_single,
             "alpha_lift_vs_best_single": alpha_lift_vs_best_single,
+            "capm_alpha_lift_vs_best_single": capm_alpha_lift_vs_best_single,
             "oos_metrics": raw_oos,
             "fold_weights": opt_result.get("fold_weights", []),
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        if save_config and db is not None:
+        if save_config and db is not None and not _is_comparison_subrun:
             self._persist_ensemble(db, ensemble_result, save_config, member_evals, top_k)
 
-        if job_ctx and hasattr(job_ctx, "update"):
+        if job_ctx and hasattr(job_ctx, "update") and not _is_comparison_subrun:
             job_ctx.update(progress=1.0, message="Ensemble evaluation complete.")
 
         return ensemble_result
 
     # =====================================================================
-    # Persistence helpers (aligned with StockAppDatabase v4 schema)
+    # Persistence helpers (aligned with StockAppDatabase v5 schema)
     # =====================================================================
 
-    @staticmethod
-    def _flatten_eval_metrics(m5: Dict[str, Any], m10: Dict[str, Any], per_horizon: Dict[str, Any]) -> Dict[str, Any]:
-        """Builds the `metrics` payload stored in model_evaluations (flat + per_horizon + backtest)."""
+    @classmethod
+    def _flatten_eval_metrics(
+        cls,
+        m5: Dict[str, Any],
+        m10: Dict[str, Any],
+        per_horizon: Dict[str, Any],
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Builds the `metrics` payload stored in model_evaluations (flat + CAPM + per_horizon + backtest)."""
         prim_h = "2d" if "2d" in per_horizon else (next(iter(per_horizon.keys()), "1d"))
         prim_data = per_horizon.get(prim_h, {})
-        return sanitize_for_json({
+        payload: Dict[str, Any] = {
             **{k: v for k, v in m5.items()},
             "ic": m5.get("ic_median"),
             "test_ic": m5.get("ic_median"),
@@ -1355,39 +2857,75 @@ class RollingBacktester:
             "test_calib_mae": m5.get("calibration_mae"),
             "primary_horizon": prim_h,
             "actual_return": prim_data.get("actual_return"),
+            "annualized_return": prim_data.get("annualized_return"),
+            "benchmark_return": prim_data.get("benchmark_return"),
+            "universe_return": prim_data.get("universe_return"),
             "excess_return": prim_data.get("excess_return"),
+            "excess_return_universe": prim_data.get("excess_return_universe"),
+            "alpha": prim_data.get("alpha"),
+            "alpha_annualized": prim_data.get("alpha_annualized"),
+            "alpha_t_stat": prim_data.get("alpha_t_stat"),
+            "beta": prim_data.get("beta"),
+            "beta_active": prim_data.get("beta_active"),
+            "r_squared": prim_data.get("r_squared"),
             "sharpe": prim_data.get("sharpe"),
+            "benchmark_sharpe": prim_data.get("benchmark_sharpe"),
+            "information_ratio": prim_data.get("information_ratio"),
             "sortino": prim_data.get("sortino"),
+            "calmar": prim_data.get("calmar"),
+            "up_capture": prim_data.get("up_capture"),
+            "down_capture": prim_data.get("down_capture"),
             "max_drawdown": prim_data.get("max_drawdown"),
             "win_rate": prim_data.get("win_rate"),
+            "risk_free_rate": prim_data.get("risk_free_rate"),
+            "benchmark_ticker": prim_data.get("benchmark_ticker", "SPY"),
+            "position_mode": prim_data.get("position_mode", "long_only"),
+            "long_k": prim_data.get("long_k", 5),
+            "short_k": prim_data.get("short_k", 0),
+            "short_borrow_rate": prim_data.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE),
+            "long_leg_return": prim_data.get("long_leg_return", 0.0),
+            "short_leg_return": prim_data.get("short_leg_return", 0.0),
+            "long_win_rate": prim_data.get("long_win_rate", 0.0),
+            "short_win_rate": prim_data.get("short_win_rate", 0.0),
             "per_horizon": {
                 h: {k: v for k, v in d.items() if k not in ("top5", "top10")}
                 for h, d in per_horizon.items()
             },
             "backtest": {
-                "top5": {h: d.get("top5") and {k: v for k, v in d["top5"].items() if not k.endswith("_nav")}
-                         for h, d in per_horizon.items()},
-                "top10": {h: d.get("top10") and {k: v for k, v in d["top10"].items() if not k.endswith("_nav")}
-                          for h, d in per_horizon.items()},
-                "horizons": {h: d.get("top5") and {k: v for k, v in d["top5"].items() if not k.endswith("_nav")}
-                             for h, d in per_horizon.items()},
+                "top5": {
+                    h: d.get("top5") and {k: v for k, v in d["top5"].items() if k not in cls._CURVE_ARRAY_KEYS}
+                    for h, d in per_horizon.items()
+                },
+                "top10": {
+                    h: d.get("top10") and {k: v for k, v in d["top10"].items() if k not in cls._CURVE_ARRAY_KEYS}
+                    for h, d in per_horizon.items()
+                },
+                "horizons": {
+                    h: d.get("top5") and {k: v for k, v in d["top5"].items() if k not in cls._CURVE_ARRAY_KEYS}
+                    for h, d in per_horizon.items()
+                },
             },
             "metrics_top10": m10,
-        })
+        }
+        if extra:
+            payload.update(extra)
+        return sanitize_for_json(payload)
 
     def _persist_single_evaluation(self, db: Any, ev: Dict[str, Any], top_k: int) -> None:
         fn = getattr(db, "save_model_evaluation", None) if db is not None else None
         if not callable(fn):
             return
-        curves = {
-            "primary": ev["equity_curves"],
-            "per_horizon": {
-                h: {
-                    "top5": {"portfolio_nav": d["top5"]["portfolio_nav"], "benchmark_nav": d["top5"]["benchmark_nav"]},
-                    "top10": {"portfolio_nav": d["top10"]["portfolio_nav"], "benchmark_nav": d["top10"]["benchmark_nav"]},
-                }
-                for h, d in ev["per_horizon"].items()
-            },
+        extra_meta = {
+            "screen_mode": ev.get("screen_mode", "single"),
+            "num_passes": ev.get("num_passes", 1),
+            "cohort_fraction": ev.get("cohort_fraction", 1.0),
+            "ranking_mode": ev.get("ranking_mode", "q50"),
+            "risk_free_rate": ev.get("risk_free_rate", DEFAULT_RISK_FREE_RATE),
+            "position_mode": ev.get("position_mode", "long_only"),
+            "long_k": ev.get("long_k", top_k),
+            "short_k": ev.get("short_k", 0),
+            "short_borrow_rate": ev.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE),
+            "mode_comparison": ev.get("mode_comparison"),
         }
         try:
             fn(
@@ -1399,9 +2937,21 @@ class RollingBacktester:
                 queries_per_date=ev["queries_per_date"],
                 top_k=top_k,
                 is_strictly_oos=ev["is_strictly_oos"],
-                metrics=self._flatten_eval_metrics(ev["metrics_top5"], ev["metrics_top10"], ev["per_horizon"]),
-                equity_curves=sanitize_for_json(curves),
+                metrics=self._flatten_eval_metrics(
+                    ev["metrics_top5"], ev["metrics_top10"], ev["per_horizon"], extra=extra_meta
+                ),
+                equity_curves=sanitize_for_json(ev["equity_curves"]),
                 members_snapshot=None,
+                screen_mode=ev.get("screen_mode", "single"),
+                num_passes=int(ev.get("num_passes", 1)),
+                cohort_fraction=float(ev.get("cohort_fraction", 1.0)),
+                ranking_mode=ev.get("ranking_mode", "q50"),
+                risk_free_rate=float(ev.get("risk_free_rate", DEFAULT_RISK_FREE_RATE)),
+                eval_source=ev.get("eval_source", "rolling_backtest"),
+                position_mode=ev.get("position_mode", "long_only"),
+                long_k=int(ev.get("long_k", top_k)),
+                short_k=int(ev.get("short_k", 0)),
+                short_borrow_rate=float(ev.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE)),
             )
         except Exception as exc:
             logger.warning("Failed saving single-model evaluation for %s: %s", ev.get("run_id"), exc)
@@ -1445,37 +2995,32 @@ class RollingBacktester:
         ev_fn = getattr(db, "save_model_evaluation", None)
         if callable(ev_fn):
             try:
-                prim_h = ens.get("primary_horizon", "2d")
-                prim_data = ens.get("per_horizon", {}).get(prim_h, {})
-                bt_with_horizons = {
-                    **ens["backtest"],
-                    "horizons": ens["backtest"].get("top5", {}),
-                }
-                metrics = sanitize_for_json({
-                    **ens["ensemble_metrics_top5"],
-                    "ic": ens["ensemble_metrics_top5"].get("ic_median"),
-                    "test_ic": ens["ensemble_metrics_top5"].get("ic_median"),
-                    "test_dir_acc": ens["ensemble_metrics_top5"].get("directional_accuracy"),
-                    "test_mae": ens["ensemble_metrics_top5"].get("mae_median"),
-                    "test_calib_mae": ens["ensemble_metrics_top5"].get("calibration_mae"),
-                    "primary_horizon": prim_h,
-                    "actual_return": prim_data.get("actual_return"),
-                    "excess_return": prim_data.get("excess_return"),
-                    "sharpe": prim_data.get("sharpe"),
-                    "sortino": prim_data.get("sortino"),
-                    "max_drawdown": prim_data.get("max_drawdown"),
-                    "win_rate": prim_data.get("win_rate"),
-                    "per_horizon": ens["per_horizon"],
-                    "backtest": bt_with_horizons,
-                    "metrics_top10": ens["ensemble_metrics_top10"],
+                extra_ens = {
                     "equal_metrics": ens.get("equal_metrics", ens["equal_metrics_top5"]),
                     "delta_ic": ens["ic_lift_vs_best_single"],
                     "ic_lift_vs_best_single": ens["ic_lift_vs_best_single"],
                     "alpha_lift_vs_best_single": ens["alpha_lift_vs_best_single"],
+                    "capm_alpha_lift_vs_best_single": ens.get("capm_alpha_lift_vs_best_single"),
                     "oos_metrics": ens["oos_metrics"],
                     "fold_weights": ens["fold_weights"],
                     "weights": ens["weights"],
-                })
+                    "screen_mode": ens.get("screen_mode", "single"),
+                    "num_passes": ens.get("num_passes", 1),
+                    "cohort_fraction": ens.get("cohort_fraction", 1.0),
+                    "ranking_mode": ens.get("ranking_mode", "q50"),
+                    "risk_free_rate": ens.get("risk_free_rate", DEFAULT_RISK_FREE_RATE),
+                    "position_mode": ens.get("position_mode", "long_only"),
+                    "long_k": ens.get("long_k", top_k),
+                    "short_k": ens.get("short_k", 0),
+                    "short_borrow_rate": ens.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE),
+                    "mode_comparison": ens.get("mode_comparison"),
+                }
+                metrics = self._flatten_eval_metrics(
+                    ens["ensemble_metrics_top5"],
+                    ens["ensemble_metrics_top10"],
+                    ens["per_horizon"],
+                    extra=extra_ens,
+                )
                 ev_fn(
                     config_id=ens["config_id"],
                     kind="ensemble",
@@ -1488,6 +3033,16 @@ class RollingBacktester:
                     metrics=metrics,
                     equity_curves=sanitize_for_json(ens["equity_curves"]),
                     members_snapshot=sanitize_for_json(ens["constituents"]),
+                    screen_mode=ens.get("screen_mode", "single"),
+                    num_passes=int(ens.get("num_passes", 1)),
+                    cohort_fraction=float(ens.get("cohort_fraction", 1.0)),
+                    ranking_mode=ens.get("ranking_mode", "q50"),
+                    risk_free_rate=float(ens.get("risk_free_rate", DEFAULT_RISK_FREE_RATE)),
+                    eval_source=ens.get("eval_source", "rolling_backtest"),
+                    position_mode=ens.get("position_mode", "long_only"),
+                    long_k=int(ens.get("long_k", top_k)),
+                    short_k=int(ens.get("short_k", 0)),
+                    short_borrow_rate=float(ens.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE)),
                 )
             except Exception as exc:
                 logger.warning("Failed saving ensemble evaluation %s: %s", ens["config_id"], exc)
@@ -1506,13 +3061,18 @@ class RollingBacktester:
         top_k: int = 5,
         force_recompute: bool = False,
         job_ctx: Optional[Any] = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+        compare_single_vs_multipass: bool = False,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
-        """Evaluates a mixed list of single checkpoint run_ids and saved ensemble config_ids.
-
-        Deduplicates constituent checkpoints across requested single models and ensembles so
-        each checkpoint is evaluated at most once, builds the shared UniverseDataStore once,
-        and isolates per-model errors unless every requested model fails.
-        """
+        """Evaluates a mixed list of single checkpoint run_ids and saved ensemble config_ids."""
         clean_requested: List[str] = []
         for r in run_ids or []:
             c = str(r).strip()
@@ -1545,7 +3105,6 @@ class RollingBacktester:
 
         requested_singles_set = set(requested_singles)
 
-        # Deduplicated union of directly requested checkpoints + constituent checkpoints of requested ensembles
         unique_ckpt_ids: List[str] = list(requested_singles)
         for cfg in requested_ensembles:
             expanded_members, _ = self._expand_member_run_ids(db, self._cfg_member_ids(cfg))
@@ -1555,7 +3114,6 @@ class RollingBacktester:
 
         total_steps = max(1, len(unique_ckpt_ids) + len(requested_ensembles))
 
-        # Pre-build shared 1d UniverseDataStore once if any valid 1d checkpoint is involved
         if len(unique_ckpt_ids) > 1 or requested_ensembles:
             has_1d_ckpt = False
             for r in unique_ckpt_ids:
@@ -1600,6 +3158,16 @@ class RollingBacktester:
                     top_k=top_k,
                     force_recompute=force_recompute,
                     job_ctx=job_ctx if len(clean_requested) == 1 and not requested_ensembles else None,
+                    screen_mode=screen_mode,
+                    num_passes=num_passes,
+                    cohort_fraction=cohort_fraction,
+                    ranking_mode=ranking_mode,
+                    risk_free_rate=risk_free_rate,
+                    compare_single_vs_multipass=bool(compare_single_vs_multipass and r_id in requested_singles_set),
+                    long_k=long_k,
+                    short_k=short_k,
+                    short_borrow_rate=short_borrow_rate,
+                    compare_long_short=bool(compare_long_short and r_id in requested_singles_set),
                 )
                 precomputed_evals[r_id] = ev
                 if r_id in requested_singles_set:
@@ -1646,6 +3214,16 @@ class RollingBacktester:
                     force_recompute=False,
                     job_ctx=None,
                     precomputed_evals=precomputed_evals,
+                    screen_mode=screen_mode,
+                    num_passes=num_passes,
+                    cohort_fraction=cohort_fraction,
+                    ranking_mode=ranking_mode,
+                    risk_free_rate=risk_free_rate,
+                    compare_single_vs_multipass=compare_single_vs_multipass,
+                    long_k=long_k,
+                    short_k=short_k,
+                    short_borrow_rate=short_borrow_rate,
+                    compare_long_short=compare_long_short,
                 )
                 results[cid] = sanitize_for_json(ens_ev)
             except Exception as exc:
@@ -1687,13 +3265,18 @@ class RollingBacktester:
         force_recompute: bool = True,
         job_ctx: Optional[Any] = None,
         run_ids: Optional[List[str]] = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+        compare_single_vs_multipass: bool = False,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
-        """Re-evaluates every saved ensemble config + designated/available checkpoints.
-
-        The shared UniverseDataStore is built ONCE; each unique checkpoint is evaluated once (its raw
-        predictions cached to disk), then every saved ensemble is recomputed from those cached
-        predictions and persisted. ``run_ids`` optionally restricts the checkpoints evaluated.
-        """
+        """Re-evaluates every saved ensemble config + designated/available checkpoints."""
         def _update(pct: int, msg: str) -> None:
             if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
                 job_ctx.check_cancelled()
@@ -1759,6 +3342,11 @@ class RollingBacktester:
                 ev = self.evaluate_single_model(
                     db=db, run_id=r_id, trading_days=trading_days, queries_per_date=queries_per_date,
                     full_universe=full_universe, top_k=top_k, force_recompute=force_recompute, job_ctx=None,
+                    screen_mode=screen_mode, num_passes=num_passes, cohort_fraction=cohort_fraction,
+                    ranking_mode=ranking_mode, risk_free_rate=risk_free_rate,
+                    compare_single_vs_multipass=compare_single_vs_multipass,
+                    long_k=long_k, short_k=short_k, short_borrow_rate=short_borrow_rate,
+                    compare_long_short=compare_long_short,
                 )
                 single_results[r_id] = ev
             except Exception as exc:
@@ -1787,8 +3375,19 @@ class RollingBacktester:
                         "notes": cfg.get("notes", ""),
                         "is_pinned": cfg.get("is_pinned", False),
                     },
-                    force_recompute=False,  # member predictions were just recomputed above
+                    force_recompute=False,
                     job_ctx=None,
+                    precomputed_evals=single_results,
+                    screen_mode=screen_mode,
+                    num_passes=num_passes,
+                    cohort_fraction=cohort_fraction,
+                    ranking_mode=ranking_mode,
+                    risk_free_rate=risk_free_rate,
+                    compare_single_vs_multipass=compare_single_vs_multipass,
+                    long_k=long_k,
+                    short_k=short_k,
+                    short_borrow_rate=short_borrow_rate,
+                    compare_long_short=compare_long_short,
                 )
                 ensemble_results.append(ens_ev)
             except Exception as exc:

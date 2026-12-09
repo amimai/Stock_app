@@ -32,6 +32,12 @@ export const AppState = {
   // Ensemble preview & builder state
   ensemblePreviewResult: null,
 
+  // Model backtest settings & interactive detail graph state
+  detailEvalIndex: 0,
+  detailChartHorizon: null,
+  detailChartTopK: "top5",
+  detailChartShowDrawdown: true,
+
   // Global universe catalog cache
   universesCatalog: null,
 

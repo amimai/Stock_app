@@ -740,6 +740,41 @@
     return tip;
   }
 
+  function bindEquityCanvasHover(eqCanvas) {
+    if (!eqCanvas || eqCanvas._hoverBound) return;
+    eqCanvas._hoverBound = true;
+    eqCanvas.addEventListener("mousemove", (e) => {
+      const meta = eqCanvas._equityMeta;
+      const tip = ensureTooltipEl(eqCanvas);
+      if (!meta || !meta.maxPoints || !meta.seriesList.length) return;
+      const rect = eqCanvas.getBoundingClientRect();
+      const relX = e.clientX - rect.left - meta.pad.left;
+      const idx = Math.round((relX / meta.plotW) * Math.max(1, meta.maxPoints - 1));
+      if (idx < 0 || idx >= meta.maxPoints) {
+        tip.classList.add("hidden");
+        return;
+      }
+      const dStr = formatTimelineLabel(meta.dates[idx] || `Day ${idx}`);
+      const parts = [`<strong>${dStr}</strong>`];
+      meta.seriesList.forEach((s) => {
+        const val = s.navs[idx];
+        if (val !== undefined && Number.isFinite(val)) {
+          const pct = (val - 1.0) * 100;
+          const sign = pct >= 0 ? "+" : "";
+          parts.push(`<span style="color:${s.color}">${s.name}: ${val.toFixed(3)} (${sign}${pct.toFixed(2)}%)</span>`);
+        }
+      });
+      if (meta.drawdownPct && meta.drawdownPct[idx] !== undefined && Number.isFinite(meta.drawdownPct[idx])) {
+        parts.push(`<span style="color:#f43f5e">DD: ${meta.drawdownPct[idx].toFixed(2)}%</span>`);
+      }
+      tip.innerHTML = parts.join(" &nbsp;•&nbsp; ");
+      tip.classList.remove("hidden");
+    });
+    eqCanvas.addEventListener("mouseleave", () => {
+      ensureTooltipEl(eqCanvas).classList.add("hidden");
+    });
+  }
+
   function bindHoverTooltips() {
     const mCanvas = document.getElementById("marketChartCanvas");
     if (mCanvas && !mCanvas._hoverBound) {
@@ -827,44 +862,17 @@
     }
 
     const eqCanvas = document.getElementById("ensembleEquityCanvas");
-    if (eqCanvas && !eqCanvas._hoverBound) {
-      eqCanvas._hoverBound = true;
-      eqCanvas.addEventListener("mousemove", (e) => {
-        const meta = eqCanvas._equityMeta;
-        const tip = ensureTooltipEl(eqCanvas);
-        if (!meta || !meta.maxPoints || !meta.seriesList.length) return;
-        const rect = eqCanvas.getBoundingClientRect();
-        const relX = e.clientX - rect.left - meta.pad.left;
-        const idx = Math.round((relX / meta.plotW) * (meta.maxPoints - 1));
-        if (idx < 0 || idx >= meta.maxPoints) {
-          tip.classList.add("hidden");
-          return;
-        }
-        const dStr = formatTimelineLabel(meta.dates[idx] || `Day ${idx}`);
-        const parts = [`<strong>${dStr}</strong>`];
-        meta.seriesList.forEach((s) => {
-          const val = s.navs[idx];
-          if (val !== undefined && Number.isFinite(val)) {
-            const pct = (val - 1.0) * 100;
-            const sign = pct >= 0 ? "+" : "";
-            parts.push(`<span style="color:${s.color}">${s.name}: ${val.toFixed(3)} (${sign}${pct.toFixed(2)}%)</span>`);
-          }
-        });
-        tip.innerHTML = parts.join(" &nbsp;•&nbsp; ");
-        tip.classList.remove("hidden");
-      });
-      eqCanvas.addEventListener("mouseleave", () => {
-        ensureTooltipEl(eqCanvas).classList.add("hidden");
-      });
-    }
+    if (eqCanvas) bindEquityCanvasHover(eqCanvas);
   }
 
   /**
-   * 3) 3-Month Cumulative Equity Curve Canvas (#ensembleEquityCanvas)
+   * 3) Universal Model & Ensemble Cumulative NAV + Underwater Drawdown Chart
    */
   function renderEquityCurveChart(canvas, equityCurves, options = {}) {
     if (!canvas) return;
-    const { ctx, width, height } = setupHiDPICanvas(canvas, options.height || 320);
+    const showDrawdown = options.showDrawdown !== false;
+    const defaultHeight = showDrawdown ? 345 : 295;
+    const { ctx, width, height } = setupHiDPICanvas(canvas, options.height || defaultHeight);
 
     ctx.clearRect(0, 0, width, height);
 
@@ -872,19 +880,37 @@
       ctx.fillStyle = "#94a3b8";
       ctx.font = "13px sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("No 3-Month cumulative equity curves available. Click '⚡ Optimize & Backtest' to simulate.", width / 2, height / 2);
+      ctx.fillText(
+        options.emptyMessage || "No backtest performance curve stored yet. Click '▶ Test This Model' to generate.",
+        width / 2,
+        height / 2
+      );
       return;
     }
+
+    // Unwrap legacy { primary: {...}, per_horizon: {...} } wrapper if needed
+    const rootCurves = equityCurves.primary && !equityCurves.portfolio_nav && !equityCurves.ensemble_nav
+      ? { ...equityCurves.primary, per_horizon: equityCurves.per_horizon }
+      : equityCurves;
+
+    const perH = rootCurves.per_horizon || equityCurves.per_horizon || null;
+    const reqH = options.horizon && perH && perH[options.horizon] ? options.horizon : null;
+    const activeH = reqH || rootCurves.horizon || (perH ? (perH["2d"] ? "2d" : Object.keys(perH)[0]) : "2d");
+    const topKKey = options.topK === "top10" ? "top10" : "top5";
+    const hBlock = perH && activeH && perH[activeH] ? perH[activeH] : null;
+    const tranche = hBlock && hBlock[topKKey] ? hBlock[topKKey] : null;
 
     const seriesList = [];
     let dates = [];
 
-    function addSeries(id, name, color, dataObj, isDashed = false, lineWidth = 2) {
+    function addSeries(id, name, color, dataObj, isDashed = false, lineWidth = 2, dashPattern = null) {
       if (!dataObj) return;
       const navs = dataObj.portfolio_nav || dataObj.nav || (Array.isArray(dataObj) ? dataObj : null);
       if (!navs || !navs.length) return;
-      if (Array.isArray(dataObj.dates) && dataObj.dates.length > dates.length) {
-        dates = dataObj.dates;
+      if (seriesList.some((s) => s.id === id)) return;
+      const candDates = dataObj.curve_dates || dataObj.dates;
+      if (Array.isArray(candDates) && candDates.length > dates.length) {
+        dates = candDates;
       }
       seriesList.push({
         id,
@@ -892,6 +918,7 @@
         color,
         navs: navs.map(Number),
         isDashed,
+        dashPattern: dashPattern || (isDashed ? [5, 4] : null),
         lineWidth,
         actual_return: dataObj.actual_return,
         excess_return: dataObj.excess_return,
@@ -900,61 +927,118 @@
       });
     }
 
-    if (equityCurves.ensemble_blend || equityCurves.optimized || equityCurves.ensemble || equityCurves.ensemble_nav) {
-      const ensData = equityCurves.ensemble_blend || equityCurves.optimized || equityCurves.ensemble || {
-        portfolio_nav: equityCurves.ensemble_nav,
-        benchmark_nav: equityCurves.benchmark_nav,
-        dates: equityCurves.curve_dates || equityCurves.dates,
-      };
-      addSeries("ensemble", options.ensembleLabel || "Auto-Optimized Blend", "#10b981", ensData, false, 2.5);
+    if (hBlock && Array.isArray(hBlock.curve_dates) && hBlock.curve_dates.length) {
+      dates = hBlock.curve_dates;
+    } else if (Array.isArray(rootCurves.curve_dates) && rootCurves.curve_dates.length) {
+      dates = rootCurves.curve_dates;
+    } else if (Array.isArray(rootCurves.dates) && rootCurves.dates.length) {
+      dates = rootCurves.dates;
+    }
 
-      if (ensData.benchmark_nav && ensData.benchmark_nav.length) {
-        addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: ensData.benchmark_nav, dates: ensData.dates }, true, 1.2);
+    const hasModeComparison =
+      (tranche && Array.isArray(tranche.single_screen_nav) && tranche.single_screen_nav.length && Array.isArray(tranche.multi_pass_nav) && tranche.multi_pass_nav.length) ||
+      (rootCurves.single_screen_blend && rootCurves.multi_pass_blend && (!reqH || activeH === rootCurves.horizon));
+
+    const isEnsemblePayload = Boolean(
+      rootCurves.ensemble_blend || rootCurves.optimized || rootCurves.ensemble || rootCurves.ensemble_nav
+    );
+
+    if (hasModeComparison) {
+      const mpLabel = rootCurves.multi_pass_blend?.label || "Multi-Pass Consensus";
+      const ssLabel = rootCurves.single_screen_blend?.label || "Single Screen (1-Pass)";
+      const mpNav = (tranche && tranche.multi_pass_nav && tranche.multi_pass_nav.length)
+        ? { portfolio_nav: tranche.multi_pass_nav, dates }
+        : rootCurves.multi_pass_blend;
+      const ssNav = (tranche && tranche.single_screen_nav && tranche.single_screen_nav.length)
+        ? { portfolio_nav: tranche.single_screen_nav, dates }
+        : rootCurves.single_screen_blend;
+      addSeries("multi_pass", mpLabel, "#10b981", mpNav, false, 2.6);
+      addSeries("single_screen", ssLabel, "#38bdf8", ssNav, false, 2.0);
+    } else if (isEnsemblePayload) {
+      const ensData = tranche && tranche.portfolio_nav && tranche.portfolio_nav.length
+        ? { ...tranche, dates }
+        : (rootCurves.ensemble_blend || rootCurves.optimized || rootCurves.ensemble || {
+            portfolio_nav: rootCurves.ensemble_nav,
+            benchmark_nav: rootCurves.benchmark_nav,
+            dates,
+          });
+      const trSuffix = reqH || options.topK ? ` (${activeH} ${topKKey === "top10" ? "Top-10" : "Top-5"})` : "";
+      addSeries("ensemble", (options.ensembleLabel || "Auto-Optimized Blend") + trSuffix, "#10b981", ensData, false, 2.5);
+
+      if (tranche && Array.isArray(tranche.equal_nav) && tranche.equal_nav.length) {
+        addSeries("equal", "Equal-Weight Blend", "#f59e0b", { portfolio_nav: tranche.equal_nav, dates }, false, 1.8);
+      } else if (!reqH && (rootCurves.equal_weight || rootCurves.equal || rootCurves.equal_nav)) {
+        const eqData = rootCurves.equal_weight || rootCurves.equal || {
+          portfolio_nav: rootCurves.equal_nav,
+          dates,
+        };
+        addSeries("equal", "Equal-Weight Blend", "#f59e0b", eqData, false, 1.8);
       }
+    } else if (tranche && Array.isArray(tranche.portfolio_nav) && tranche.portfolio_nav.length) {
+      const lbl = options.primaryLabel || `Portfolio (${activeH} ${topKKey === "top10" ? "Top-10" : "Top-5"})`;
+      addSeries("portfolio", lbl, "#10b981", { ...tranche, dates }, false, 2.4);
+    } else if (rootCurves.portfolio_nav && rootCurves.portfolio_nav.length) {
+      addSeries("portfolio", options.primaryLabel || options.ensembleLabel || `Portfolio (${activeH})`, "#10b981", rootCurves, false, 2.4);
     }
 
-    if (equityCurves.equal_weight || equityCurves.equal || equityCurves.equal_nav) {
-      const eqData = equityCurves.equal_weight || equityCurves.equal || {
-        portfolio_nav: equityCurves.equal_nav,
-        dates: equityCurves.curve_dates || equityCurves.dates,
-      };
-      addSeries("equal", "Equal-Weight Blend", "#f59e0b", eqData, false, 1.8);
+    if (rootCurves.oos_walk_forward || rootCurves.purged_oos || rootCurves.oos) {
+      addSeries("oos", "Purged OOS Walk-Forward", "#06b6d4", rootCurves.oos_walk_forward || rootCurves.purged_oos || rootCurves.oos, false, 1.8);
     }
 
-    if (equityCurves.oos_walk_forward || equityCurves.purged_oos || equityCurves.oos) {
-      addSeries("oos", "Purged OOS Walk-Forward", "#06b6d4", equityCurves.oos_walk_forward || equityCurves.purged_oos || equityCurves.oos, false, 1.8);
+    // Primary Benchmark: SPY
+    const spyNavArr =
+      (tranche && ((tranche.spy_nav && tranche.spy_nav.length && tranche.spy_nav) || tranche.benchmark_nav)) ||
+      (rootCurves.spy_nav && rootCurves.spy_nav.length ? rootCurves.spy_nav : null) ||
+      rootCurves.ensemble_blend?.benchmark_nav ||
+      rootCurves.benchmark_nav ||
+      (rootCurves.benchmark || rootCurves.spy)?.portfolio_nav;
+    if (spyNavArr && spyNavArr.length) {
+      addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: spyNavArr, dates }, true, 1.4, [5, 4]);
     }
 
-    if (equityCurves.benchmark || equityCurves.spy) {
-      addSeries("benchmark", "SPY Benchmark", "#94a3b8", equityCurves.benchmark || equityCurves.spy, true, 1.2);
+    // Optional Long-Only baseline comparison overlay (when running Long/Short or Short-Only)
+    const loNavArr =
+      (tranche && Array.isArray(tranche.long_only_nav) && tranche.long_only_nav.length ? tranche.long_only_nav : null) ||
+      (rootCurves.long_only_baseline && Array.isArray(rootCurves.long_only_baseline.portfolio_nav) && rootCurves.long_only_baseline.portfolio_nav.length
+        ? rootCurves.long_only_baseline.portfolio_nav
+        : null);
+    if (loNavArr && loNavArr.length) {
+      const loLabel = rootCurves.long_only_baseline?.label || "Long-Only Baseline";
+      addSeries("long_only_baseline", loLabel, "#f59e0b", { portfolio_nav: loNavArr, dates }, true, 1.8, [6, 3]);
     }
 
-    if (!seriesList.length && (equityCurves.portfolio_nav || equityCurves.dates)) {
-      addSeries("portfolio", options.ensembleLabel || "Portfolio NAV", "#10b981", equityCurves, false, 2.2);
-      if (equityCurves.benchmark_nav) {
-        addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: equityCurves.benchmark_nav, dates: equityCurves.dates }, true, 1.2);
+    // Secondary Reference: Sampled Universe Equal-Weight (if distinct from SPY)
+    const univNavArr = (tranche && tranche.universe_nav) || rootCurves.universe_nav;
+    if (options.showUniverse !== false && Array.isArray(univNavArr) && univNavArr.length) {
+      const differsFromSpy =
+        !spyNavArr ||
+        univNavArr.length !== spyNavArr.length ||
+        Math.abs(Number(univNavArr[univNavArr.length - 1]) - Number(spyNavArr[spyNavArr.length - 1])) > 1e-4;
+      if (differsFromSpy) {
+        addSeries("universe_ew", "Universe EW", "#64748b", { portfolio_nav: univNavArr, dates }, true, 1.15, [2, 3]);
       }
     }
 
     if (!seriesList.length) {
-      const keys = Object.keys(equityCurves);
+      const keys = Object.keys(rootCurves);
       const targetKey = keys.includes("2d") ? "2d" : keys.includes("overall") ? "overall" : keys[0];
-      const targetData = equityCurves[targetKey];
+      const targetData = rootCurves[targetKey];
       if (targetData && typeof targetData === "object") {
         addSeries("portfolio", `Backtest (${targetKey})`, "#10b981", targetData, false, 2.2);
         if (targetData.benchmark_nav) {
-          addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: targetData.benchmark_nav, dates: targetData.dates }, true, 1.2);
+          addSeries("benchmark", "SPY Benchmark", "#94a3b8", { portfolio_nav: targetData.benchmark_nav, dates: targetData.dates }, true, 1.3);
         }
       }
     }
 
-    const constMap = equityCurves.constituents || equityCurves.members;
-    if (constMap && typeof constMap === "object") {
+    const constMap = rootCurves.constituents || rootCurves.members;
+    if (options.showConstituents !== false && constMap && typeof constMap === "object" && (!reqH || activeH === rootCurves.horizon)) {
       const colors = ["#a855f7", "#ec4899", "#3b82f6", "#14b8a6", "#f97316"];
       let cIdx = 0;
       for (const [cId, cData] of Object.entries(constMap)) {
-        if (seriesList.length < 6) {
-          addSeries(cId, cData.name || cId, colors[cIdx % colors.length], cData, false, 1.2);
+        if (seriesList.length < 7) {
+          const shortName = (cData.name || cId).length > 18 ? (cData.name || cId).slice(0, 18) + "…" : (cData.name || cId);
+          addSeries(cId, shortName, colors[cIdx % colors.length], cData, false, 1.2);
           cIdx++;
         }
       }
@@ -964,7 +1048,7 @@
       ctx.fillStyle = "#94a3b8";
       ctx.font = "13px sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("Cumulative equity series is empty or pending optimization.", width / 2, height / 2);
+      ctx.fillText("Cumulative equity series is empty or pending evaluation.", width / 2, height / 2);
       return;
     }
 
@@ -973,8 +1057,23 @@
       dates = Array.from({ length: maxPoints }, (_, i) => `T+${i}`);
     }
 
-    let minNav = 0.98;
-    let maxNav = 1.02;
+    // Compute underwater drawdown (%) for primary series
+    const prim = seriesList[0];
+    let drawdownPct = [];
+    const rawDd = (tranche && tranche.drawdown_curve) || (!reqH ? rootCurves.drawdown_curve : null);
+    if (Array.isArray(rawDd) && rawDd.length === prim.navs.length && !hasModeComparison) {
+      drawdownPct = rawDd.map((v) => -Math.abs(Number(v) || 0) * 100);
+    } else {
+      let peak = -Infinity;
+      drawdownPct = prim.navs.map((v) => {
+        const val = Number.isFinite(v) ? v : 1.0;
+        if (val > peak) peak = val;
+        return peak > 0 ? ((val - peak) / peak) * 100 : 0;
+      });
+    }
+
+    let minNav = 0.985;
+    let maxNav = 1.015;
     seriesList.forEach((s) => {
       s.navs.forEach((v) => {
         if (Number.isFinite(v)) {
@@ -984,20 +1083,26 @@
       });
     });
 
-    const navRange = maxNav - minNav || 0.1;
+    const navRange = maxNav - minNav || 0.08;
     minNav = Math.max(0, minNav - navRange * 0.08);
     maxNav = maxNav + navRange * 0.08;
 
-    const pad = { top: 38, right: 75, bottom: 32, left: 24 };
+    const pad = { top: 42, right: 82, bottom: 28, left: 20 };
     const plotW = Math.max(10, width - pad.left - pad.right);
-    const plotH = Math.max(10, height - pad.top - pad.bottom);
+    const totalPlotH = Math.max(40, height - pad.top - pad.bottom);
+    const ddGap = showDrawdown ? 16 : 0;
+    const ddH = showDrawdown ? Math.max(46, Math.round(totalPlotH * 0.23)) : 0;
+    const navH = Math.max(40, totalPlotH - ddH - ddGap);
+    const navTop = pad.top;
+    const ddTop = navTop + navH + ddGap;
 
     const xFn = (idx) => pad.left + (idx / Math.max(1, maxPoints - 1)) * plotW;
-    const yFn = (nav) => pad.top + plotH - ((nav - minNav) / (maxNav - minNav)) * plotH;
+    const yFn = (nav) => navTop + navH - ((nav - minNav) / (maxNav - minNav)) * navH;
 
+    // NAV horizontal gridlines & right-axis labels
     ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
     ctx.lineWidth = 1;
-    const yTicks = 5;
+    const yTicks = 4;
     for (let t = 0; t <= yTicks; t++) {
       const navTick = minNav + (t / yTicks) * (maxNav - minNav);
       const y = yFn(navTick);
@@ -1007,18 +1112,19 @@
       ctx.stroke();
 
       ctx.fillStyle = "#64748b";
-      ctx.font = "10.5px monospace";
+      ctx.font = "10px monospace";
       ctx.textAlign = "left";
       const pctFrom1 = (navTick - 1.0) * 100;
       const pctStr = (pctFrom1 >= 0 ? "+" : "") + pctFrom1.toFixed(1) + "%";
       ctx.fillText(`${navTick.toFixed(2)} (${pctStr})`, pad.left + plotW + 6, y + 3);
     }
 
-    const baselineY = yFn(1.0);
-    if (baselineY >= pad.top && baselineY <= pad.top + plotH) {
+    // 1.00 (0.0%) baseline
+    const baselineY = Math.min(navTop + navH, Math.max(navTop, yFn(1.0)));
+    if (yFn(1.0) >= navTop && yFn(1.0) <= navTop + navH) {
       ctx.save();
       ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.32)";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(pad.left, baselineY);
@@ -1027,12 +1133,12 @@
       ctx.restore();
     }
 
-    const prim = seriesList[0];
+    // Primary NAV fill gradient
     if (prim && prim.navs.length > 1) {
       ctx.save();
-      const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+      const grad = ctx.createLinearGradient(0, navTop, 0, navTop + navH);
       grad.addColorStop(0, "rgba(16, 185, 129, 0.18)");
-      grad.addColorStop(1, "rgba(16, 185, 129, 0.0)");
+      grad.addColorStop(1, "rgba(16, 185, 129, 0.01)");
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.moveTo(xFn(0), baselineY);
@@ -1045,12 +1151,13 @@
       ctx.restore();
     }
 
-    seriesList.forEach((s) => {
+    // Draw all NAV curves (benchmarks/constituents first, primary on top)
+    [...seriesList].reverse().forEach((s) => {
       ctx.save();
       ctx.strokeStyle = s.color;
       ctx.lineWidth = s.lineWidth || 2;
-      if (s.isDashed) {
-        ctx.setLineDash([5, 4]);
+      if (s.dashPattern) {
+        ctx.setLineDash(s.dashPattern);
       }
       ctx.beginPath();
       for (let i = 0; i < s.navs.length; i++) {
@@ -1063,41 +1170,109 @@
       ctx.restore();
     });
 
+    // Underwater Drawdown Sub-Pane
+    if (showDrawdown && drawdownPct.length > 1) {
+      const minDd = Math.min(-3.0, ...drawdownPct.filter(Number.isFinite)) * 1.12;
+      const yDdFn = (ddVal) => ddTop + (Math.abs(ddVal) / Math.abs(minDd)) * ddH;
+
+      // Sub-pane frame & 0% ceiling
+      ctx.strokeStyle = "rgba(244, 63, 94, 0.25)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, ddTop);
+      ctx.lineTo(pad.left + plotW, ddTop);
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+      ctx.beginPath();
+      ctx.moveTo(pad.left, ddTop + ddH);
+      ctx.lineTo(pad.left + plotW, ddTop + ddH);
+      ctx.stroke();
+
+      ctx.fillStyle = "#64748b";
+      ctx.font = "9.5px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText("Underwater Drawdown", pad.left + 2, ddTop - 4);
+
+      ctx.font = "10px monospace";
+      ctx.fillText("0.0%", pad.left + plotW + 6, ddTop + 4);
+      ctx.fillStyle = "#f43f5e";
+      ctx.fillText(`${minDd.toFixed(1)}%`, pad.left + plotW + 6, ddTop + ddH + 2);
+
+      // Shaded red underwater area
+      ctx.save();
+      const ddGrad = ctx.createLinearGradient(0, ddTop, 0, ddTop + ddH);
+      ddGrad.addColorStop(0, "rgba(244, 63, 94, 0.10)");
+      ddGrad.addColorStop(1, "rgba(244, 63, 94, 0.32)");
+      ctx.fillStyle = ddGrad;
+      ctx.beginPath();
+      ctx.moveTo(xFn(0), ddTop);
+      for (let i = 0; i < drawdownPct.length; i++) {
+        ctx.lineTo(xFn(i), yDdFn(drawdownPct[i]));
+      }
+      ctx.lineTo(xFn(drawdownPct.length - 1), ddTop);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      for (let i = 0; i < drawdownPct.length; i++) {
+        const x = xFn(i);
+        const y = yDdFn(drawdownPct[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // X-axis Dates
     ctx.fillStyle = "#64748b";
     ctx.font = "10.5px sans-serif";
     ctx.textAlign = "center";
     const xLabelCount = Math.min(6, maxPoints);
     for (let l = 0; l < xLabelCount; l++) {
-      const idx = Math.round((l / (xLabelCount - 1)) * (maxPoints - 1));
+      const idx = xLabelCount === 1 ? 0 : Math.round((l / (xLabelCount - 1)) * (maxPoints - 1));
       const x = xFn(idx);
       const dStr = formatTimelineLabel(dates[idx] || "");
-      ctx.fillText(dStr, x, height - 10);
+      ctx.fillText(dStr, x, height - 8);
     }
 
+    // Top Legend (wrapping onto 2nd row if wide)
     let legendX = pad.left;
+    let legendY = 16;
     ctx.font = "11px sans-serif";
     seriesList.forEach((s) => {
+      const endNav = s.navs[s.navs.length - 1];
+      const pct = (endNav - 1.0) * 100;
+      const retStr = Number.isFinite(pct) ? `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%` : "";
+      const text = `${s.name} (${retStr})`;
+      const itemW = ctx.measureText(text).width + 34;
+      if (legendX + itemW > width - 12 && legendX > pad.left) {
+        legendX = pad.left;
+        legendY += 15;
+      }
       ctx.fillStyle = s.color;
-      ctx.fillRect(legendX, 14, 12, 4);
-
+      ctx.fillRect(legendX, legendY - 5, 12, 3.5);
       ctx.fillStyle = "#e2e8f0";
       ctx.textAlign = "left";
-      const retStr = s.navs.length ? `${((s.navs[s.navs.length - 1] - 1.0) * 100 >= 0 ? "+" : "") + ((s.navs[s.navs.length - 1] - 1.0) * 100).toFixed(1)}%` : "";
-      const text = `${s.name} (${retStr})`;
-      ctx.fillText(text, legendX + 16, 20);
-      legendX += ctx.measureText(text).width + 24;
+      ctx.fillText(text, legendX + 16, legendY);
+      legendX += itemW;
     });
 
     canvas._equityMeta = {
       pad,
       plotW,
-      plotH,
+      plotH: navH,
       maxPoints,
       dates,
       seriesList,
+      drawdownPct,
       xFn,
       yFn,
     };
+    bindEquityCanvasHover(canvas);
   }
 
   window.StockAppCharts = {

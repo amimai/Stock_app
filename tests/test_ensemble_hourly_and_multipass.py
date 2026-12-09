@@ -862,14 +862,14 @@ class TestEnsembleGpuEvictionDeviceSync(unittest.TestCase):
 
     def test_offload_and_sync_screener_device_helpers(self) -> None:
         import torch
-        from stock_app.inference import _offload_screener_to_cpu, sync_screener_device
+        from stock_app.inference import _offload_screener_to_cpu, select_compute_device, sync_screener_device
 
         class _DummyScreener:
             def __init__(self, dev: torch.device) -> None:
                 self.device = dev
                 self.model = torch.nn.Linear(4, 2).to(dev)
 
-        init_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        init_dev = torch.device(select_compute_device("auto"))
         scr = _DummyScreener(init_dev)
 
         # Simulate legacy bug: model moved to cpu while scr.device still points to init_dev
@@ -960,7 +960,9 @@ class TestEnsembleGpuEvictionDeviceSync(unittest.TestCase):
         if mps_cls is None:
             self.skipTest("MultiPassScreener not available")
 
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        from stock_app.inference import select_compute_device
+
+        dev = torch.device(select_compute_device("auto"))
         executed_members: List[str] = []
 
         class _FakeModelScreener:
@@ -1368,6 +1370,734 @@ class TestMixedModelAndEnsembleBacktest(unittest.TestCase):
         )
         self.assertEqual(preview["member_run_ids"], ["ckpt_a", "ckpt_b", "ckpt_c"])
         self.assertEqual(len(preview["weights"]), 3)
+
+
+# =====================================================================
+# 8. Universal Model Performance Graphs, CAPM Metrics & Multi-Pass Backtest Tests
+# =====================================================================
+
+class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
+    """Tests v5 DB migration, CAPM factor math invariants, multi-pass backtesting, and NPZ graph synthesis."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.temp_dir.name)
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_v5_model_evaluations_schema_and_migration(self) -> None:
+        import sqlite3
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        db_file = self.tmp_path / "legacy_v4.db"
+
+        # Pre-seed a v4 model_evaluations table WITHOUT the v5 multi-pass / CAPM columns
+        conn = sqlite3.connect(db_file)
+        conn.execute(
+            """
+            CREATE TABLE model_evaluations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                config_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                trading_days INTEGER NOT NULL,
+                queries_per_date INTEGER NOT NULL,
+                top_k INTEGER NOT NULL DEFAULT 5,
+                is_strictly_oos INTEGER NOT NULL DEFAULT 1,
+                metrics_json TEXT NOT NULL,
+                equity_curves_json TEXT NOT NULL,
+                members_snapshot_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO model_evaluations (
+                config_id, kind, created_at, window_start, window_end, trading_days, queries_per_date,
+                top_k, is_strictly_oos, metrics_json, equity_curves_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("legacy_ckpt", "single", "2026-10-01T00:00:00Z", "2026-07-01", "2026-09-30", 63, 256, 5, 1, '{"ic":0.05}', '{}'),
+        )
+        conn.commit()
+        conn.close()
+
+        # Opening StockAppDatabase must auto-migrate the 6 v5 columns cleanly
+        db = db_cls(db_file)
+        legacy_rows = db.get_model_evaluations("legacy_ckpt")
+        self.assertEqual(len(legacy_rows), 1)
+        self.assertEqual(legacy_rows[0]["screen_mode"], "single")
+        self.assertEqual(legacy_rows[0]["num_passes"], 1)
+        self.assertAlmostEqual(legacy_rows[0]["risk_free_rate"], 0.04)
+        self.assertEqual(legacy_rows[0]["eval_source"], "rolling_backtest")
+
+        # Save a multi-pass evaluation row with custom T-bill rate and ranking mode
+        saved = db.save_model_evaluation(
+            config_id="mp_ckpt",
+            kind="single",
+            window_start="2026-07-01",
+            window_end="2026-09-30",
+            trading_days=63,
+            queries_per_date=256,
+            top_k=5,
+            is_strictly_oos=True,
+            metrics={"alpha": 0.032, "alpha_annualized": 0.135, "beta": 0.88, "sharpe": 1.94},
+            equity_curves={"schema_version": 2, "portfolio_nav": [1.0, 1.04]},
+            screen_mode="multi_pass",
+            num_passes=6,
+            cohort_fraction=0.5,
+            ranking_mode="conviction",
+            risk_free_rate=0.045,
+            eval_source="rolling_backtest",
+        )
+        self.assertEqual(saved["screen_mode"], "multi_pass")
+        self.assertEqual(saved["num_passes"], 6)
+        self.assertAlmostEqual(saved["cohort_fraction"], 0.5)
+        self.assertEqual(saved["ranking_mode"], "conviction")
+        self.assertAlmostEqual(saved["risk_free_rate"], 0.045)
+
+    def test_capm_spy_identity_and_tbill_sharpe_monotonicity(self) -> None:
+        """Holding SPY in staggered 1d and 5d tranches must yield beta=1.0 and alpha=0.0 vs SPY."""
+        import pandas as pd
+        from stock_app.optimizer import build_spy_forward_returns, compute_portfolio_curve_and_risk
+
+        rng = np.random.default_rng(123)
+        n_bars = 90
+        spy_dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-03-02", periods=n_bars)]
+        daily_rets = rng.normal(0.0008, 0.011, size=n_bars)
+        spy_closes = 500.0 * np.cumprod(1.0 + daily_rets)
+
+        milestones = [1, 5]
+        spy_fwd = build_spy_forward_returns(spy_dates, spy_closes, milestones)
+
+        # Build 60 evaluation dates where every positive candidate has SPY's exact m-step log return
+        eval_dates = spy_dates[:60]
+        q_per_date = 6
+        quantiles = [0.1, 0.25, 0.5, 0.75, 0.9]
+        dates_vec = np.repeat(np.asarray(eval_dates, dtype=object), q_per_date)
+        y_true = np.zeros((len(dates_vec), 2), dtype=np.float32)
+        y_pred = np.zeros((len(dates_vec), 2, len(quantiles)), dtype=np.float32)
+
+        for row_i, ds in enumerate(dates_vec):
+            idx_bar = spy_dates.index(str(ds))
+            for h_i, m_val in enumerate(milestones):
+                log_ret = float(np.log(spy_closes[idx_bar + m_val] / spy_closes[idx_bar]))
+                y_true[row_i, h_i] = log_ret
+                # Positive median forecast so all days invest 100% of the 1/m tranche
+                y_pred[row_i, h_i, :] = np.array([0.002, 0.006, 0.010, 0.015, 0.020], dtype=np.float32)
+
+        res_rf0 = compute_portfolio_curve_and_risk(
+            y_pred=y_pred, y_true=y_true, dates=dates_vec, quantiles=quantiles,
+            milestones=milestones, top_k=5, spy_forward_returns=spy_fwd, risk_free_rate=0.0,
+        )
+        res_rf4 = compute_portfolio_curve_and_risk(
+            y_pred=y_pred, y_true=y_true, dates=dates_vec, quantiles=quantiles,
+            milestones=milestones, top_k=5, spy_forward_returns=spy_fwd, risk_free_rate=0.04,
+        )
+        res_rf8 = compute_portfolio_curve_and_risk(
+            y_pred=y_pred, y_true=y_true, dates=dates_vec, quantiles=quantiles,
+            milestones=milestones, top_k=5, spy_forward_returns=spy_fwd, risk_free_rate=0.08,
+        )
+
+        for hk in ("1d", "5d"):
+            c = res_rf4[hk]
+            self.assertAlmostEqual(c["beta"], 1.0, places=4)
+            self.assertAlmostEqual(c["alpha"], 0.0, places=4)
+            self.assertAlmostEqual(c["alpha_annualized"], 0.0, places=4)
+            self.assertAlmostEqual(c["r_squared"], 1.0, places=4)
+            self.assertAlmostEqual(c["actual_return"], c["benchmark_return"], places=5)
+            self.assertTrue(all(dd >= -1e-9 for dd in c["drawdown_curve"]))
+            # Higher T-bill hurdle strictly decreases annualized Sharpe
+            self.assertGreater(res_rf0[hk]["sharpe"], res_rf4[hk]["sharpe"])
+            self.assertGreater(res_rf4[hk]["sharpe"], res_rf8[hk]["sharpe"])
+
+    def test_single_vs_multipass_backtester_and_comparison_overlay(self) -> None:
+        import pandas as pd
+        from stock_app.backtester import RollingBacktester
+
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        db = db_cls(self.tmp_path / "bt_multipass.db")
+        ckpt_file = self.tmp_path / "dummy_ckpt.pt"
+        ckpt_file.write_bytes(b"stub")
+
+        dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-06-01", periods=25)]
+        eval_dates = dates[:18]
+        tickers = [f"STK{i:02d}" for i in range(24)]
+
+        class _StubScreener:
+            device = "cpu"
+            quantiles = [0.1, 0.25, 0.5, 0.75, 0.9]
+            hp = {"milestones": [1, 2], "val_end": "2026-01-01"}
+
+        class _StubEngine:
+            def resolve_screener_and_run_id(self, r: str, **kw: Any) -> Any:
+                return _StubScreener(), ckpt_file, r
+
+        bt = RollingBacktester(
+            registry=None,
+            market_data=None,
+            inference_engine=_StubEngine(),
+            eval_cache_dir=self.tmp_path / "cache_mp",
+        )
+        bt._calendar_cache = dates
+        spy_closes = 450.0 * np.cumprod(1.0 + np.linspace(0.001, -0.0005, len(dates)))
+        bt._spy_series_cache = (dates, spy_closes)
+        bt.get_or_build_shared_universe_store = lambda **kw: type("S", (), {"tickers": tickers})()  # type: ignore[method-assign]
+
+        def _fake_raw_1d(screener: Any, store: Any, eval_dates: List[str], milestones: List[int], queries_per_date: int, full_universe: bool, device: Any, job_ctx: Any = None, seed: int = 42) -> Any:
+            rng = np.random.default_rng(seed)
+            q_take = len(tickers) if full_universe else min(len(tickers), queries_per_date)
+            P, T, D, K = [], [], [], []
+            for d_idx, ds in enumerate(eval_dates):
+                chosen = tickers if full_universe else list(rng.choice(tickers, size=q_take, replace=False))
+                for sym in chosen:
+                    s_num = int(sym[3:])
+                    true_1d = 0.008 if s_num < 5 else (-0.003 + 0.0002 * ((s_num + d_idx) % 7))
+                    true_2d = true_1d * 1.8
+                    # True signal + pass-dependent context noise (averaged out by multi-pass!)
+                    noise = float(rng.normal(0.0, 0.009))
+                    med_1d = true_1d + noise
+                    med_2d = true_2d + noise * 1.3
+                    q_1d = np.array([med_1d - 0.02, med_1d - 0.01, med_1d, med_1d + 0.01, med_1d + 0.025], dtype=np.float32)
+                    q_2d = np.array([med_2d - 0.03, med_2d - 0.015, med_2d, med_2d + 0.015, med_2d + 0.035], dtype=np.float32)
+                    P.append(np.stack([q_1d, q_2d], axis=0))
+                    T.append(np.array([true_1d, true_2d], dtype=np.float32))
+                    D.append(ds)
+                    K.append(sym)
+            return np.stack(P, axis=0), np.stack(T, axis=0), np.asarray(D, dtype=object), np.asarray(K, dtype=object)
+
+        bt._compute_raw_predictions_1d = _fake_raw_1d  # type: ignore[method-assign]
+
+        ev = bt.evaluate_single_model(
+            db=db,
+            run_id="test_mp_model",
+            trading_days=18,
+            queries_per_date=20,
+            full_universe=False,
+            screen_mode="multi_pass",
+            num_passes=4,
+            cohort_fraction=0.5,
+            ranking_mode="conviction",
+            risk_free_rate=0.045,
+            compare_single_vs_multipass=True,
+        )
+
+        self.assertEqual(ev["screen_mode"], "multi_pass")
+        self.assertEqual(ev["num_passes"], 4)
+        self.assertAlmostEqual(ev["cohort_fraction"], 0.5)
+        self.assertEqual(ev["ranking_mode"], "conviction")
+        self.assertIsNotNone(ev["_hit_rates"])
+        self.assertIsNotNone(ev["mode_comparison"])
+        self.assertEqual(ev["equity_curves"]["schema_version"], 2)
+        self.assertIn("single_screen_blend", ev["equity_curves"])
+        self.assertIn("multi_pass_blend", ev["equity_curves"])
+        self.assertIn("drawdown_curve", ev["equity_curves"]["per_horizon"]["2d"]["top5"])
+
+        stored = db.get_model_evaluations("test_mp_model")
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["screen_mode"], "multi_pass")
+        self.assertEqual(stored[0]["num_passes"], 4)
+        self.assertIn("alpha_annualized", stored[0]["metrics"])
+        self.assertIn("beta", stored[0]["metrics"])
+
+    def test_npz_zero_gpu_graph_synthesis_and_evaluations_api(self) -> None:
+        import json as _json
+        import torch
+        from stock_app.bridge import MLStockBridge
+        from stock_app.model_registry import ModelRegistry
+
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        db = db_cls(self.tmp_path / "npz_synth.db")
+
+        ckpts_dir = self.tmp_path / "checkpoints"
+        run_id = "2026-11-25_12-00-00_synth_npz_run"
+        run_dir = ckpts_dir / run_id
+        run_dir.mkdir(parents=True)
+
+        ckpt_pt = run_dir / "patchtst_best.pt"
+        torch.save(
+            {
+                "run_id": run_id,
+                "epoch": 30,
+                "best_epoch": 30,
+                "best_val_loss": 0.012,
+                "hyperparameters": {
+                    "milestones": [1, 2, 5],
+                    "quantiles": [0.1, 0.25, 0.5, 0.75, 0.9],
+                    "queries_per_date": 16,
+                    "num_features": 20,
+                },
+                "model_state_dict": {},
+            },
+            ckpt_pt,
+        )
+        (run_dir / "run_summary.json").write_text(
+            _json.dumps({"run_id": run_id, "status": "completed", "test_metrics": {"ic_median": 0.072}}),
+            encoding="utf-8",
+        )
+
+        # Create test_predictions.npz (20 dates x 16 stocks/date x 3 horizons x 5 quantiles)
+        rng = np.random.default_rng(77)
+        n_samples = 20 * 16
+        med = rng.normal(0.004, 0.015, size=(n_samples, 3)).astype(np.float32)
+        preds = np.stack([med - 0.02, med - 0.01, med, med + 0.01, med + 0.02], axis=-1)
+        targets = (med * 0.6 + rng.normal(0.0, 0.01, size=(n_samples, 3))).astype(np.float32)
+        np.savez_compressed(
+            run_dir / "test_predictions.npz",
+            preds=preds,
+            targets=targets,
+            milestones=np.array([1, 2, 5], dtype=np.int32),
+            quantiles=np.array([0.1, 0.25, 0.5, 0.75, 0.9], dtype=np.float32),
+        )
+
+        reg = ModelRegistry(checkpoints_dir=ckpts_dir, default_checkpoint=ckpt_pt)
+        models = reg.list_available_models(active_run_id=run_id, db=db)
+        m_item = next(m for m in models if m["run_id"] == run_id)
+        self.assertIsNone(m_item["rolling_3m_eval"])
+        self.assertIsNotNone(m_item["checkpoint_npz_metrics"])
+        self.assertIn("alpha", m_item["checkpoint_npz_metrics"])
+        self.assertIn("alpha_annualized", m_item["checkpoint_npz_metrics"])
+        self.assertIn("beta", m_item["checkpoint_npz_metrics"])
+        self.assertIn("sharpe", m_item["checkpoint_npz_metrics"])
+
+        detail = reg.get_model_detail(run_id, active_run_id=run_id, db=db)
+        self.assertTrue(detail["ok"])
+        self.assertEqual(len(detail["evaluations_history"]), 1)
+        self.assertEqual(detail["evaluations_history"][0]["eval_source"], "checkpoint_npz")
+        self.assertEqual(detail["equity_curves"]["schema_version"], 2)
+        self.assertGreater(len(detail["equity_curves"]["portfolio_nav"]), 10)
+        self.assertIn("drawdown_curve", detail["equity_curves"])
+
+        hist_resp = reg.get_model_evaluations_history(run_id, active_run_id=run_id, db=db)
+        self.assertTrue(hist_resp["ok"])
+        self.assertEqual(hist_resp["count"], 1)
+
+    def test_backtester_query_chunking_and_three_stage_oom_recovery(self) -> None:
+        """Verifies non-degenerate query chunking, GPU cache trim, Stage-2 micro-chunk retry, and Stage-3 CPU fallback."""
+        import torch
+        from stock_app.backtester import RollingBacktester
+        from stock_app.inference import InferenceEngine
+
+        # 1. Query chunk range splitting merges degenerate M==1 tail
+        self.assertEqual(RollingBacktester._build_query_chunk_ranges(257, 128), [(0, 128), (128, 257)])
+        self.assertEqual(RollingBacktester._build_query_chunk_ranges(256, 128), [(0, 128), (128, 256)])
+        self.assertEqual(RollingBacktester._build_query_chunk_ranges(1, 128), [(0, 1)])
+
+        # Cross-query / factor-decomposed models default to 256-query chunks; standard models to 128
+        plain_model = type("PlainM", (), {"query_blocks": [], "factor_decomposed_head": False})()
+        cross_q_model = type("CrossQM", (), {"query_blocks": [object()], "factor_decomposed_head": True})()
+        self.assertEqual(RollingBacktester._default_query_chunk_size(plain_model, 256), 128)
+        self.assertEqual(RollingBacktester._default_query_chunk_size(cross_q_model, 256), 256)
+
+        # 2. InferenceEngine.trim_gpu_cache_for_backtest offloads idle models while keeping active path
+        keep_p = self.tmp_path / "keep.pt"
+        idle_p = self.tmp_path / "idle.pt"
+        keep_p.write_bytes(b"1")
+        idle_p.write_bytes(b"2")
+        eng = InferenceEngine(registry=None, market_data=None, device_pref="cpu", max_gpu_models=4)
+        s_keep = type("S", (), {"device": torch.device("cpu"), "model": torch.nn.Linear(2, 2)})()
+        s_idle = type("S", (), {"device": torch.device("cpu"), "model": torch.nn.Linear(2, 2)})()
+        eng._screeners[str(keep_p.resolve())] = (s_keep, 1.0)  # type: ignore[assignment]
+        eng._screeners[str(idle_p.resolve())] = (s_idle, 1.0)  # type: ignore[assignment]
+        if torch.cuda.is_available():
+            trimmed = eng.trim_gpu_cache_for_backtest(keep_path=keep_p, force=True)
+            self.assertEqual(trimmed, 1)
+            self.assertIn(str(keep_p.resolve()), eng._screeners)
+            self.assertNotIn(str(idle_p.resolve()), eng._screeners)
+
+        # 3. Stage 2 OOM Recovery (Stage 1 OOM -> Stage 2 succeeds with date_batch_size=1, query_chunk_size=32)
+        trim_calls: List[bool] = []
+
+        class _StubEng:
+            def trim_gpu_cache_for_backtest(self, keep_path: Any = None, min_free_mb: int = 1500, force: bool = False) -> int:
+                trim_calls.append(force)
+                return 1 if force else 0
+
+        bt = RollingBacktester(
+            registry=None,
+            market_data=None,
+            inference_engine=_StubEng(),
+            eval_cache_dir=self.tmp_path / "oom_cache",
+        )
+        attempts: List[Tuple[str, Optional[int], Optional[int]]] = []
+
+        def _stage2_succeeds(
+            screener: Any,
+            store: Any,
+            eval_dates: List[str],
+            milestones: List[int],
+            queries_per_date: int,
+            full_universe: bool,
+            device: torch.device,
+            job_ctx: Any = None,
+            seed: int = 42,
+            date_batch_size: int = 1,
+            query_chunk_size: Optional[int] = None,
+        ) -> Any:
+            attempts.append((device.type, date_batch_size, query_chunk_size))
+            if len(attempts) == 1:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 248.00 MiB.")
+            return (
+                np.zeros((4, 2, 3), dtype=np.float32),
+                np.zeros((4, 2), dtype=np.float32),
+                np.array(["2026-09-01"] * 4, dtype=object),
+                np.array(["AAPL", "MSFT", "NVDA", "AMZN"], dtype=object),
+            )
+
+        bt._compute_raw_predictions_1d = _stage2_succeeds  # type: ignore[method-assign]
+        fake_scr = type(
+            "FakeScr",
+            (),
+            {"device": torch.device("cuda"), "model": torch.nn.Linear(2, 2), "checkpoint_path": keep_p},
+        )()
+        p_out, _, _, _ = bt._run_raw_pass_with_oom_recovery(
+            screener=fake_scr,
+            store=object(),
+            is_dual=False,
+            eval_dates=["2026-09-01"],
+            milestones=[1, 2],
+            queries_per_date=64,
+            full_universe=False,
+        )
+        self.assertEqual(p_out.shape, (4, 2, 3))
+        self.assertEqual(attempts, [("cuda", 1, None), ("cuda", 1, 32)])
+        self.assertIn(True, trim_calls)
+
+        # 4. Stage 3 OOM Recovery (Stage 1 & Stage 2 OOM -> Stage 3 offloads to CPU and completes cleanly)
+        attempts3: List[Tuple[str, Optional[int], Optional[int]]] = []
+
+        def _stage3_cpu_succeeds(
+            screener: Any,
+            store: Any,
+            eval_dates: List[str],
+            milestones: List[int],
+            queries_per_date: int,
+            full_universe: bool,
+            device: torch.device,
+            job_ctx: Any = None,
+            seed: int = 42,
+            date_batch_size: int = 1,
+            query_chunk_size: Optional[int] = None,
+        ) -> Any:
+            attempts3.append((device.type, date_batch_size, query_chunk_size))
+            if device.type == "cuda":
+                raise RuntimeError("CUDA out of memory. Tried to allocate 64.00 MiB.")
+            return (
+                np.ones((4, 2, 3), dtype=np.float32),
+                np.zeros((4, 2), dtype=np.float32),
+                np.array(["2026-09-01"] * 4, dtype=object),
+                np.array(["AAPL", "MSFT", "NVDA", "AMZN"], dtype=object),
+            )
+
+        bt._compute_raw_predictions_1d = _stage3_cpu_succeeds  # type: ignore[method-assign]
+        fake_scr2 = type(
+            "FakeScr2",
+            (),
+            {"device": torch.device("cuda"), "model": torch.nn.Linear(2, 2), "checkpoint_path": keep_p},
+        )()
+        p_out3, _, _, _ = bt._run_raw_pass_with_oom_recovery(
+            screener=fake_scr2,
+            store=object(),
+            is_dual=False,
+            eval_dates=["2026-09-01"],
+            milestones=[1, 2],
+            queries_per_date=64,
+            full_universe=False,
+        )
+        self.assertEqual(p_out3.shape, (4, 2, 3))
+        self.assertEqual(attempts3, [("cuda", 1, None), ("cuda", 1, 32), ("cpu", 2, 128)])
+        self.assertEqual(fake_scr2.device.type, "cpu")
+
+    def test_multipass_regional_subcohort_shuffling_and_consensus_divergence(self) -> None:
+        """Verifies regional sub-cohort shuffling, consensus ranking divergence, and cache version bump."""
+        from stock_app.backtester import RollingBacktester
+        from stock_app.optimizer import compute_backtest_ranking_scores
+
+        bt = RollingBacktester(
+            registry=None,
+            market_data=None,
+            inference_engine=None,
+            eval_cache_dir=self.tmp_path / "mp_v2_cache",
+        )
+
+        # 1. Synthetic 3-region UniverseDataStore (AMER=12, APAC=8, EMEA=6 + 2 context anchors SPY, ^VIX)
+        amer = [f"US{i:02d}" for i in range(12)]
+        apac = [f"JP{i:02d}.T" for i in range(8)]
+        emea = [f"EU{i:02d}.L" for i in range(6)]
+        anchors = ["SPY", "^VIX"]
+        all_tickers = amer + apac + emea + anchors
+        N = len(all_tickers)
+        T, F = 10, 4
+        regions = ["AMER"] * len(amer) + ["APAC"] * len(apac) + ["EMEA"] * len(emea) + ["AMER", "AMER"]
+        ctx_flags = [t in anchors for t in all_tickers]
+        dates_list = [f"2026-09-{d+1:02d}" for d in range(T)]
+        store = type(
+            "FakeStore",
+            (),
+            {
+                "tickers": list(all_tickers),
+                "ticker_to_idx": {t: i for i, t in enumerate(all_tickers)},
+                "features": [np.full((T, F), float(i), dtype=np.float32) for i in range(N)],
+                "targets": [np.zeros((T, 2), dtype=np.float32) for _ in range(N)],
+                "date_strings": [list(dates_list) for _ in range(N)],
+                "raw_close": [np.ones(T, dtype=np.float32) * 100.0 for _ in range(N)],
+                "raw_timestamps": [np.arange(T, dtype=np.int64) for _ in range(N)],
+                "ticker_meta": [[i, 0, 0, 0] for i in range(N)],
+                "session_regions": regions,
+                "is_context_only": ctx_flags,
+            },
+        )()
+
+        # Even if cohort_fraction=0.5 is requested in multi-pass, must subsample ~50% per region
+        cohorts = bt._build_balanced_regional_cohorts(store, num_passes=6, cohort_fraction=0.5, seed=42)
+        self.assertEqual(len(cohorts), 6)
+
+        pass_sets = []
+        tradable_counts: Dict[str, int] = {t: 0 for t in (amer + apac + emea)}
+        for idxs in cohorts:
+            sub = bt._build_subcohort_store_view(store, idxs)
+            self.assertTrue(getattr(sub, "_is_temp_subcohort", False))
+            self.assertEqual(len(sub.features), len(idxs))
+            self.assertEqual(len(sub.targets), len(idxs))
+            self.assertEqual(len(sub.session_regions), len(idxs))
+            sub_set = set(sub.tickers)
+            pass_sets.append(frozenset(sub_set))
+            # Context anchors preserved in every pass
+            for a in anchors:
+                self.assertIn(a, sub_set)
+            # Each region strictly subsampled (~50%)
+            n_amer = sum(1 for t in amer if t in sub_set)
+            n_apac = sum(1 for t in apac if t in sub_set)
+            n_emea = sum(1 for t in emea if t in sub_set)
+            self.assertLess(n_amer, len(amer))
+            self.assertLess(n_apac, len(apac))
+            self.assertLess(n_emea, len(emea))
+            self.assertGreaterEqual(n_amer, 4)
+            self.assertGreaterEqual(n_apac, 3)
+            self.assertGreaterEqual(n_emea, 2)
+            for t in tradable_counts:
+                if t in sub_set:
+                    tradable_counts[t] += 1
+
+        # Distinct cohorts across passes and balanced appearances per stock
+        self.assertEqual(len(set(pass_sets)), 6)
+        counts_vals = list(tradable_counts.values())
+        self.assertLessEqual(max(counts_vals) - min(counts_vals), 1)
+        self.assertGreaterEqual(min(counts_vals), 2)
+
+        # Even if cohort_fraction=1.0 is passed, _build_balanced_regional_cohorts caps at <= 85%
+        cohorts_cap = bt._build_balanced_regional_cohorts(store, num_passes=6, cohort_fraction=1.0, seed=42)
+        for idxs in cohorts_cap:
+            sub_set = {store.tickers[i] for i in idxs}
+            self.assertLess(sum(1 for t in amer if t in sub_set), len(amer))
+            self.assertLess(sum(1 for t in apac if t in sub_set), len(apac))
+            self.assertLess(sum(1 for t in emea if t in sub_set), len(emea))
+
+        # 2. Multi-pass consensus ranking multiplier diverges from 1-Pass raw ranking
+        # Stock 0: slightly higher q50 (0.025) but 0% hit_rate; Stock 1: q50=0.020 but 100% hit_rate
+        quantiles = [0.1, 0.25, 0.5, 0.75, 0.9]
+        y_pred = np.array(
+            [
+                [[0.005, 0.015, 0.025, 0.035, 0.045]],
+                [[0.002, 0.011, 0.020, 0.029, 0.038]],
+            ],
+            dtype=np.float32,
+        )
+        hr = np.array([[0.0], [1.0]], dtype=np.float32)
+        sc = np.array([[0.5], [1.0]], dtype=np.float32)
+
+        for mode in ("q50", "cone_sharpe", "convexity"):
+            s_1p, _ = compute_backtest_ranking_scores(y_pred, quantiles=quantiles, ranking_mode=mode, hit_rates=None)
+            s_mp, _ = compute_backtest_ranking_scores(
+                y_pred, quantiles=quantiles, ranking_mode=mode, hit_rates=hr, sign_consistency=sc
+            )
+            # Single-pass prefers stock 0; multi-pass consensus prefers stock 1
+            self.assertGreater(float(s_1p[0, 0]), float(s_1p[1, 0]), f"1-pass {mode} should prefer stock 0")
+            self.assertGreater(float(s_mp[1, 0]), float(s_mp[0, 0]), f"multi-pass {mode} should prefer stock 1")
+
+        # 3. Cache filename uses _mpv2_ suffix for multi-pass so stale identical caches are bypassed
+        p_single = bt._get_cache_path("run_x", 1000.0, "2026-08-01", "2026-10-30", 64, True, num_passes=1, cohort_fraction=1.0)
+        p_multi = bt._get_cache_path("run_x", 1000.0, "2026-08-01", "2026-10-30", 64, True, num_passes=6, cohort_fraction=0.5)
+        self.assertNotIn("_mpv2_", p_single.name)
+        self.assertIn("_mpv2_p6_c50", p_multi.name)
+        self.assertNotEqual(p_single.name, p_multi.name)
+
+    def test_long_short_backtesting_borrow_cost_and_ensemble_optimizer(self) -> None:
+        """Verifies Long/Short & Short-Only sizing, bearish ranking, borrow cost, ensemble optimizer, and DB persistence."""
+        from stock_app.optimizer import (
+            compute_portfolio_curve_and_risk,
+            compute_short_ranking_scores,
+            normalize_book_sizing,
+            optimize_ensemble_weights,
+        )
+
+        # 1. Book sizing normalization
+        self.assertEqual(normalize_book_sizing(5, 0)[:3], (5, 0, "long_only"))
+        self.assertEqual(normalize_book_sizing(5, 5)[:3], (5, 5, "long_short"))
+        lk, sk, mode, lw, sw, _ = normalize_book_sizing(10, 5)
+        self.assertEqual((lk, sk, mode), (10, 5, "long_short"))
+        self.assertAlmostEqual(lw, 10.0 / 15.0, places=5)
+        self.assertAlmostEqual(sw, 5.0 / 15.0, places=5)
+        self.assertEqual(normalize_book_sizing(0, 5)[:3], (0, 5, "short_only"))
+        self.assertEqual(normalize_book_sizing(0, 0, top_k=5)[:3], (5, 0, "long_only"))
+
+        # 2. Bearish ranking scores + multi-pass short_hit_rates consensus
+        quantiles = [0.1, 0.25, 0.5, 0.75, 0.9]
+        y_p_short = np.array(
+            [
+                [[-0.045, -0.035, -0.025, -0.015, -0.005]],  # Stock 0: more negative q50, 0% short hit rate
+                [[-0.038, -0.029, -0.020, -0.011, -0.002]],  # Stock 1: slightly less negative q50, 100% short hit rate
+                [[0.005, 0.010, 0.015, 0.020, 0.025]],       # Stock 2: bullish (gated out of shorts)
+            ],
+            dtype=np.float32,
+        )
+        shr = np.array([[0.0], [1.0], [0.0]], dtype=np.float32)
+        sc = np.array([[0.5], [1.0], [1.0]], dtype=np.float32)
+        for rmode in ("q50", "cone_sharpe", "convexity"):
+            s_1p, ng_1p = compute_short_ranking_scores(y_p_short, quantiles=quantiles, ranking_mode=rmode)
+            s_mp, _ = compute_short_ranking_scores(
+                y_p_short, quantiles=quantiles, ranking_mode=rmode, short_hit_rates=shr, sign_consistency=sc
+            )
+            self.assertTrue(bool(ng_1p[0, 0]) and bool(ng_1p[1, 0]) and not bool(ng_1p[2, 0]))
+            self.assertGreater(float(s_1p[0, 0]), float(s_1p[1, 0]))
+            self.assertGreater(float(s_mp[1, 0]), float(s_mp[0, 0]))
+
+        # 3. Portfolio curve math: bullish stocks rise +2%/day, bearish stocks fall -2%/day
+        n_days = 12
+        n_stocks = 12
+        preds_list, targets_list, dates_list = [], [], []
+        for d in range(n_days):
+            ds = f"2026-09-{d + 1:02d}"
+            for s in range(n_stocks):
+                if s < 5:
+                    med, real_r = 0.020, 0.020
+                elif s < 10:
+                    med, real_r = -0.020, -0.020
+                else:
+                    med, real_r = 0.001, 0.000
+                q_row = np.array([med - 0.015, med - 0.008, med, med + 0.008, med + 0.015], dtype=np.float32)
+                preds_list.append(np.stack([q_row, q_row], axis=0))
+                targets_list.append(np.array([real_r, real_r * 1.5], dtype=np.float32))
+                dates_list.append(ds)
+        yp_all = np.stack(preds_list, axis=0)
+        yt_all = np.stack(targets_list, axis=0)
+        dt_all = np.array(dates_list, dtype=object)
+
+        ls_0 = compute_portfolio_curve_and_risk(
+            yp_all, yt_all, dt_all, quantiles, [1, 2],
+            long_k=5, short_k=5, short_borrow_rate=0.0,
+        )["1d"]
+        ls_hi_borrow = compute_portfolio_curve_and_risk(
+            yp_all, yt_all, dt_all, quantiles, [1, 2],
+            long_k=5, short_k=5, short_borrow_rate=0.15,
+        )["1d"]
+        so_0 = compute_portfolio_curve_and_risk(
+            yp_all, yt_all, dt_all, quantiles, [1, 2],
+            long_k=0, short_k=5, short_borrow_rate=0.0,
+        )["1d"]
+
+        self.assertEqual(ls_0["position_mode"], "long_short")
+        self.assertGreater(ls_0["actual_return"], 0.15)
+        self.assertGreater(ls_0["long_leg_return"], 0.15)
+        self.assertGreater(ls_0["short_leg_return"], 0.15)
+        self.assertGreater(ls_0["short_leg_return"], ls_hi_borrow["short_leg_return"])
+        self.assertGreater(ls_0["actual_return"], ls_hi_borrow["actual_return"])
+        self.assertEqual(so_0["position_mode"], "short_only")
+        self.assertGreater(so_0["actual_return"], 0.15)
+
+        # 4. Ensemble optimizer supports Long/Short top_k_sharpe objective
+        opt_ls = optimize_ensemble_weights(
+            member_preds=[yp_all, yp_all * 0.9],
+            targets=yt_all,
+            dates=dt_all,
+            quantiles=quantiles,
+            milestones=[1, 2],
+            mode="top_k_sharpe",
+            long_k=5,
+            short_k=5,
+            short_borrow_rate=0.005,
+        )
+        self.assertEqual(len(opt_ls["weights"]), 2)
+        self.assertAlmostEqual(sum(opt_ls["weights"]), 1.0, places=3)
+
+        # 5. DB persistence stores and retrieves Long/Short book columns
+        db_cls, _, _ = _load_db_and_jobs_classes()
+        db = db_cls(self.tmp_path / "ls_eval.db")
+        saved = db.save_model_evaluation(
+            config_id="test_ls_run",
+            kind="single",
+            window_start="2026-09-01",
+            window_end="2026-09-12",
+            trading_days=12,
+            queries_per_date=64,
+            top_k=5,
+            is_strictly_oos=True,
+            metrics={"actual_return": ls_0["actual_return"]},
+            equity_curves={"schema_version": 2, "portfolio_nav": ls_0["portfolio_nav"]},
+            position_mode="long_short",
+            long_k=5,
+            short_k=5,
+            short_borrow_rate=0.005,
+        )
+        self.assertEqual(saved["position_mode"], "long_short")
+        self.assertEqual(saved["long_k"], 5)
+        self.assertEqual(saved["short_k"], 5)
+        self.assertAlmostEqual(saved["short_borrow_rate"], 0.005, places=5)
+
+    def test_dual_eod_bucket_filtering_handles_region_tuples_and_legacy_ints(self) -> None:
+        """Verifies _filter_dual_eod_buckets picks the FIRST hourly bar per (date, region) and bumps dual cache key."""
+        from datetime import datetime, timezone
+        from stock_app.backtester import RollingBacktester
+
+        def _ts(y: int, m: int, d: int, h: int) -> int:
+            return int(datetime(y, m, d, h, 0, tzinfo=timezone.utc).timestamp())
+
+        # Day 1 & Day 2 across APAC (01:00, 06:00), EMEA (09:00, 16:00), AMER (14:00, 20:00)
+        tuple_buckets = [
+            [(_ts(2026, 9, 1, 1), "APAC")],
+            [(_ts(2026, 9, 1, 6), "APAC")],
+            [(_ts(2026, 9, 1, 9), "EMEA")],
+            [(_ts(2026, 9, 1, 16), "EMEA")],
+            [(_ts(2026, 9, 1, 14), "AMER")],
+            [(_ts(2026, 9, 1, 20), "AMER")],
+            [(_ts(2026, 9, 2, 1), "APAC")],
+            [(_ts(2026, 9, 2, 6), "APAC")],
+            [(_ts(2026, 9, 2, 9), "EMEA")],
+            [(_ts(2026, 9, 2, 16), "EMEA")],
+            [(_ts(2026, 9, 2, 14), "AMER")],
+            [(_ts(2026, 9, 2, 20), "AMER")],
+        ]
+        kept = RollingBacktester._filter_dual_eod_buckets(tuple_buckets)
+        self.assertEqual(
+            kept,
+            [
+                [(_ts(2026, 9, 1, 1), "APAC")],
+                [(_ts(2026, 9, 1, 9), "EMEA")],
+                [(_ts(2026, 9, 1, 14), "AMER")],
+                [(_ts(2026, 9, 2, 1), "APAC")],
+                [(_ts(2026, 9, 2, 9), "EMEA")],
+                [(_ts(2026, 9, 2, 14), "AMER")],
+            ],
+        )
+
+        # Legacy scalar int buckets
+        legacy_buckets = [
+            [_ts(2026, 9, 1, 14)],
+            [_ts(2026, 9, 1, 20)],
+            [_ts(2026, 9, 2, 15)],
+            [_ts(2026, 9, 2, 20)],
+        ]
+        kept_legacy = RollingBacktester._filter_dual_eod_buckets(legacy_buckets)
+        self.assertEqual(kept_legacy, [[_ts(2026, 9, 1, 14)], [_ts(2026, 9, 2, 15)]])
+
+        # Dual cache key includes _open1h suffix to bypass stale closing-bar caches
+        bt = RollingBacktester(registry=None, market_data=None, inference_engine=None, eval_cache_dir=self.tmp_path / "dual_c")
+        p_1d = bt._get_cache_path("run_dual", 1000.0, "2026-08-01", "2026-10-30", 64, False, is_dual=False)
+        p_dual = bt._get_cache_path("run_dual", 1000.0, "2026-08-01", "2026-10-30", 64, False, is_dual=True)
+        self.assertNotIn("_open1h", p_1d.name)
+        self.assertIn("_open1h", p_dual.name)
 
 
 if __name__ == "__main__":

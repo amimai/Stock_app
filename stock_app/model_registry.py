@@ -7,6 +7,7 @@ and model promotion.
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
 import json
 import logging
 import math
@@ -18,6 +19,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 import torch
 
 from stock_app.config import (
@@ -25,8 +27,15 @@ from stock_app.config import (
     DESIGNATED_BEST_CHECKPOINTS,
     ML_STOCK_CHECKPOINT,
     ML_STOCK_CHECKPOINTS_DIR,
+    ML_STOCK_DATA_DIR,
     ML_STOCK_DIR,
 )
+from stock_app.optimizer import (
+    DEFAULT_RISK_FREE_RATE,
+    build_spy_forward_returns,
+    compute_portfolio_curve_and_risk,
+)
+from stock_app.serialization import sanitize_for_json
 
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
@@ -100,12 +109,46 @@ class ModelRegistry:
         self._lock = threading.RLock()
         self._ckpt_meta_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._npz_summary_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._spy_series_cache: Optional[Tuple[float, List[str], np.ndarray]] = None
 
     def invalidate_caches(self) -> None:
         """Clears cached checkpoint metadata and npz summaries."""
         with self._lock:
             self._ckpt_meta_cache.clear()
             self._npz_summary_cache.clear()
+            self._spy_series_cache = None
+
+    def _get_spy_series(self) -> Tuple[List[str], np.ndarray]:
+        """Loads and caches (dates, closes) from ML_STOCK_DATA_DIR/1d/SPY.parquet for NPZ CAPM attribution."""
+        spy_path = (ML_STOCK_DATA_DIR / "1d" / "SPY.parquet").resolve()
+        if not spy_path.exists():
+            return [], np.array([], dtype=np.float64)
+        try:
+            mtime = spy_path.stat().st_mtime
+        except Exception:
+            return [], np.array([], dtype=np.float64)
+
+        with self._lock:
+            if self._spy_series_cache is not None and self._spy_series_cache[0] == mtime:
+                return self._spy_series_cache[1], self._spy_series_cache[2]
+
+        dates_out: List[str] = []
+        closes_out = np.array([], dtype=np.float64)
+        try:
+            df = pd.read_parquet(spy_path)
+            if df is not None and not df.empty and "Close" in df.columns:
+                clean = df["Close"].dropna()
+                dates_out = [
+                    d.strftime("%Y-%m-%d") if isinstance(d, pd.Timestamp) else str(d)[:10]
+                    for d in clean.index
+                ]
+                closes_out = np.asarray(clean.values, dtype=np.float64)
+        except Exception as exc:
+            logger.debug("Could not read SPY.parquet for NPZ synthesis: %s", exc)
+
+        with self._lock:
+            self._spy_series_cache = (mtime, dates_out, closes_out)
+        return dates_out, closes_out
 
     def should_prefer_champion_over_root(self) -> bool:
         """Returns True if root patchtst_best.pt is incomplete and CHAMPION_RUN_ID exists."""
@@ -281,25 +324,163 @@ class ModelRegistry:
                     num_dates = None
 
                 computed_bt: Optional[Dict[str, float]] = None
+                synthesized_eval: Optional[Dict[str, Any]] = None
                 if (
-                    compute_backtest_metrics is not None
-                    and num_dates is not None
+                    num_dates is not None
                     and num_dates >= 5
                     and preds.ndim == 3
                     and targets.ndim == 2
                 ):
+                    if compute_backtest_metrics is not None:
+                        try:
+                            p_4d = preds.astype(np.float32).reshape(
+                                num_dates, q_per_date, n_horizons, n_quantiles
+                            )
+                            t_3d = targets.astype(np.float32).reshape(
+                                num_dates, q_per_date, n_horizons
+                            )
+                            computed_bt = compute_backtest_metrics(
+                                p_4d, t_3d, quantiles=qs, milestones=ms, top_k=5
+                            )
+                        except Exception as bt_exc:
+                            logger.debug("Backtest synthesis from %s skipped: %s", npz_path, bt_exc)
+
                     try:
-                        p_4d = preds.astype(np.float32).reshape(
-                            num_dates, q_per_date, n_horizons, n_quantiles
+                        spy_dates, spy_closes = self._get_spy_series()
+                        sample_dates_arr: Optional[np.ndarray] = None
+                        date_list: List[str] = []
+                        use_spy = False
+
+                        if "dates" in data.files and len(data["dates"]) == n_total:
+                            sample_dates_arr = np.array([str(x)[:10] for x in data["dates"]], dtype=object)
+                            date_list = sorted(set(sample_dates_arr.tolist()))
+                            use_spy = bool(spy_dates and any(d in set(spy_dates) for d in date_list))
+                        else:
+                            max_m = max(ms) if ms else 5
+                            if len(spy_dates) >= num_dates + max_m:
+                                test_end_hp = str(hp.get("test_end") or "")[:10]
+                                val_end_hp = str(hp.get("val_end") or hp.get("train_end") or "")[:10]
+                                realized_spy = spy_dates[: len(spy_dates) - max_m] if max_m > 0 else list(spy_dates)
+                                cand_dates: List[str] = []
+                                if test_end_hp:
+                                    le = [d for d in realized_spy if d <= test_end_hp]
+                                    if len(le) >= num_dates:
+                                        cand_dates = le[-num_dates:]
+                                if not cand_dates and val_end_hp:
+                                    gt = [d for d in realized_spy if d > val_end_hp]
+                                    if len(gt) >= num_dates:
+                                        cand_dates = gt[:num_dates]
+                                if not cand_dates and len(realized_spy) >= num_dates:
+                                    cand_dates = realized_spy[-num_dates:]
+                                if len(cand_dates) == num_dates:
+                                    date_list = cand_dates
+                                    use_spy = True
+                            if not date_list:
+                                date_list = [
+                                    d.strftime("%Y-%m-%d")
+                                    for d in pd.bdate_range("2026-01-02", periods=num_dates)
+                                ]
+                            sample_dates_arr = np.repeat(np.asarray(date_list, dtype=object), q_per_date)
+
+                        spy_fwd = (
+                            build_spy_forward_returns(spy_dates, spy_closes, ms)
+                            if use_spy and len(spy_dates) > 0
+                            else None
                         )
-                        t_3d = targets.astype(np.float32).reshape(
-                            num_dates, q_per_date, n_horizons
+                        p_sorted = np.sort(preds.astype(np.float32), axis=-1)
+                        t_f32 = targets.astype(np.float32)
+                        c5 = compute_portfolio_curve_and_risk(
+                            y_pred=p_sorted,
+                            y_true=t_f32,
+                            dates=sample_dates_arr,
+                            quantiles=qs,
+                            milestones=ms,
+                            top_k=5,
+                            spy_forward_returns=spy_fwd,
+                            risk_free_rate=DEFAULT_RISK_FREE_RATE,
+                            ranking_mode="q50",
                         )
-                        computed_bt = compute_backtest_metrics(
-                            p_4d, t_3d, quantiles=qs, milestones=ms, top_k=5
+                        c10 = compute_portfolio_curve_and_risk(
+                            y_pred=p_sorted,
+                            y_true=t_f32,
+                            dates=sample_dates_arr,
+                            quantiles=qs,
+                            milestones=ms,
+                            top_k=10,
+                            spy_forward_returns=spy_fwd,
+                            risk_free_rate=DEFAULT_RISK_FREE_RATE,
+                            ranking_mode="q50",
                         )
-                    except Exception as bt_exc:
-                        logger.debug("Backtest synthesis from %s skipped: %s", npz_path, bt_exc)
+                        prim_h = "2d" if 2 in ms else f"{ms[0]}d"
+                        prim_c = c5.get(prim_h, {})
+                        c_dates = prim_c.get("curve_dates") or prim_c.get("dates", [])
+                        curve_arr_keys = (
+                            "portfolio_nav", "benchmark_nav", "spy_nav",
+                            "universe_nav", "drawdown_curve", "curve_dates", "dates",
+                        )
+                        per_h_curves: Dict[str, Any] = {}
+                        bt_top5: Dict[str, Any] = {}
+                        bt_top10: Dict[str, Any] = {}
+                        per_h_metrics: Dict[str, Any] = {}
+                        for m_val in ms:
+                            hk = f"{m_val}d"
+                            h5 = c5.get(hk, {})
+                            h10 = c10.get(hk, {})
+                            per_h_curves[hk] = {
+                                "dates": h5.get("dates", []),
+                                "curve_dates": h5.get("curve_dates") or h5.get("dates", []),
+                                "top5": dict(h5),
+                                "top10": dict(h10),
+                            }
+                            bt_top5[hk] = {kk: vv for kk, vv in h5.items() if kk not in curve_arr_keys}
+                            bt_top10[hk] = {kk: vv for kk, vv in h10.items() if kk not in curve_arr_keys}
+                            per_h_metrics[hk] = {"milestone": m_val, "horizon_name": hk, **bt_top5[hk]}
+
+                        synth_curves = {
+                            "schema_version": 2,
+                            "dates": prim_c.get("dates", []),
+                            "curve_dates": c_dates,
+                            "horizon": prim_h,
+                            "portfolio_nav": prim_c.get("portfolio_nav", []),
+                            "benchmark_nav": prim_c.get("benchmark_nav", []),
+                            "spy_nav": prim_c.get("spy_nav", []),
+                            "universe_nav": prim_c.get("universe_nav", []),
+                            "drawdown_curve": prim_c.get("drawdown_curve", []),
+                            "primary": {**dict(prim_c), "horizon": prim_h},
+                            "per_horizon": per_h_curves,
+                        }
+                        synth_metrics = {
+                            "primary_horizon": prim_h,
+                            **{kk: vv for kk, vv in prim_c.items() if kk not in curve_arr_keys},
+                            "per_horizon": per_h_metrics,
+                            "backtest": {
+                                "top5": bt_top5,
+                                "top10": bt_top10,
+                                "horizons": bt_top5,
+                            },
+                        }
+                        synthesized_eval = sanitize_for_json({
+                            "id": 0,
+                            "config_id": folder.name,
+                            "kind": "single",
+                            "eval_source": "checkpoint_npz",
+                            "screen_mode": "npz_test_split",
+                            "num_passes": 1,
+                            "cohort_fraction": 1.0,
+                            "ranking_mode": "q50",
+                            "risk_free_rate": DEFAULT_RISK_FREE_RATE,
+                            "window_start": date_list[0] if date_list else "",
+                            "window_end": date_list[-1] if date_list else "",
+                            "trading_days": len(date_list),
+                            "queries_per_date": q_per_date,
+                            "top_k": 5,
+                            "is_strictly_oos": True,
+                            "metrics": synth_metrics,
+                            "equity_curves": synth_curves,
+                            "evaluated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
+                        })
+                    except Exception as synth_exc:
+                        logger.debug("Full curve synthesis from %s skipped: %s", npz_path, synth_exc)
 
                 info: Dict[str, Any] = {
                     "exists": True,
@@ -315,6 +496,7 @@ class ModelRegistry:
                     "preds_shape": list(preds.shape),
                     "targets_shape": list(targets.shape),
                     "_computed_bt_metrics": computed_bt,
+                    "_synthesized_eval": synthesized_eval,
                 }
                 with self._lock:
                     self._npz_summary_cache[key] = (mtime, info)
@@ -791,6 +973,34 @@ class ModelRegistry:
             bt_data = test_eval.get("backtest")
             per_h_data = test_eval.get("per_horizon")
 
+            npz_full = self.inspect_test_predictions_npz(folder, {**train_hp, **arch})
+            npz_synth = npz_full.get("_synthesized_eval") if isinstance(npz_full, dict) else None
+            npz_metrics_summary: Optional[Dict[str, Any]] = None
+            if isinstance(npz_synth, dict):
+                sm = npz_synth.get("metrics") or {}
+                npz_metrics_summary = {
+                    "eval_source": "checkpoint_npz",
+                    "screen_mode": "npz_test_split",
+                    "window_start": npz_synth.get("window_start"),
+                    "window_end": npz_synth.get("window_end"),
+                    "trading_days": npz_synth.get("trading_days"),
+                    "primary_horizon": sm.get("primary_horizon"),
+                    "actual_return": sm.get("actual_return"),
+                    "benchmark_return": sm.get("benchmark_return"),
+                    "excess_return": sm.get("excess_return"),
+                    "alpha": sm.get("alpha"),
+                    "alpha_annualized": sm.get("alpha_annualized"),
+                    "alpha_t_stat": sm.get("alpha_t_stat"),
+                    "beta": sm.get("beta"),
+                    "beta_active": sm.get("beta_active"),
+                    "r_squared": sm.get("r_squared"),
+                    "sharpe": sm.get("sharpe"),
+                    "information_ratio": sm.get("information_ratio"),
+                    "sortino": sm.get("sortino"),
+                    "calmar": sm.get("calmar"),
+                    "max_drawdown": sm.get("max_drawdown"),
+                }
+
             return {
                 "run_id": r_id,
                 "kind": "single",
@@ -836,6 +1046,7 @@ class ModelRegistry:
                 "has_extrapolation": bool(extrap_data),
                 "backtest": bt_data,
                 "per_horizon": per_h_data,
+                "checkpoint_npz_metrics": npz_metrics_summary,
                 "rolling_3m_eval": None,
                 "is_active": (r_id == active_run_id),
                 "exists": ckpt_p.exists(),
@@ -1137,10 +1348,12 @@ class ModelRegistry:
         )
 
         r_3m = None
+        evals_history: List[Dict[str, Any]] = []
         if db is not None:
             if hasattr(db, "get_model_evaluations"):
                 try:
-                    s_evals = db.get_model_evaluations(clean_id, limit=1)
+                    s_evals = db.get_model_evaluations(clean_id, limit=25) or []
+                    evals_history = list(s_evals)
                     if s_evals:
                         r_3m = s_evals[0]
                 except Exception:
@@ -1148,8 +1361,27 @@ class ModelRegistry:
             if r_3m is None and hasattr(db, "get_latest_evaluations_map"):
                 try:
                     r_3m = db.get_latest_evaluations_map().get(clean_id)
+                    if r_3m is not None and not evals_history:
+                        evals_history = [r_3m]
                 except Exception:
                     pass
+
+        npz_full = self.inspect_test_predictions_npz(
+            folder, {**(summary_data.get("training_hyperparameters") or {}), **arch}
+        )
+        npz_synth_eval: Optional[Dict[str, Any]] = None
+        if isinstance(npz_full, dict) and isinstance(npz_full.get("_synthesized_eval"), dict):
+            npz_synth_eval = dict(npz_full["_synthesized_eval"])
+            npz_synth_eval["config_id"] = clean_id
+            sm = dict(npz_synth_eval.get("metrics") or {})
+            t_ev = summary_data.get("test_evaluation") or {}
+            for alias_k in ("test_ic", "ic", "test_dir_acc", "test_mae", "test_calib_mae"):
+                if t_ev.get(alias_k) is not None and sm.get(alias_k) is None:
+                    sm[alias_k] = t_ev[alias_k]
+            npz_synth_eval["metrics"] = sm
+            evals_history.append(npz_synth_eval)
+
+        active_eval = evals_history[0] if evals_history else r_3m
 
         return {
             "ok": True,
@@ -1172,4 +1404,32 @@ class ModelRegistry:
             "report_txt": report_txt,
             "history_rows": history_rows,
             "rolling_3m_eval": r_3m,
+            "active_evaluation": active_eval,
+            "evaluations_history": evals_history,
+            "checkpoint_npz_eval": npz_synth_eval,
+            "equity_curves": (
+                active_eval.get("equity_curves") if isinstance(active_eval, dict) else None
+            ),
+        }
+
+    def get_model_evaluations_history(
+        self,
+        run_id: str,
+        active_run_id: Optional[str] = None,
+        db: Any = None,
+        limit: int = 25,
+    ) -> Dict[str, Any]:
+        """Returns stored SQLite evaluations plus any synthesized checkpoint NPZ evaluation."""
+        detail = self.get_model_detail(run_id=run_id, active_run_id=active_run_id, db=db)
+        if not detail.get("ok"):
+            return detail
+        evals = list(detail.get("evaluations_history") or [])
+        if limit and len(evals) > limit:
+            evals = evals[:limit]
+        return {
+            "ok": True,
+            "run_id": detail.get("run_id"),
+            "kind": detail.get("kind", "single"),
+            "count": len(evals),
+            "evaluations": evals,
         }

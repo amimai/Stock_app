@@ -445,32 +445,28 @@ class MultiPassScreener:
         if N_eq == 0:
             pass_cohorts = [[] for _ in range(num_passes)]
         else:
-            c_size = max(1, int(round(N_eq * cohort_fraction)))
+            # In multi-pass mode, always subsample (default 50% if 1.0 was passed) so passes
+            # evaluate genuinely distinct randomized peer cohorts instead of identical 100% lists.
+            eff_cf = 0.50 if (num_passes > 1 and cohort_fraction >= 0.999 and N_eq >= 4) else cohort_fraction
+            c_size = max(1, int(round(N_eq * eff_cf)))
             if num_passes == 1:
-                if cohort_fraction >= 1.0:
+                if eff_cf >= 1.0:
                     pass_cohorts = [valid_equities]
                 else:
                     pass_cohorts = [list(rng.choice(valid_equities, size=c_size, replace=False))]
             else:
                 # Build balanced appearances so every stock appears an equal number of times
-                target_appearances = max(1, int(round(num_passes * cohort_fraction)))
-                all_perm = np.concatenate([rng.permutation(N_eq) for _ in range(target_appearances)])
+                target_appearances = max(1, int(math.ceil(num_passes * c_size / max(1, N_eq))))
+                all_perm = np.concatenate([rng.permutation(N_eq) for _ in range(target_appearances + 1)])
                 pass_cohorts = []
                 cur_idx = 0
                 for r in range(num_passes):
-                    if cohort_fraction >= 1.0:
-                        pass_cohorts.append(list(valid_equities))
-                    else:
-                        end_idx = min(cur_idx + c_size, len(all_perm))
-                        batch_indices = all_perm[cur_idx:end_idx]
-                        if len(batch_indices) < c_size:
-                            rem = c_size - len(batch_indices)
-                            batch_indices = np.concatenate([batch_indices, all_perm[:rem]])
-                            cur_idx = rem
-                        else:
-                            cur_idx = end_idx
-                        cohort_tickers = list(dict.fromkeys([valid_equities[i] for i in batch_indices]))
-                        pass_cohorts.append(cohort_tickers)
+                    if cur_idx + c_size > len(all_perm):
+                        all_perm = np.concatenate([all_perm, rng.permutation(N_eq)])
+                    batch_indices = all_perm[cur_idx : cur_idx + c_size]
+                    cur_idx += c_size
+                    cohort_tickers = list(dict.fromkeys([valid_equities[i] for i in batch_indices]))
+                    pass_cohorts.append(cohort_tickers)
 
         # Step 3: Run Passes
         # Prepare background market context fillers when screening small pools (e.g. Shortlist)

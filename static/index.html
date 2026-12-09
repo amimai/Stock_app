@@ -380,6 +380,98 @@
           </div>
         </div>
 
+        <!-- Shared Backtest Mode & CAPM Factor Attribution Configuration Bar (2 Rows) -->
+        <div class="backtest-config-bar" id="backtestConfigBar">
+          <div class="bt-cfg-row">
+            <div class="bt-cfg-field">
+              <label for="btScreenModeSelect">
+                Test Mode <button type="button" class="info-tip-badge" data-tooltip-key="backtest_screen_mode" title="Single Screen vs Multi-Pass Guide">ⓘ</button>
+              </label>
+              <select id="btScreenModeSelect" class="input-select input-sm">
+                <option value="single:1" selected>Single Screen (1-Pass Default)</option>
+                <option value="multi_pass:3">Multi-Pass Consensus (3x Passes)</option>
+                <option value="multi_pass:6">Multi-Pass Consensus (6x Passes)</option>
+                <option value="multi_pass:12">Multi-Pass Consensus (12x Passes)</option>
+              </select>
+            </div>
+            <div class="bt-cfg-field">
+              <label for="btCohortSelect">
+                Cohort Sampling <button type="button" class="info-tip-badge" data-tooltip-key="cohort_fraction" title="Sub-Cohort Sampling">ⓘ</button>
+              </label>
+              <select id="btCohortSelect" class="input-select input-sm">
+                <option value="sample:1.0" selected>256 Sampled / Day (100%)</option>
+                <option value="sample:0.5">50% Sub-Cohort / Pass</option>
+                <option value="sample:0.35">35% Sub-Cohort / Pass</option>
+                <option value="sample:0.7">70% Sub-Cohort / Pass</option>
+                <option value="full:1.0">Full Universe (All Tickers)</option>
+                <option value="full:0.5">Full Pool • 50% / Pass</option>
+              </select>
+            </div>
+            <div class="bt-cfg-field">
+              <label for="btRankingModeSelect">
+                Portfolio Ranking <button type="button" class="info-tip-badge" data-tooltip-key="mode_cone_sharpe" title="Portfolio Ranking Rule">ⓘ</button>
+              </label>
+              <select id="btRankingModeSelect" class="input-select input-sm">
+                <option value="q50" selected>Median Return (q50)</option>
+                <option value="cone_sharpe">Cone Sharpe (q50 / Spread)</option>
+                <option value="win_prob">Win Probability P(r &gt; 0)</option>
+                <option value="conviction">Multi-Pass Conviction</option>
+              </select>
+            </div>
+            <div class="bt-cfg-field bt-cfg-rf">
+              <label for="btRiskFreeRateInput">
+                T-Bill Rate (r<sub>f</sub>) <button type="button" class="info-tip-badge" data-tooltip-key="capm_alpha" title="CAPM Benchmark &amp; Risk-Free Rate">ⓘ</button>
+              </label>
+              <div class="bt-rf-input-wrap">
+                <input type="number" id="btRiskFreeRateInput" class="input-sm font-mono" value="4.0" min="0" max="15" step="0.25" style="width: 66px;" />
+                <span class="text-muted font-mono" style="font-size: 11px;">%/yr • SPY</span>
+              </div>
+            </div>
+            <div class="bt-cfg-field bt-cfg-check">
+              <label class="checkbox-inline" title="Run both Single-Screen (1-Pass) and Multi-Pass Consensus and overlay both NAV curves on the same graph">
+                <input type="checkbox" id="btCompareModesCheck" />
+                Compare 1-Pass vs Multi-Pass
+              </label>
+              <button type="button" class="info-tip-badge" data-tooltip-key="compare_single_vs_multipass" title="Comparison Overlay Guide">ⓘ</button>
+            </div>
+          </div>
+
+          <div class="bt-cfg-row bt-cfg-row-secondary">
+            <div class="bt-cfg-field">
+              <label for="btLongCountSelect">Long Positions</label>
+              <select id="btLongCountSelect" class="input-select input-sm font-mono" title="Number of top bullish stocks bought per rebalance">
+                <option value="0">0 (No Longs)</option>
+                <option value="5" selected>5 Longs</option>
+                <option value="10">10 Longs</option>
+              </select>
+            </div>
+            <div class="bt-cfg-field">
+              <label for="btShortCountSelect">Short Positions</label>
+              <select id="btShortCountSelect" class="input-select input-sm font-mono" title="Number of top bearish stocks shorted per rebalance">
+                <option value="0" selected>0 (Long Only)</option>
+                <option value="5">5 Shorts</option>
+                <option value="10">10 Shorts</option>
+              </select>
+            </div>
+            <div class="bt-cfg-field bt-cfg-rf">
+              <label for="btShortBorrowInput" title="Annualized stock borrow / financing fee deducted from short positions">Short Borrow Cost</label>
+              <div class="bt-rf-input-wrap">
+                <input type="number" id="btShortBorrowInput" class="input-sm font-mono" value="0.5" min="0" max="20" step="0.1" style="width: 66px;" />
+                <span class="text-muted font-mono" style="font-size: 11px;">%/yr</span>
+              </div>
+            </div>
+            <div class="bt-cfg-field bt-cfg-check">
+              <label class="checkbox-inline" title="Overlay Long-Only baseline NAV alongside your Long/Short or Short-Only curve (zero extra GPU cost)">
+                <input type="checkbox" id="btCompareLongShortCheck" />
+                Compare vs Long-Only
+              </label>
+            </div>
+            <div class="bt-cfg-field bt-cfg-check" style="margin-left: auto;">
+              <span id="btBookSummaryPill" class="badge badge-universe font-mono" title="Active portfolio book applied to Backtests &amp; Ensemble Optimizer">Book: Long Only (5L / 0S)</span>
+            </div>
+          </div>
+        </div>
+
         <!-- Master Runs Leaderboard Table -->
         <div class="table-wrap table-scroll-panel1">
           <table class="data-table runs-leaderboard-table" id="modelRunsLeaderboardTable">
@@ -419,6 +511,9 @@
           <div class="text-muted" style="font-size: 11.5px;" id="activeBarPath"></div>
         </div>
         <div class="model-activation-actions">
+          <button class="btn btn-sm btn-secondary" id="btnBacktestSelectedSingle" title="Run 63-day backtest on this selected model with the configured Test Mode and store its performance graph">
+            ▶ Test Selected Model (3M)
+          </button>
           <label class="checkbox-inline" title="Also overwrite ML_stock/checkpoints/patchtst_best.pt so external scripts and new terminals default to this model">
             <input type="checkbox" id="chkPromoteToRoot" /> Sync to Root Checkpoint (patchtst_best.pt)
           </label>
@@ -486,11 +581,12 @@
                 <thead>
                   <tr>
                     <th>Blend / Model Configuration</th>
-                    <th>Optimizer Mode</th>
+                    <th>Mode</th>
                     <th>3M IC</th>
                     <th>Top-5 Return</th>
-                    <th>Excess (Alpha vs SPY)</th>
-                    <th>Annualized Sharpe</th>
+                    <th>CAPM Alpha (α vs SPY)</th>
+                    <th>Beta (β)</th>
+                    <th>Sharpe (T-Bill)</th>
                     <th>Max Drawdown</th>
                     <th>Model Weights</th>
                   </tr>

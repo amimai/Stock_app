@@ -350,6 +350,30 @@ class MLStockBridge:
                 clean_id, active_run_id=self.active_run_id
             )
 
+    def get_model_evaluations(self, run_id: str, limit: int = 25) -> Dict[str, Any]:
+        """Returns stored SQLite evaluations plus any synthesized checkpoint NPZ evaluation."""
+        clean_id = (run_id or "").strip()
+        if ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+            return {
+                "ok": False,
+                "error": f"Model run '{run_id}' not found.",
+            }
+        if hasattr(self.registry, "get_model_evaluations_history"):
+            return self.registry.get_model_evaluations_history(
+                clean_id, active_run_id=self.active_run_id, db=self._db, limit=limit
+            )
+        detail = self.get_model_detail(clean_id)
+        if not detail.get("ok"):
+            return detail
+        evals = list(detail.get("evaluations_history") or [])[: max(1, int(limit))]
+        return {
+            "ok": True,
+            "run_id": detail.get("run_id", clean_id),
+            "kind": detail.get("kind", "single"),
+            "count": len(evals),
+            "evaluations": evals,
+        }
+
     def set_active_model(
         self, run_id: str, promote_to_root: bool = False
     ) -> Dict[str, Any]:
@@ -473,6 +497,16 @@ class MLStockBridge:
         save_config: Optional[Dict[str, Any]] = None,
         force_recompute: bool = False,
         job_ctx: Any = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = 0.04,
+        compare_single_vs_multipass: bool = False,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = 0.005,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
         """Evaluates or previews ensemble combination across 63d rolling window."""
         if self.backtester is None:
@@ -489,6 +523,16 @@ class MLStockBridge:
             save_config=save_config,
             force_recompute=force_recompute,
             job_ctx=job_ctx,
+            screen_mode=screen_mode,
+            num_passes=num_passes,
+            cohort_fraction=cohort_fraction,
+            ranking_mode=ranking_mode,
+            risk_free_rate=risk_free_rate,
+            compare_single_vs_multipass=compare_single_vs_multipass,
+            long_k=long_k,
+            short_k=short_k,
+            short_borrow_rate=short_borrow_rate,
+            compare_long_short=compare_long_short,
         )
 
     def save_ensemble_config(
@@ -555,6 +599,16 @@ class MLStockBridge:
         top_k: int = 5,
         force_recompute: bool = False,
         job_ctx: Any = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = 0.04,
+        compare_single_vs_multipass: bool = False,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = 0.005,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
         """Evaluates single models or ensembles over a rolling standardized test window."""
         if self.backtester is None:
@@ -570,6 +624,16 @@ class MLStockBridge:
                 top_k=top_k,
                 force_recompute=force_recompute,
                 job_ctx=job_ctx,
+                screen_mode=screen_mode,
+                num_passes=num_passes,
+                cohort_fraction=cohort_fraction,
+                ranking_mode=ranking_mode,
+                risk_free_rate=risk_free_rate,
+                compare_single_vs_multipass=compare_single_vs_multipass,
+                long_k=long_k,
+                short_k=short_k,
+                short_borrow_rate=short_borrow_rate,
+                compare_long_short=compare_long_short,
             )
 
         results: Dict[str, Any] = {}
@@ -614,6 +678,16 @@ class MLStockBridge:
         top_k: int = 5,
         force_recompute: bool = True,
         job_ctx: Any = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = 0.04,
+        compare_single_vs_multipass: bool = False,
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = 0.005,
+        compare_long_short: bool = False,
     ) -> Dict[str, Any]:
         """Retests all saved single checkpoints and ensembles across the latest 3M window."""
         if self.backtester is None:
@@ -627,6 +701,16 @@ class MLStockBridge:
             top_k=top_k,
             force_recompute=force_recompute,
             job_ctx=job_ctx,
+            screen_mode=screen_mode,
+            num_passes=num_passes,
+            cohort_fraction=cohort_fraction,
+            ranking_mode=ranking_mode,
+            risk_free_rate=risk_free_rate,
+            compare_single_vs_multipass=compare_single_vs_multipass,
+            long_k=long_k,
+            short_k=short_k,
+            short_borrow_rate=short_borrow_rate,
+            compare_long_short=compare_long_short,
         )
 
     def get_system_status(self) -> Dict[str, Any]:

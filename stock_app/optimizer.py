@@ -536,8 +536,221 @@ def blend_aligned_quantiles(
 
 
 # =====================================================================
-# 4. Compounding Portfolio Curve & Risk Metrics
+# 4. Compounding Portfolio Curve, SPY CAPM Alpha/Beta & Risk Metrics
 # =====================================================================
+
+DEFAULT_RISK_FREE_RATE: float = 0.04
+DEFAULT_SHORT_BORROW_RATE: float = 0.005
+
+
+def normalize_book_sizing(
+    long_k: Optional[int] = None,
+    short_k: int = 0,
+    top_k: int = 5,
+    short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+) -> Tuple[int, int, str, float, float, float]:
+    """Normalizes Long/Short slot counts into (long_k, short_k, position_mode, long_w, short_w, borrow_rate).
+
+    Uses 1.0x unlevered equal-per-position capital weighting across active slots:
+      - 5L / 0S  -> long_only  (100% L / 0% S)
+      - 5L / 5S  -> long_short (50% L / 50% S, market-neutral)
+      - 10L / 5S -> long_short (66.7% L / 33.3% S)
+      - 5L / 10S -> long_short (33.3% L / 66.7% S)
+      - 0L / 5S  -> short_only (0% L / 100% S)
+    """
+    eff_top_k = max(1, int(top_k or 5))
+    lk = eff_top_k if long_k is None else max(0, int(long_k))
+    sk = max(0, int(short_k or 0))
+    if lk == 0 and sk == 0:
+        lk = eff_top_k
+
+    total_slots = lk + sk
+    long_w = float(lk) / float(total_slots)
+    short_w = float(sk) / float(total_slots)
+
+    if lk > 0 and sk == 0:
+        pos_mode = "long_only"
+    elif lk == 0 and sk > 0:
+        pos_mode = "short_only"
+    else:
+        pos_mode = "long_short"
+
+    eff_borrow = max(0.0, min(0.50, float(short_borrow_rate if short_borrow_rate is not None else DEFAULT_SHORT_BORROW_RATE)))
+    return lk, sk, pos_mode, long_w, short_w, eff_borrow
+
+
+def build_spy_forward_returns(
+    spy_dates: List[str],
+    spy_closes: np.ndarray,
+    milestones: List[int],
+) -> Dict[int, Dict[str, float]]:
+    """Precomputes realized m-step forward simple returns of SPY indexed by YYYY-MM-DD date.
+
+    Aligning SPY returns to the exact m-day holding period of each staggered tranche
+    ensures unbiased Beta (Beta == 1.0 and Alpha == 0.0 if a strategy holds SPY) across
+    every horizon (1d, 2d, 3d, 5d, 20d).
+    """
+    closes = np.asarray(spy_closes, dtype=np.float64)
+    clean_dates = [str(d)[:10] for d in spy_dates]
+    n_bars = len(closes)
+    out: Dict[int, Dict[str, float]] = {}
+
+    for m in milestones:
+        step = max(1, int(m))
+        m_map: Dict[str, float] = {}
+        for i, d_str in enumerate(clean_dates):
+            p0 = closes[i]
+            if not math.isfinite(p0) or p0 <= 0.0:
+                continue
+            target_idx = i + step
+            if target_idx < n_bars and math.isfinite(closes[target_idx]) and closes[target_idx] > 0.0:
+                m_map[d_str] = float((closes[target_idx] / p0) - 1.0)
+            elif i + 1 < n_bars and math.isfinite(closes[-1]) and closes[-1] > 0.0:
+                m_map[d_str] = float((closes[-1] / p0) - 1.0)
+        out[int(m)] = m_map
+    return out
+
+
+def compute_backtest_ranking_scores(
+    y_pred: np.ndarray,
+    quantiles: List[float],
+    ranking_mode: str = "q50",
+    hit_rates: Optional[np.ndarray] = None,
+    sign_consistency: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Computes candidate ranking scores [N, H] and positive entry gate [N, H] for Top-K selection.
+
+    Supported ranking_mode values:
+      - 'q50': median return forecast
+      - 'cone_sharpe': r_50 / max(1e-4, r_90 - r_10)
+      - 'win_prob': piecewise-linear CDF P(Return > 0)
+      - 'convexity': max(0, r_50) * clip((r_90 - r_50) / max(1e-4, r_50 - r_10), 0, 3)
+      - 'conviction': multi-pass composite conviction score (0..100)
+    """
+    yp = np.asarray(y_pred, dtype=np.float64)
+    Q = yp.shape[-1]
+    q_round = [round(float(q), 2) for q in quantiles]
+    med_idx = q_round.index(0.50) if 0.50 in q_round else Q // 2
+    lo_idx = q_round.index(0.10) if 0.10 in q_round else 0
+    hi_idx = q_round.index(0.90) if 0.90 in q_round else Q - 1
+
+    r50 = yp[:, :, med_idx]
+    r10 = yp[:, :, lo_idx]
+    r90 = yp[:, :, hi_idx]
+    spread_80 = np.maximum(1e-4, r90 - r10)
+    pos_gate = r50 > 0.0
+
+    mode = (ranking_mode or "q50").strip().lower()
+    cone_sharpe = r50 / spread_80
+
+    def _apply_multipass_consensus(scores: np.ndarray) -> np.ndarray:
+        if hit_rates is None:
+            return scores
+        hr = np.clip(np.asarray(hit_rates, dtype=np.float64), 0.0, 1.0)
+        sc = (
+            np.clip(np.asarray(sign_consistency, dtype=np.float64), 0.5, 1.0)
+            if sign_consistency is not None
+            else np.ones_like(hr)
+        )
+        # Boost stocks that repeatedly finish Top-K across independent randomized sub-cohorts
+        consensus_mult = (0.25 + 1.50 * hr) * (0.50 + 0.50 * sc)
+        return np.where(scores > 0.0, scores * consensus_mult, scores)
+
+    if mode == "q50":
+        return _apply_multipass_consensus(r50), pos_gate
+
+    if mode == "cone_sharpe":
+        return _apply_multipass_consensus(cone_sharpe), pos_gate
+
+    if mode == "convexity":
+        skew = (r90 - r50) / np.maximum(1e-4, r50 - r10)
+        conv = np.maximum(0.0, r50) * np.clip(skew, 0.0, 3.0)
+        return _apply_multipass_consensus(conv), pos_gate
+
+    p_win = interpolate_win_probability(quantiles, yp) if Q >= 2 else np.where(r50 > 0, 0.6, 0.4)
+    if mode == "win_prob":
+        return _apply_multipass_consensus(p_win), (p_win > 0.50) & pos_gate
+
+    if mode == "conviction":
+        hr = np.asarray(hit_rates, dtype=np.float64) if hit_rates is not None else np.ones_like(r50)
+        sc = np.asarray(sign_consistency, dtype=np.float64) if sign_consistency is not None else np.ones_like(r50)
+        conviction = (
+            35.0 * np.clip(hr, 0.0, 1.0)
+            + 25.0 * (np.abs(p_win - 0.50) * 2.0)
+            + np.minimum(20.0, np.maximum(0.0, np.abs(cone_sharpe) * 10.0))
+            + 20.0 * np.clip(sc, 0.0, 1.0)
+        )
+        return np.clip(conviction, 0.0, 100.0), pos_gate
+
+    return _apply_multipass_consensus(r50), pos_gate
+
+
+def compute_short_ranking_scores(
+    y_pred: np.ndarray,
+    quantiles: List[float],
+    ranking_mode: str = "q50",
+    short_hit_rates: Optional[np.ndarray] = None,
+    sign_consistency: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Computes bearish candidate ranking scores [N, H] (higher = stronger short) and negative gate [N, H]."""
+    yp = np.asarray(y_pred, dtype=np.float64)
+    Q = yp.shape[-1]
+    q_round = [round(float(q), 2) for q in quantiles]
+    med_idx = q_round.index(0.50) if 0.50 in q_round else Q // 2
+    lo_idx = q_round.index(0.10) if 0.10 in q_round else 0
+    hi_idx = q_round.index(0.90) if 0.90 in q_round else Q - 1
+
+    r50 = yp[:, :, med_idx]
+    r10 = yp[:, :, lo_idx]
+    r90 = yp[:, :, hi_idx]
+    spread_80 = np.maximum(1e-4, r90 - r10)
+    neg_gate = r50 < 0.0
+
+    mode = (ranking_mode or "q50").strip().lower()
+    neg_r50 = -r50
+    neg_cone_sharpe = neg_r50 / spread_80
+
+    def _apply_short_consensus(scores: np.ndarray) -> np.ndarray:
+        if short_hit_rates is None:
+            return scores
+        hr = np.clip(np.asarray(short_hit_rates, dtype=np.float64), 0.0, 1.0)
+        sc = (
+            np.clip(np.asarray(sign_consistency, dtype=np.float64), 0.5, 1.0)
+            if sign_consistency is not None
+            else np.ones_like(hr)
+        )
+        consensus_mult = (0.25 + 1.50 * hr) * (0.50 + 0.50 * sc)
+        return np.where(scores > 0.0, scores * consensus_mult, scores)
+
+    if mode == "q50":
+        return _apply_short_consensus(neg_r50), neg_gate
+
+    if mode == "cone_sharpe":
+        return _apply_short_consensus(neg_cone_sharpe), neg_gate
+
+    if mode == "convexity":
+        # Downside skew: reward fat left-tail drop relative to upside squeeze risk
+        down_skew = (r50 - r10) / np.maximum(1e-4, r90 - r50)
+        conv = np.maximum(0.0, neg_r50) * np.clip(down_skew, 0.0, 3.0)
+        return _apply_short_consensus(conv), neg_gate
+
+    p_win_long = interpolate_win_probability(quantiles, yp) if Q >= 2 else np.where(r50 > 0, 0.6, 0.4)
+    p_short = 1.0 - p_win_long
+    if mode == "win_prob":
+        return _apply_short_consensus(p_short), (p_short > 0.50) & neg_gate
+
+    if mode == "conviction":
+        hr = np.asarray(short_hit_rates, dtype=np.float64) if short_hit_rates is not None else np.ones_like(r50)
+        sc = np.asarray(sign_consistency, dtype=np.float64) if sign_consistency is not None else np.ones_like(r50)
+        conviction = (
+            35.0 * np.clip(hr, 0.0, 1.0)
+            + 25.0 * (np.abs(p_short - 0.50) * 2.0)
+            + np.minimum(20.0, np.maximum(0.0, np.abs(neg_cone_sharpe) * 10.0))
+            + 20.0 * np.clip(sc, 0.0, 1.0)
+        )
+        return np.clip(conviction, 0.0, 100.0), neg_gate
+
+    return _apply_short_consensus(neg_r50), neg_gate
 
 
 def compute_portfolio_curve_and_risk(
@@ -547,35 +760,23 @@ def compute_portfolio_curve_and_risk(
     quantiles: List[float],
     milestones: List[int],
     top_k: int = 5,
+    spy_forward_returns: Optional[Dict[int, Dict[str, float]]] = None,
+    risk_free_rate: float = DEFAULT_RISK_FREE_RATE,
+    ranking_mode: str = "q50",
+    hit_rates: Optional[np.ndarray] = None,
+    sign_consistency: Optional[np.ndarray] = None,
+    long_k: Optional[int] = None,
+    short_k: int = 0,
+    short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+    short_hit_rates: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Simulates staggered 1/max(1, m) daily tranches across sorted unique dates.
 
-    Matches ML_stock/src/losses.py:compute_backtest_metrics long-only (y_med > 0) Top-K rule,
-    generating cumulative equity curves starting at 1.0, and computing Sharpe, Sortino,
-    and Max Drawdown.
-
-    Parameters:
-        y_pred: Predictions array of shape [N, H, Q] or [B, M, H, Q].
-        y_true: Ground truth array of shape [N, H] or [B, M, H].
-        dates: Array of date strings corresponding to rows.
-        quantiles: Sorted list of probability levels.
-        milestones: Horizon milestone days (e.g. [1, 2, 3, 5]).
-        top_k: Max stocks with positive median predictions to purchase.
-
-    Returns:
-        Dict mapping horizon keys (e.g. '1d', '2d', '5d') to metrics:
-          - dates: List[str]
-          - portfolio_nav: List[float] starting at 1.0
-          - benchmark_nav: List[float] starting at 1.0
-          - actual_return: float
-          - benchmark_return: float
-          - excess_return: float
-          - win_rate: float
-          - active_days: int
-          - total_days: int
-          - max_drawdown: float (non-negative fraction, e.g. 0.062)
-          - sharpe: float
-          - sortino: float
+    Generates cumulative equity & underwater drawdown curves starting at 1.0 against
+    SPY (primary factor benchmark) and the Equal-Weight Universe (secondary benchmark),
+    and computes CAPM Alpha (period + annualized + t-stat), Beta (total + active-day),
+    Sharpe (with configurable T-bill risk_free_rate), Information Ratio, Sortino, Calmar,
+    and Up/Down Capture ratios.
     """
     yp = np.asarray(y_pred, dtype=np.float64)
     yt = np.asarray(y_true, dtype=np.float64)
@@ -592,12 +793,29 @@ def compute_portfolio_curve_and_risk(
         raise ValueError(f"Expected y_pred [N, H, Q] and y_true [N, H], got {yp.shape} and {yt.shape}")
 
     N, num_horizons, Q = yp.shape
-    if 0.50 in quantiles:
-        med_idx = quantiles.index(0.50)
-    else:
-        med_idx = Q // 2
-
-    y_med = yp[:, :, med_idx]
+    eff_long_k, eff_short_k, position_mode, long_w, short_w, eff_borrow = normalize_book_sizing(
+        long_k=long_k,
+        short_k=short_k,
+        top_k=top_k,
+        short_borrow_rate=short_borrow_rate,
+    )
+    rank_scores, pos_gate_all = compute_backtest_ranking_scores(
+        yp,
+        quantiles=quantiles,
+        ranking_mode=ranking_mode,
+        hit_rates=hit_rates,
+        sign_consistency=sign_consistency,
+    )
+    short_scores: Optional[np.ndarray] = None
+    neg_gate_all: Optional[np.ndarray] = None
+    if eff_short_k > 0:
+        short_scores, neg_gate_all = compute_short_ranking_scores(
+            yp,
+            quantiles=quantiles,
+            ranking_mode=ranking_mode,
+            short_hit_rates=short_hit_rates,
+            sign_consistency=sign_consistency,
+        )
 
     dates_str = [str(d)[:10] for d in dates]
     date_to_indices: Dict[str, List[int]] = {}
@@ -608,99 +826,282 @@ def compute_portfolio_curve_and_risk(
     date_index_arrays = [np.array(date_to_indices[d], dtype=np.int64) for d in sorted_dates]
     num_dates = len(sorted_dates)
 
+    rf_ann = max(-0.50, min(0.50, float(risk_free_rate or 0.0)))
+    rf_daily = float((1.0 + rf_ann) ** (1.0 / 252.0) - 1.0)
+
     results: Dict[str, Any] = {}
-    effective_top_k = max(1, int(top_k))
 
     for h in range(num_horizons):
         m = int(milestones[h])
         hold_steps = max(1, m)
+        borrow_step = eff_borrow * (float(hold_steps) / 252.0) if eff_short_k > 0 else 0.0
+        spy_map_h = (spy_forward_returns or {}).get(m) or {}
+        spy_hits = 0
 
         daily_actual_ret = np.zeros(num_dates, dtype=np.float64)
-        daily_bench_ret = np.zeros(num_dates, dtype=np.float64)
+        daily_long_ret = np.zeros(num_dates, dtype=np.float64)
+        daily_short_ret = np.zeros(num_dates, dtype=np.float64)
+        daily_univ_ret = np.zeros(num_dates, dtype=np.float64)
+        daily_spy_ret = np.zeros(num_dates, dtype=np.float64)
         daily_active = np.zeros(num_dates, dtype=bool)
+        daily_long_active = np.zeros(num_dates, dtype=bool)
+        daily_short_active = np.zeros(num_dates, dtype=bool)
 
         for t, idx_arr in enumerate(date_index_arrays):
-            p_t = y_med[idx_arr, h]
+            d_key = sorted_dates[t]
+            sc_t = rank_scores[idx_arr, h]
+            pg_t = pos_gate_all[idx_arr, h]
             y_t = yt[idx_arr, h]
-            valid_mask = ~(np.isnan(p_t) | np.isnan(y_t))
+            valid_mask = ~(np.isnan(sc_t) | np.isnan(y_t))
             if not np.any(valid_mask):
                 continue
 
-            p_t = np.clip(p_t[valid_mask], -10.0, 10.0)
-            y_t = np.clip(y_t[valid_mask], -10.0, 10.0)
+            sc_v = sc_t[valid_mask]
+            pg_v = pg_t[valid_mask]
+            y_v = np.clip(y_t[valid_mask], -10.0, 10.0)
 
-            daily_bench_ret[t] = float(np.mean(np.expm1(y_t)))
+            univ_r = float(np.mean(np.expm1(y_v)))
+            daily_univ_ret[t] = univ_r
+            if d_key in spy_map_h:
+                daily_spy_ret[t] = float(spy_map_h[d_key])
+                spy_hits += 1
+            else:
+                daily_spy_ret[t] = univ_r
 
-            pos_mask = p_t > 0.0
-            if np.any(pos_mask):
-                p_pos = p_t[pos_mask]
-                y_pos = y_t[pos_mask]
-                k_take = min(effective_top_k, len(p_pos))
-                top_idx = np.argsort(p_pos)[::-1][:k_take]
-                daily_actual_ret[t] = float(np.mean(np.expm1(y_pos[top_idx])))
+            r_long = 0.0
+            if eff_long_k > 0 and np.any(pg_v):
+                sc_pos = sc_v[pg_v]
+                y_pos = y_v[pg_v]
+                k_take = min(eff_long_k, len(sc_pos))
+                top_idx = np.argsort(sc_pos)[::-1][:k_take]
+                r_long = float(np.mean(np.expm1(y_pos[top_idx])))
+                daily_long_ret[t] = r_long
+                daily_long_active[t] = True
+
+            r_short = 0.0
+            if eff_short_k > 0 and short_scores is not None and neg_gate_all is not None:
+                ssc_v = short_scores[idx_arr, h][valid_mask]
+                ng_v = neg_gate_all[idx_arr, h][valid_mask]
+                if np.any(ng_v):
+                    ssc_neg = ssc_v[ng_v]
+                    y_neg = y_v[ng_v]
+                    k_short_take = min(eff_short_k, len(ssc_neg))
+                    short_idx = np.argsort(ssc_neg)[::-1][:k_short_take]
+                    # Realized short return = -simple_stock_return - holding borrow cost
+                    r_short = float(np.mean(-np.expm1(y_neg[short_idx]))) - borrow_step
+                    daily_short_ret[t] = r_short
+                    daily_short_active[t] = True
+
+            if daily_long_active[t] or daily_short_active[t]:
+                daily_actual_ret[t] = (
+                    (long_w * r_long if daily_long_active[t] else 0.0)
+                    + (short_w * r_short if daily_short_active[t] else 0.0)
+                )
                 daily_active[t] = True
+
+        has_spy_benchmark = spy_hits > 0 and len(spy_map_h) > 0
+        primary_bench_step_ret = daily_spy_ret if has_spy_benchmark else daily_univ_ret
 
         # Simulate staggered tranches of capital 1/hold_steps
         tranche_navs = np.ones((hold_steps, num_dates + 1), dtype=np.float64)
+        long_tranche_navs = np.ones((hold_steps, num_dates + 1), dtype=np.float64)
+        short_tranche_navs = np.ones((hold_steps, num_dates + 1), dtype=np.float64)
         bench_tranche_navs = np.ones((hold_steps, num_dates + 1), dtype=np.float64)
+        univ_tranche_navs = np.ones((hold_steps, num_dates + 1), dtype=np.float64)
+        tranche_invested = np.zeros((hold_steps, num_dates), dtype=bool)
 
         for k in range(hold_steps):
+            is_inv = False
             for t in range(num_dates):
                 tranche_navs[k, t + 1] = tranche_navs[k, t]
+                long_tranche_navs[k, t + 1] = long_tranche_navs[k, t]
+                short_tranche_navs[k, t + 1] = short_tranche_navs[k, t]
                 bench_tranche_navs[k, t + 1] = bench_tranche_navs[k, t]
+                univ_tranche_navs[k, t + 1] = univ_tranche_navs[k, t]
                 if t >= k and (t - k) % hold_steps == 0:
+                    is_inv = bool(daily_active[t])
                     r_act = daily_actual_ret[t]
-                    r_bch = daily_bench_ret[t]
+                    r_bch = primary_bench_step_ret[t]
+                    r_uni = daily_univ_ret[t]
                     tranche_navs[k, t + 1] = tranche_navs[k, t] * max(0.0, 1.0 + r_act)
+                    if eff_long_k > 0 and daily_long_active[t]:
+                        long_tranche_navs[k, t + 1] = long_tranche_navs[k, t] * max(0.0, 1.0 + daily_long_ret[t])
+                    if eff_short_k > 0 and daily_short_active[t]:
+                        short_tranche_navs[k, t + 1] = short_tranche_navs[k, t] * max(0.0, 1.0 + daily_short_ret[t])
                     bench_tranche_navs[k, t + 1] = bench_tranche_navs[k, t] * max(0.0, 1.0 + r_bch)
+                    univ_tranche_navs[k, t + 1] = univ_tranche_navs[k, t] * max(0.0, 1.0 + r_uni)
+                tranche_invested[k, t] = is_inv
 
-        # Portfolio NAV is the mean across all staggered tranches
+        # Portfolio & benchmark NAVs across all staggered tranches
         portfolio_nav = np.mean(tranche_navs, axis=0)  # Length num_dates + 1
+        long_leg_nav = np.mean(long_tranche_navs, axis=0)
+        short_leg_nav = np.mean(short_tranche_navs, axis=0)
         benchmark_nav = np.mean(bench_tranche_navs, axis=0)
+        universe_nav = np.mean(univ_tranche_navs, axis=0)
 
         comp_actual_return = float(portfolio_nav[-1] - 1.0)
+        comp_long_return = float(long_leg_nav[-1] - 1.0) if eff_long_k > 0 else 0.0
+        comp_short_return = float(short_leg_nav[-1] - 1.0) if eff_short_k > 0 else 0.0
         comp_bench_return = float(benchmark_nav[-1] - 1.0)
+        comp_univ_return = float(universe_nav[-1] - 1.0)
         excess_return = comp_actual_return - comp_bench_return
+        excess_return_univ = comp_actual_return - comp_univ_return
 
         active_count = int(np.sum(daily_active))
-        if active_count > 0:
-            win_rate = float(np.mean(daily_actual_ret[daily_active] > 0.0))
-        else:
-            win_rate = 0.0
+        long_active_count = int(np.sum(daily_long_active))
+        short_active_count = int(np.sum(daily_short_active))
+        win_rate = float(np.mean(daily_actual_ret[daily_active] > 0.0)) if active_count > 0 else 0.0
+        long_win_rate = float(np.mean(daily_long_ret[daily_long_active] > 0.0)) if long_active_count > 0 else 0.0
+        short_win_rate = float(np.mean(daily_short_ret[daily_short_active] > 0.0)) if short_active_count > 0 else 0.0
 
-        # Daily portfolio percentage returns for Sharpe and Sortino
+        # Daily staggered portfolio & benchmark returns
         port_daily_ret = np.diff(portfolio_nav) / np.maximum(1e-8, portfolio_nav[:-1])
-        mean_d = float(np.mean(port_daily_ret))
-        std_d = float(np.std(port_daily_ret))
-        sharpe = float(math.sqrt(252.0) * mean_d / max(1e-8, std_d))
+        bench_daily_ret = np.diff(benchmark_nav) / np.maximum(1e-8, benchmark_nav[:-1])
 
-        downside_ret = np.minimum(0.0, port_daily_ret)
-        downside_std = float(np.sqrt(np.mean(downside_ret ** 2)))
-        sortino = float(math.sqrt(252.0) * mean_d / max(1e-8, downside_std))
+        rp_ex = port_daily_ret - rf_daily
+        rm_ex = bench_daily_ret - rf_daily
 
-        # Max Drawdown (non-negative fraction)
+        ddof = 1 if num_dates >= 2 else 0
+        mean_rp_ex = float(np.mean(rp_ex)) if num_dates > 0 else 0.0
+        mean_rm_ex = float(np.mean(rm_ex)) if num_dates > 0 else 0.0
+        std_rp_ex = float(np.std(rp_ex, ddof=ddof)) if num_dates > 0 else 0.0
+        std_rm_ex = float(np.std(rm_ex, ddof=ddof)) if num_dates > 0 else 0.0
+
+        sharpe = float(math.sqrt(252.0) * mean_rp_ex / std_rp_ex) if std_rp_ex > 1e-8 else 0.0
+        benchmark_sharpe = float(math.sqrt(252.0) * mean_rm_ex / std_rm_ex) if std_rm_ex > 1e-8 else 0.0
+
+        downside_ret = np.minimum(0.0, rp_ex)
+        downside_std = float(np.sqrt(np.mean(downside_ret ** 2))) if num_dates > 0 else 0.0
+        sortino = float(math.sqrt(252.0) * mean_rp_ex / downside_std) if downside_std > 1e-8 else 0.0
+
+        # CAPM OLS Factor Regression: R_p - r_f = alpha_d + beta * (R_m - r_f) + eps
+        beta = 0.0
+        beta_active = 0.0
+        alpha_daily = mean_rp_ex
+        alpha_t_stat = 0.0
+        r_squared = 0.0
+
+        if num_dates >= 3:
+            var_m = float(np.var(rm_ex, ddof=1))
+            if var_m > 1e-12:
+                cov_pm = float(np.cov(rp_ex, rm_ex, ddof=1)[0, 1])
+                beta = cov_pm / var_m
+                alpha_daily = mean_rp_ex - beta * mean_rm_ex
+                if std_rp_ex > 1e-10 and std_rm_ex > 1e-10:
+                    corr = float(np.corrcoef(rp_ex, rm_ex)[0, 1])
+                    if math.isfinite(corr):
+                        r_squared = max(0.0, min(1.0, corr * corr))
+
+                resid = rp_ex - (alpha_daily + beta * rm_ex)
+                dof = max(1, num_dates - 2)
+                s2 = float(np.sum(resid ** 2) / dof)
+                ssx = float(np.sum((rm_ex - mean_rm_ex) ** 2))
+                if s2 > 1e-16 and ssx > 1e-12:
+                    se_alpha = math.sqrt(s2 * (1.0 / num_dates + (mean_rm_ex ** 2) / ssx))
+                    if se_alpha > 1e-12:
+                        alpha_t_stat = float(alpha_daily / se_alpha)
+
+            any_invested_mask = np.any(tranche_invested, axis=0)
+            if int(np.sum(any_invested_mask)) >= 3:
+                rm_act = rm_ex[any_invested_mask]
+                rp_act = rp_ex[any_invested_mask]
+                var_m_act = float(np.var(rm_act, ddof=1))
+                if var_m_act > 1e-12:
+                    beta_active = float(np.cov(rp_act, rm_act, ddof=1)[0, 1] / var_m_act)
+            else:
+                beta_active = beta
+
+        safe_a_d = max(-0.50, min(0.50, alpha_daily))
+        alpha_period = float((1.0 + safe_a_d) ** max(1, num_dates) - 1.0)
+        alpha_annualized = float((1.0 + safe_a_d) ** 252.0 - 1.0)
+
+        # Information Ratio vs primary benchmark
+        active_diff = port_daily_ret - bench_daily_ret
+        te_d = float(np.std(active_diff, ddof=ddof)) if num_dates > 0 else 0.0
+        information_ratio = (
+            float(math.sqrt(252.0) * float(np.mean(active_diff)) / te_d)
+            if te_d > 1e-8 and num_dates > 0
+            else 0.0
+        )
+
+        # Max Drawdown, Drawdown Curve & Calmar Ratio
         running_peak = np.maximum.accumulate(portfolio_nav)
         drawdown = (running_peak - portfolio_nav) / np.maximum(1e-8, running_peak)
-        max_drawdown = float(np.max(drawdown))
+        max_drawdown = float(np.max(drawdown)) if len(drawdown) else 0.0
 
-        # Return NAV aligned to dates (with starting 1.0 at index 0)
+        annualized_return = (
+            float((max(1e-4, float(portfolio_nav[-1])) ** (252.0 / max(1, num_dates))) - 1.0)
+            if num_dates > 0
+            else 0.0
+        )
+        calmar = float(annualized_return / max_drawdown) if max_drawdown > 1e-5 else 0.0
+
+        # Up / Down Market Capture Ratios
+        up_mask = bench_daily_ret > 1e-6
+        down_mask = bench_daily_ret < -1e-6
+        up_capture = (
+            float(np.mean(port_daily_ret[up_mask]) / np.mean(bench_daily_ret[up_mask]))
+            if np.any(up_mask) and abs(float(np.mean(bench_daily_ret[up_mask]))) > 1e-8
+            else 1.0
+        )
+        down_capture = (
+            float(np.mean(port_daily_ret[down_mask]) / np.mean(bench_daily_ret[down_mask]))
+            if np.any(down_mask) and abs(float(np.mean(bench_daily_ret[down_mask]))) > 1e-8
+            else 1.0
+        )
+
         curve_dates = ["Start"] + sorted_dates if num_dates > 0 else ["Start"]
 
         results[f"{m}d"] = {
             "milestone": m,
+            "benchmark_ticker": "SPY" if has_spy_benchmark else "UNIVERSE_EW",
+            "risk_free_rate": round(rf_ann, 5),
+            "ranking_mode": ranking_mode,
+            "position_mode": position_mode,
+            "long_k": eff_long_k,
+            "short_k": eff_short_k,
+            "long_weight": round(long_w, 4),
+            "short_weight": round(short_w, 4),
+            "short_borrow_rate": round(eff_borrow, 5),
             "dates": sorted_dates,
             "curve_dates": curve_dates,
             "portfolio_nav": [round(float(v), 5) for v in portfolio_nav],
+            "long_leg_nav": [round(float(v), 5) for v in long_leg_nav] if eff_long_k > 0 else [],
+            "short_leg_nav": [round(float(v), 5) for v in short_leg_nav] if eff_short_k > 0 else [],
             "benchmark_nav": [round(float(v), 5) for v in benchmark_nav],
+            "spy_nav": [round(float(v), 5) for v in benchmark_nav] if has_spy_benchmark else [],
+            "universe_nav": [round(float(v), 5) for v in universe_nav],
+            "drawdown_curve": [round(float(v), 5) for v in drawdown],
             "actual_return": round(comp_actual_return, 5),
+            "long_leg_return": round(comp_long_return, 5),
+            "short_leg_return": round(comp_short_return, 5),
+            "annualized_return": round(annualized_return, 5),
             "benchmark_return": round(comp_bench_return, 5),
+            "universe_return": round(comp_univ_return, 5),
             "excess_return": round(excess_return, 5),
+            "excess_return_universe": round(excess_return_univ, 5),
+            "alpha": round(alpha_period, 5),
+            "alpha_annualized": round(alpha_annualized, 5),
+            "alpha_daily": round(alpha_daily, 6),
+            "alpha_t_stat": round(alpha_t_stat, 3),
+            "beta": round(beta, 4),
+            "beta_active": round(beta_active, 4),
+            "r_squared": round(r_squared, 4),
             "win_rate": round(win_rate, 4),
+            "long_win_rate": round(long_win_rate, 4),
+            "short_win_rate": round(short_win_rate, 4),
             "active_days": active_count,
+            "long_active_days": long_active_count,
+            "short_active_days": short_active_count,
             "total_days": num_dates,
             "max_drawdown": round(max_drawdown, 5),
             "sharpe": round(sharpe, 4),
+            "benchmark_sharpe": round(benchmark_sharpe, 4),
+            "information_ratio": round(information_ratio, 4),
             "sortino": round(sortino, 4),
+            "calmar": round(calmar, 4),
+            "up_capture": round(up_capture, 4),
+            "down_capture": round(down_capture, 4),
         }
 
     return results
@@ -808,6 +1209,9 @@ def _evaluate_weights_score(
     q_arr: np.ndarray,
     med_idx: int,
     member_milestones: Optional[List[List[int]]] = None,
+    long_k: Optional[int] = None,
+    short_k: int = 0,
+    short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
 ) -> float:
     """Evaluates the objective score for candidate ensemble weights w (higher is better)."""
     M = len(w)
@@ -836,6 +1240,9 @@ def _evaluate_weights_score(
             quantiles=quantiles,
             milestones=milestones,
             top_k=top_k,
+            long_k=long_k,
+            short_k=short_k,
+            short_borrow_rate=short_borrow_rate,
         )
         sharpes = [v.get("sharpe", 0.0) for v in risk_dict.values()]
         mean_sharpe = float(np.mean(sharpes)) if sharpes else 0.0
@@ -859,6 +1266,9 @@ def _fit_simplex_weights(
     shrinkage_lambda: float = 0.15,
     top_k: int = 5,
     member_milestones: Optional[List[List[int]]] = None,
+    long_k: Optional[int] = None,
+    short_k: int = 0,
+    short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
 ) -> np.ndarray:
     """Fits weights on probability simplex using grid warm-starts + projected refinement (<50ms)."""
     M = len(member_preds)
@@ -924,6 +1334,9 @@ def _fit_simplex_weights(
             q_arr=q_arr,
             med_idx=med_idx,
             member_milestones=member_milestones,
+            long_k=long_k,
+            short_k=short_k,
+            short_borrow_rate=short_borrow_rate,
         )
         if score > best_score:
             best_score = score
@@ -952,6 +1365,9 @@ def _fit_simplex_weights(
                     q_arr=q_arr,
                     med_idx=med_idx,
                     member_milestones=member_milestones,
+                    long_k=long_k,
+                    short_k=short_k,
+                    short_borrow_rate=short_borrow_rate,
                 )
                 if sc > best_score + 1e-6:
                     best_score = sc
@@ -976,6 +1392,9 @@ def optimize_ensemble_weights(
     n_folds: int = 3,
     manual_weights: Optional[List[float]] = None,
     member_milestones: Optional[List[List[int]]] = None,
+    long_k: Optional[int] = None,
+    short_k: int = 0,
+    short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
 ) -> Dict[str, Any]:
     """Optimizes ensemble weights using Purged K-Fold Walk-Forward Cross-Validation.
 
@@ -1187,6 +1606,9 @@ def optimize_ensemble_weights(
                 shrinkage_lambda=shrinkage_lambda,
                 top_k=top_k,
                 member_milestones=member_milestones,
+                long_k=long_k,
+                short_k=short_k,
+                short_borrow_rate=short_borrow_rate,
             )
 
         fold_weights.append([round(float(x), 5) for x in fold_w])
@@ -1233,6 +1655,9 @@ def optimize_ensemble_weights(
         shrinkage_lambda=shrinkage_lambda,
         top_k=top_k,
         member_milestones=member_milestones,
+        long_k=long_k,
+        short_k=short_k,
+        short_borrow_rate=short_borrow_rate,
     )
 
     return {

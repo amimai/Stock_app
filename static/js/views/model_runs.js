@@ -8,6 +8,89 @@ import { escapeHtml, fmtSimplePctBadge, renderModelBadge, fmtRetBadge } from "..
 import { loadOverview, populateModelFilterDropdowns } from "./dashboard.js";
 import { runTrackedJob } from "../jobs_poller.js";
 
+export function getBacktestSettingsPayload(overrideFullUniverse = null) {
+  const modeRaw = document.getElementById("btScreenModeSelect")?.value || "single:1";
+  const [screenModePart, passesPart] = modeRaw.split(":");
+  const screen_mode = screenModePart === "multi_pass" ? "multi_pass" : "single";
+  const num_passes = Math.max(1, parseInt(passesPart || "1", 10) || 1);
+
+  const cohortRaw = document.getElementById("btCohortSelect")?.value || "sample:1.0";
+  const [poolPart, cfPart] = cohortRaw.split(":");
+  const full_universe = overrideFullUniverse !== null ? Boolean(overrideFullUniverse) : poolPart === "full";
+  const cohort_fraction = Math.max(0.1, Math.min(1.0, parseFloat(cfPart || "1.0") || 1.0));
+
+  const ranking_mode = document.getElementById("btRankingModeSelect")?.value || "q50";
+  const rfPctRaw = parseFloat(document.getElementById("btRiskFreeRateInput")?.value ?? "4.0");
+  const risk_free_rate = Number.isFinite(rfPctRaw) ? Math.max(0, Math.min(25, rfPctRaw)) / 100.0 : 0.04;
+  const compare_single_vs_multipass = Boolean(document.getElementById("btCompareModesCheck")?.checked);
+
+  let long_k = parseInt(document.getElementById("btLongCountSelect")?.value ?? "5", 10);
+  let short_k = parseInt(document.getElementById("btShortCountSelect")?.value ?? "0", 10);
+  if (!Number.isFinite(long_k) || long_k < 0) long_k = 5;
+  if (!Number.isFinite(short_k) || short_k < 0) short_k = 0;
+  if (long_k === 0 && short_k === 0) long_k = 5;
+
+  const borrowPctRaw = parseFloat(document.getElementById("btShortBorrowInput")?.value ?? "0.5");
+  const short_borrow_rate = Number.isFinite(borrowPctRaw) ? Math.max(0, Math.min(50, borrowPctRaw)) / 100.0 : 0.005;
+  const compare_long_short = Boolean(document.getElementById("btCompareLongShortCheck")?.checked);
+
+  return {
+    trading_days: 63,
+    queries_per_date: 256,
+    full_universe,
+    top_k: long_k > 0 ? long_k : short_k,
+    screen_mode,
+    num_passes,
+    cohort_fraction,
+    ranking_mode,
+    risk_free_rate,
+    compare_single_vs_multipass,
+    long_k,
+    short_k,
+    short_borrow_rate,
+    compare_long_short,
+  };
+}
+
+function fmtCapmAlphaCell(alphaPeriod, alphaAnn = null) {
+  if (alphaPeriod === null || alphaPeriod === undefined || !Number.isFinite(Number(alphaPeriod))) {
+    return '<span class="text-muted">--</span>';
+  }
+  const badge = fmtSimplePctBadge(alphaPeriod);
+  if (alphaAnn === null || alphaAnn === undefined || !Number.isFinite(Number(alphaAnn))) {
+    return badge;
+  }
+  const annPct = Number(alphaAnn) * 100;
+  const sign = annPct >= 0 ? "+" : "";
+  return `<div>${badge}<div class="alpha-ann-sub font-mono">Ann: ${sign}${annPct.toFixed(1)}%/yr</div></div>`;
+}
+
+function formatTestModeBadge(evalObj) {
+  if (!evalObj) {
+    return '<span class="text-muted" style="font-size:10.5px;">Untested</span>';
+  }
+  const src = evalObj.eval_source || evalObj.metrics?.eval_source || "";
+  const mode = evalObj.screen_mode || evalObj.metrics?.screen_mode || "single";
+  const passes = Number(evalObj.num_passes ?? evalObj.metrics?.num_passes ?? 1);
+  if (src === "checkpoint_npz" || mode === "npz_test_split") {
+    return '<span class="badge-testmode-npz" title="Zero-GPU curve &amp; CAPM metrics synthesized from checkpoint test_predictions.npz">.npz Split</span>';
+  }
+  const lk = Number(evalObj.long_k ?? evalObj.metrics?.long_k ?? 5);
+  const sk = Number(evalObj.short_k ?? evalObj.metrics?.short_k ?? 0);
+  const bookHtml =
+    sk > 0
+      ? lk > 0
+        ? ` <span class="badge-book-ls" title="Long/Short Book (${lk} Longs / ${sk} Shorts)">${lk}L/${sk}S</span>`
+        : ` <span class="badge-book-short" title="Short-Only Book (0 Longs / ${sk} Shorts)">0L/${sk}S</span>`
+      : lk === 10
+      ? ` <span class="badge-testmode-npz" title="Top-10 Long Only">10L</span>`
+      : "";
+  if (mode === "multi_pass" || passes > 1) {
+    return `<span class="badge-testmode-multi" title="Multi-Pass Randomized Sub-Cohort Consensus (${passes} passes)">${passes}x Multi-Pass</span>${bookHtml}`;
+  }
+  return `<span class="badge-testmode-single" title="Single-Screen (1-Pass) Rolling Backtest">1-Pass</span>${bookHtml}`;
+}
+
 export async function loadModels() {
   try {
     const res = await apiFetch("/api/models");
@@ -303,14 +386,13 @@ export async function optimizeAndPreviewEnsemble() {
   }
 
   try {
+    const btCfg = getBacktestSettingsPayload(fullUniverse || null);
     const payload = {
       member_run_ids: selectedIds,
       optimizer_mode: optMode,
       manual_weights: manualWeights,
-      trading_days: 63,
-      queries_per_date: 256,
-      full_universe: fullUniverse,
-      top_k: 5,
+      ...btCfg,
+      full_universe: fullUniverse || btCfg.full_universe,
       async_job: true,
     };
 
@@ -375,7 +457,9 @@ export function renderEnsemblePreviewResults(res) {
       mode: res.optimizer_mode || "composite_ic_calib",
       ic: ensMetrics.ic ?? ensMetrics.ic_median,
       ret: ensMetrics.top_k_return ?? ensMetrics.actual_return,
-      alpha: ensMetrics.top_k_excess ?? ensMetrics.excess_return,
+      alpha: ensMetrics.alpha ?? ensMetrics.top_k_excess ?? ensMetrics.excess_return,
+      alphaAnn: ensMetrics.alpha_annualized,
+      beta: ensMetrics.beta,
       sharpe: ensMetrics.sharpe,
       mdd: ensMetrics.max_drawdown,
       weights: weightsSummaryStr,
@@ -386,13 +470,48 @@ export function renderEnsemblePreviewResults(res) {
       mode: "equal",
       ic: eqMetrics.ic ?? eqMetrics.ic_median,
       ret: eqMetrics.top_k_return ?? eqMetrics.actual_return,
-      alpha: eqMetrics.top_k_excess ?? eqMetrics.excess_return,
+      alpha: eqMetrics.alpha ?? eqMetrics.top_k_excess ?? eqMetrics.excess_return,
+      alphaAnn: eqMetrics.alpha_annualized,
+      beta: eqMetrics.beta,
       sharpe: eqMetrics.sharpe,
       mdd: eqMetrics.max_drawdown,
       weights: "Equal (1 / N)",
       isPrimary: false,
     },
   ];
+
+  if (res.mode_comparison && res.mode_comparison.single_screen && res.mode_comparison.multi_pass) {
+    const ss = res.mode_comparison.single_screen;
+    const mp = res.mode_comparison.multi_pass;
+    rows.push(
+      {
+        name: `↳ ${escapeHtml(ss.label || "Single Screen (1-Pass)")}`,
+        mode: `1-pass (${ss.ranking_mode || "q50"})`,
+        ic: null,
+        ret: ss.actual_return,
+        alpha: ss.alpha,
+        alphaAnn: ss.alpha_annualized,
+        beta: ss.beta,
+        sharpe: ss.sharpe,
+        mdd: ss.max_drawdown,
+        weights: "1-Pass Overlay",
+        isPrimary: false,
+      },
+      {
+        name: `↳ ${escapeHtml(mp.label || "Multi-Pass Consensus")}`,
+        mode: `${mp.num_passes || 6}x pass (${Math.round((mp.cohort_fraction || 0.5) * 100)}%)`,
+        ic: null,
+        ret: mp.actual_return,
+        alpha: mp.alpha,
+        alphaAnn: mp.alpha_annualized,
+        beta: mp.beta,
+        sharpe: mp.sharpe,
+        mdd: mp.max_drawdown,
+        weights: `ΔSharpe: ${res.mode_comparison.delta_sharpe >= 0 ? "+" : ""}${Number(res.mode_comparison.delta_sharpe || 0).toFixed(2)}`,
+        isPrimary: false,
+      }
+    );
+  }
 
   const oosIc = oosMetrics.ic ?? oosMetrics.ic_median;
   if (oosMetrics && oosIc !== undefined) {
@@ -401,7 +520,9 @@ export function renderEnsemblePreviewResults(res) {
       mode: "oos_walk_forward",
       ic: oosIc,
       ret: oosMetrics.top_k_return ?? oosMetrics.actual_return,
-      alpha: oosMetrics.top_k_excess ?? oosMetrics.excess_return,
+      alpha: oosMetrics.alpha ?? oosMetrics.top_k_excess ?? oosMetrics.excess_return,
+      alphaAnn: oosMetrics.alpha_annualized,
+      beta: oosMetrics.beta,
       sharpe: oosMetrics.sharpe,
       mdd: oosMetrics.max_drawdown,
       weights: "Purged Rolling",
@@ -421,7 +542,9 @@ export function renderEnsemblePreviewResults(res) {
       mode: cData.resolution || "single",
       ic: cMet.ic ?? cMet.ic_median ?? cMet.ic_common_horizons,
       ret: cMet.top_k_return ?? cMet.actual_return,
-      alpha: cMet.top_k_excess ?? cMet.excess_return ?? cMet.excess_return_primary,
+      alpha: cMet.alpha ?? cMet.top_k_excess ?? cMet.excess_return ?? cMet.excess_return_primary,
+      alphaAnn: cMet.alpha_annualized,
+      beta: cMet.beta,
       sharpe: cMet.sharpe ?? cMet.sharpe_primary,
       mdd: cMet.max_drawdown,
       weights: cWeight !== undefined ? `${(Number(cWeight) * 100).toFixed(1)}%` : "--",
@@ -437,10 +560,11 @@ export function renderEnsemblePreviewResults(res) {
         <td class="col-nowrap font-mono text-muted" style="font-size:11px;">${escapeHtml(r.mode)}</td>
         <td class="col-nowrap font-mono">${r.ic !== undefined && r.ic !== null ? `${Number(r.ic) >= 0 ? "+" : ""}${Number(r.ic).toFixed(3)}` : "--"}</td>
         <td class="col-nowrap font-mono">${fmtSimplePctBadge(r.ret)}</td>
-        <td class="col-nowrap font-mono">${fmtSimplePctBadge(r.alpha)}</td>
+        <td class="col-nowrap font-mono">${fmtCapmAlphaCell(r.alpha, r.alphaAnn)}</td>
+        <td class="col-nowrap font-mono">${r.beta !== undefined && r.beta !== null ? Number(r.beta).toFixed(2) : "--"}</td>
         <td class="col-nowrap font-mono">${r.sharpe !== undefined && r.sharpe !== null ? Number(r.sharpe).toFixed(2) : "--"}</td>
-        <td class="col-nowrap font-mono text-bear">${r.mdd !== undefined && r.mdd !== null ? `${(Number(r.mdd) * 100).toFixed(1)}%` : "--"}</td>
-        <td class="col-nowrap font-mono text-muted" style="font-size:11px;">${r.weights}</td>
+        <td class="col-nowrap font-mono text-bear">${r.mdd !== undefined && r.mdd !== null ? `${(-Math.abs(Number(r.mdd)) * 100).toFixed(1)}%` : "--"}</td>
+        <td class="col-nowrap font-mono text-muted" style="font-size:11px;">${escapeHtml(r.weights)}</td>
       </tr>
     `
     )
@@ -505,30 +629,26 @@ export async function deleteEnsemble(configId) {
 
 export async function retestModels(runIds = null) {
   try {
+    const btCfg = getBacktestSettingsPayload();
+    const modeDesc = btCfg.screen_mode === "multi_pass" ? `${btCfg.num_passes}x multi-pass` : "1-pass";
     let startPromise;
     if (runIds && runIds.length) {
-      showToast(`Triggering 3M re-test for ${runIds.length} models...`);
+      showToast(`Running 3M backtest (${modeDesc}) for ${runIds.length} model(s)...`);
       startPromise = apiFetch("/api/backtest/run", {
         method: "POST",
         body: JSON.stringify({
           run_ids: runIds,
-          trading_days: 63,
-          queries_per_date: 256,
-          full_universe: false,
-          top_k: 5,
-          force_recompute: true,
+          ...btCfg,
+          force_recompute: false,
           async_job: true,
         }),
       });
     } else {
-      showToast("Triggering 3M re-test for all saved models & ensembles...");
+      showToast(`Running 3M re-test (${modeDesc}) for all saved models & ensembles...`);
       startPromise = apiFetch("/api/backtest/retest-all", {
         method: "POST",
         body: JSON.stringify({
-          trading_days: 63,
-          queries_per_date: 256,
-          full_universe: false,
-          top_k: 5,
+          ...btCfg,
           force_recompute: true,
           async_job: true,
         }),
@@ -537,16 +657,20 @@ export async function retestModels(runIds = null) {
 
     await runTrackedJob(startPromise, {
       onComplete: async () => {
-        showToast("✓ 3-Month re-testing complete! Refreshing leaderboard...");
+        showToast("✓ Backtest complete! Stored performance graph & CAPM metrics updated.");
+        const targetInspect = (runIds && runIds.length === 1) ? runIds[0] : AppState.selectedLeaderboardRunId;
         await loadModels();
         await loadOverview();
+        if (targetInspect) {
+          await inspectModelRun(targetInspect, true);
+        }
       },
       onError: (err) => {
-        showToast(`Re-test failed: ${err.message}`, true);
+        showToast(`Backtest failed: ${err.message}`, true);
       },
     });
   } catch (err) {
-    showToast(`Re-test initiation error: ${err.message}`, true);
+    showToast(`Backtest initiation error: ${err.message}`, true);
   }
 }
 
@@ -564,13 +688,14 @@ export function renderModelRunsView() {
         <th style="width: 32px;"><input type="checkbox" id="chkSelectAllModels" title="Select / Deselect All for Ensemble" /></th>
         <th>Status</th>
         <th>Run ID / Tag</th>
-        <th>Kind &amp; Resolution</th>
+        <th>Kind &amp; Test Mode</th>
         <th>Milestones</th>
         <th>3M IC</th>
-        <th>3M Top-5 Return</th>
-        <th>3M Excess (Alpha)</th>
-        <th>3M Sharpe</th>
-        <th>3M Max DD</th>
+        <th>Top-5 Return</th>
+        <th>CAPM Alpha (α) <button type="button" class="info-tip-badge" data-tooltip-key="capm_alpha" title="CAPM Alpha Guide">ⓘ</button></th>
+        <th>Beta (β) <button type="button" class="info-tip-badge" data-tooltip-key="market_beta" title="Market Beta Guide">ⓘ</button></th>
+        <th>Sharpe <button type="button" class="info-tip-badge" data-tooltip-key="sharpe_tbill" title="T-Bill Sharpe Guide">ⓘ</button></th>
+        <th>Max DD</th>
         <th>Validation</th>
         <th>ΔIC Lift</th>
         <th>Action</th>
@@ -605,7 +730,7 @@ export function renderModelRunsView() {
 
   if (!models.length) {
     tbody.innerHTML =
-      '<tr><td colspan="15" style="text-align:center;padding:24px;" class="text-muted">No model runs found in ML_stock/checkpoints.</td></tr>';
+      '<tr><td colspan="16" style="text-align:center;padding:24px;" class="text-muted">No model runs found in ML_stock/checkpoints.</td></tr>';
     return;
   }
 
@@ -681,6 +806,7 @@ export function renderModelRunsView() {
       const actionCell = `
         <td class="col-nowrap">
           <div style="display:flex; align-items:center; gap:4px;">
+            <button class="btn btn-xs btn-secondary" data-action="backtest-single-model" data-run-id="${safeRunId}" title="Run 63d Backtest &amp; Store Performance Graph">▶</button>
             <button class="btn btn-xs ${isActive ? "btn-secondary" : "btn-primary"}" data-action="activate-model" data-run-id="${safeRunId}">
               ${isActive ? "Active" : "Activate"}
             </button>
@@ -690,11 +816,14 @@ export function renderModelRunsView() {
       `;
 
       if (isRolling3m) {
-        const r3m = m.rolling_3m_eval || m.rolling_eval || m.backtest_3m || {};
+        const hasSqlEval = Boolean(m.rolling_3m_eval || m.rolling_eval || m.backtest_3m);
+        const r3m = m.rolling_3m_eval || m.rolling_eval || m.backtest_3m || m.checkpoint_npz_metrics || {};
         const met = r3m.metrics || r3m;
         const ic3m = met.ic ?? met.test_ic ?? m.test_ic;
         const ret3m = met.top_k_return ?? met.actual_return ?? met.portfolio_return;
-        const alpha3m = met.top_k_excess ?? met.excess_return ?? met.alpha;
+        const alphaPeriod = met.alpha ?? met.top_k_excess ?? met.excess_return;
+        const alphaAnn = met.alpha_annualized ?? null;
+        const beta3m = met.beta ?? null;
         const sharpe3m = met.sharpe ?? met.annualized_sharpe;
         const maxDd3m = met.max_drawdown ?? met.mdd;
         const isOos = r3m.is_strictly_oos !== false && met.is_strictly_oos !== false;
@@ -704,12 +833,15 @@ export function renderModelRunsView() {
           ? `<span class="badge ${Number(deltaIc) >= 0 ? "badge-bullish" : "badge-bearish"} font-mono">${Number(deltaIc) >= 0 ? "+" : ""}${Number(deltaIc).toFixed(3)}</span>`
           : '<span class="text-muted">--</span>';
 
-        const valBadge = isOos
+        const valBadge = !hasSqlEval && m.checkpoint_npz_metrics
+          ? '<span class="badge badge-universe" title="Synthesized from checkpoint test_predictions.npz split">Test Split (.npz)</span>'
+          : isOos
           ? '<span class="badge badge-bullish" title="Purged 63-day out-of-sample window">✓ Strictly OOS</span>'
           : '<span class="badge badge-universe">In-Sample</span>';
 
         const resLabel = m.resolution === "dual_1d_1h" ? "Dual 1D+1H" : (m.resolution || "1d").toUpperCase();
         const kindLabel = isEnsemble ? `Ensemble [${resLabel}]` : `Single [${resLabel}]`;
+        const modeBadgeHtml = formatTestModeBadge(hasSqlEval ? r3m : m.checkpoint_npz_metrics);
 
         return `
           <tr class="${isSelected ? "selected-run-row" : ""}" data-action="inspect-model" data-run-id="${safeRunId}">
@@ -722,13 +854,17 @@ export function renderModelRunsView() {
                 ${champPill}
               </div>
             </td>
-            <td class="col-nowrap font-mono text-muted" style="font-size:12px;">${kindLabel}</td>
+            <td class="col-nowrap font-mono text-muted" style="font-size:12px;">
+              <div>${kindLabel}</div>
+              <div style="margin-top:2px;">${modeBadgeHtml}</div>
+            </td>
             <td class="col-nowrap">${msBadge}</td>
             <td class="col-nowrap font-mono">${ic3m !== undefined && ic3m !== null ? `${Number(ic3m) >= 0 ? "+" : ""}${Number(ic3m).toFixed(3)}` : "--"}</td>
             <td class="col-nowrap font-mono">${fmtSimplePctBadge(ret3m)}</td>
-            <td class="col-nowrap font-mono">${fmtSimplePctBadge(alpha3m)}</td>
+            <td class="col-nowrap font-mono">${fmtCapmAlphaCell(alphaPeriod, alphaAnn)}</td>
+            <td class="col-nowrap font-mono">${beta3m !== null && beta3m !== undefined ? Number(beta3m).toFixed(2) : "--"}</td>
             <td class="col-nowrap font-mono">${sharpe3m !== undefined && sharpe3m !== null ? Number(sharpe3m).toFixed(2) : "--"}</td>
-            <td class="col-nowrap font-mono text-bear">${maxDd3m !== undefined && maxDd3m !== null ? `${(Number(maxDd3m) * 100).toFixed(1)}%` : "--"}</td>
+            <td class="col-nowrap font-mono text-bear">${maxDd3m !== undefined && maxDd3m !== null ? `${(-Math.abs(Number(maxDd3m)) * 100).toFixed(1)}%` : "--"}</td>
             <td class="col-nowrap">${valBadge}</td>
             <td class="col-nowrap">${deltaIcHtml}</td>
             ${actionCell}
@@ -872,6 +1008,8 @@ export async function inspectModelRun(runId, reRenderTable = true) {
     const data = await apiFetch(`/api/models/${encodeURIComponent(runId)}`);
     if (seq !== inspectModelRequestSeq) return;
     AppState.selectedModelDetail = data;
+    AppState.detailEvalIndex = 0;
+    AppState.detailChartHorizon = null;
 
     if (activeBarPath) activeBarPath.textContent = data.checkpoint_path || "";
     const headerTag = document.getElementById("modelInspectionHeaderTag");
@@ -892,30 +1030,348 @@ function parseHorizonStep(hKey) {
   return isNaN(num) ? 999 : num;
 }
 
-function buildBacktestSectionHtml(data, sum, metrics) {
-  const bt = metrics.backtest || sum.backtest || data.backtest || null;
-  const perHorizon = metrics.per_horizon || sum.per_horizon || {};
-  const btHorizons = bt?.horizons || {};
+function getDetailEvaluationsList(data) {
+  if (!data) return [];
+  if (Array.isArray(data.evaluations_history) && data.evaluations_history.length) {
+    return data.evaluations_history;
+  }
+  if (data.active_evaluation) return [data.active_evaluation];
+  if (data.rolling_3m_eval) return [data.rolling_3m_eval];
+  if (data.checkpoint_npz_eval) return [data.checkpoint_npz_eval];
+  return [];
+}
+
+function resolveActiveEvaluationState(data) {
+  const evalList = getDetailEvaluationsList(data);
+  const idx = Math.max(0, Math.min(AppState.detailEvalIndex || 0, Math.max(0, evalList.length - 1)));
+  const activeEval = evalList[idx] || null;
+  const rawCurves = activeEval?.equity_curves || data?.equity_curves || null;
+  const rootCurves =
+    rawCurves && rawCurves.primary && !rawCurves.portfolio_nav && !rawCurves.ensemble_nav
+      ? { ...rawCurves.primary, per_horizon: rawCurves.per_horizon }
+      : rawCurves;
+  const perHCurves = rootCurves?.per_horizon || rawCurves?.per_horizon || null;
+  const curveHorizons = perHCurves ? Object.keys(perHCurves).sort((a, b) => parseHorizonStep(a) - parseHorizonStep(b)) : [];
+  const defaultH =
+    activeEval?.metrics?.primary_horizon ||
+    rootCurves?.horizon ||
+    (curveHorizons.includes("2d") ? "2d" : curveHorizons[0]) ||
+    "2d";
+  const selectedH =
+    AppState.detailChartHorizon && (!curveHorizons.length || curveHorizons.includes(AppState.detailChartHorizon))
+      ? AppState.detailChartHorizon
+      : defaultH;
+  const topKKey = AppState.detailChartTopK === "top10" ? "top10" : "top5";
+  const trancheStats =
+    (perHCurves && perHCurves[selectedH] && perHCurves[selectedH][topKKey]) ||
+    (activeEval?.metrics?.backtest?.[topKKey]?.[selectedH]) ||
+    (activeEval?.metrics?.per_horizon?.[selectedH]) ||
+    activeEval?.metrics ||
+    {};
+
+  return {
+    evalList,
+    evalIndex: idx,
+    activeEval,
+    rawCurves,
+    rootCurves,
+    curveHorizons,
+    selectedH,
+    topKKey,
+    trancheStats,
+  };
+}
+
+export function renderDetailEquityCanvases(data = AppState.selectedModelDetail) {
+  if (!data || !window.StockAppCharts?.renderEquityCurveChart) return;
+  const { activeEval, rawCurves, selectedH, topKKey } = resolveActiveEvaluationState(data);
+  const canvases = document.querySelectorAll("#modelDetailPanel .model-detail-equity-canvas");
+  canvases.forEach((canvas) => {
+    const pane = canvas.closest(".tab-pane");
+    if (pane && pane.classList.contains("hidden")) return;
+    const isEns = data.kind === "ensemble" || String(data.run_id || "").startsWith("ens_");
+    const srcTag = activeEval?.eval_source === "checkpoint_npz" ? "Test Split .npz" : `${data.run_id}`;
+    window.StockAppCharts.renderEquityCurveChart(canvas, rawCurves, {
+      horizon: selectedH,
+      topK: topKKey,
+      showDrawdown: AppState.detailChartShowDrawdown !== false,
+      primaryLabel: isEns ? undefined : `${srcTag} (${selectedH} ${topKKey === "top10" ? "Top-10" : "Top-5"})`,
+      ensembleLabel: isEns ? `${data.run_tag || data.run_id}` : undefined,
+      emptyMessage: "No stored performance curve for this model yet. Click '▶ Test This Model' above to generate & save.",
+    });
+  });
+}
+
+export function refreshDetailBacktestPanes() {
+  const data = AppState.selectedModelDetail;
+  if (!data) return;
+  const sum = data.summary || {};
+  const metrics = sum.test_evaluation || sum.test_metrics || data.metrics || {};
+  const btSummarySection = document.getElementById("runBacktestSummarySection");
+  if (btSummarySection) btSummarySection.innerHTML = buildBacktestSectionHtml(data, sum, metrics, "summary");
+  const btFullPane = document.getElementById("runBacktestFullPane");
+  if (btFullPane) btFullPane.innerHTML = buildBacktestSectionHtml(data, sum, metrics, "full");
+  renderDetailEquityCanvases(data);
+}
+
+export function handleModelDetailAction(e) {
+  const sel = e.target.closest('[data-action="select-detail-eval"]');
+  if (sel && e.type === "change") {
+    AppState.detailEvalIndex = parseInt(sel.value, 10) || 0;
+    refreshDetailBacktestPanes();
+    return;
+  }
+  if (e.type !== "click") return;
+
+  const hBtn = e.target.closest('[data-action="set-detail-horizon"]');
+  if (hBtn) {
+    AppState.detailChartHorizon = hBtn.dataset.horizon;
+    refreshDetailBacktestPanes();
+    return;
+  }
+  const kBtn = e.target.closest('[data-action="set-detail-topk"]');
+  if (kBtn) {
+    AppState.detailChartTopK = kBtn.dataset.topk === "top10" ? "top10" : "top5";
+    refreshDetailBacktestPanes();
+    return;
+  }
+  const ddBtn = e.target.closest('[data-action="toggle-detail-drawdown"]');
+  if (ddBtn) {
+    AppState.detailChartShowDrawdown = !AppState.detailChartShowDrawdown;
+    refreshDetailBacktestPanes();
+    return;
+  }
+  const runBtBtn = e.target.closest('[data-action="run-detail-backtest"]');
+  if (runBtBtn) {
+    const rid = runBtBtn.dataset.runId || AppState.selectedLeaderboardRunId;
+    if (rid) retestModels([rid]);
+  }
+}
+
+function buildBacktestSectionHtml(data, sum, metrics, paneId = "summary") {
+  const {
+    evalList,
+    evalIndex,
+    activeEval,
+    rawCurves,
+    rootCurves,
+    curveHorizons,
+    selectedH,
+    topKKey,
+    trancheStats,
+  } = resolveActiveEvaluationState(data);
+
+  const evalMet = activeEval?.metrics || {};
+  const bt =
+    evalMet.backtest ||
+    metrics.backtest ||
+    sum.backtest ||
+    data.backtest ||
+    null;
+  const perHorizon = {
+    ...(sum.per_horizon || {}),
+    ...(metrics.per_horizon || {}),
+    ...(evalMet.per_horizon || {}),
+  };
+  const btHorizons = bt?.[topKKey] || bt?.horizons || {};
   const hp = sum.training_hyperparameters || {};
   const npzMeta = data.test_predictions_summary || sum.test_predictions_summary || null;
 
-  // Discover per-horizon keys dynamically from Object.keys(perHorizon) + Object.keys(btHorizons)
-  const allHKeys = new Set([...Object.keys(btHorizons), ...Object.keys(perHorizon)]);
+  const allHKeys = new Set([...Object.keys(btHorizons), ...Object.keys(perHorizon), ...curveHorizons]);
   const activeHKeys = Array.from(allHKeys)
     .filter(
-      (k) => btHorizons[k] !== undefined || (perHorizon[k] && perHorizon[k].backtest_actual_return !== undefined)
+      (k) =>
+        btHorizons[k] !== undefined ||
+        (perHorizon[k] && (perHorizon[k].actual_return !== undefined || perHorizon[k].backtest_actual_return !== undefined)) ||
+        curveHorizons.includes(k)
     )
     .sort((a, b) => parseHorizonStep(a) - parseHorizonStep(b));
 
-  if (!activeHKeys.length && !npzMeta) {
-    return `<div class="text-muted" style="padding:12px 0;">No out-of-sample Top-K portfolio backtest recorded for this checkpoint.</div>`;
+  const safeRunId = escapeHtml(data.run_id || AppState.selectedLeaderboardRunId || "default");
+
+  // Format stored evaluation history options
+  const evalSelectorHtml = evalList.length
+    ? `<select class="input-select input-sm font-mono" data-action="select-detail-eval" title="Switch between stored backtest runs &amp; .npz test split">
+        ${evalList
+          .map((ev, i) => {
+            const isNpz = ev.eval_source === "checkpoint_npz" || ev.screen_mode === "npz_test_split";
+            const modeTag = isNpz
+              ? "Checkpoint .npz Split"
+              : (ev.screen_mode === "multi_pass" || Number(ev.num_passes) > 1)
+              ? `${ev.num_passes}x Multi-Pass (${Math.round(Number(ev.cohort_fraction ?? 1) * 100)}%, ${ev.ranking_mode || "q50"})`
+              : `1-Pass (${Math.round(Number(ev.cohort_fraction ?? 1) * 100)}%, ${ev.ranking_mode || "q50"})`;
+            const winStr = ev.window_start && ev.window_end ? `${ev.window_start}→${ev.window_end}` : "63d";
+            const shVal = ev.metrics?.sharpe;
+            const shStr = shVal !== undefined && shVal !== null ? ` • Sharpe ${Number(shVal).toFixed(2)}` : "";
+            const cmpTag = ev.metrics?.mode_comparison || ev.equity_curves?.single_screen_blend ? " [1P vs MP]" : "";
+            const evLk = Number(ev.long_k ?? ev.metrics?.long_k ?? 5);
+            const evSk = Number(ev.short_k ?? ev.metrics?.short_k ?? 0);
+            const bookTag = evSk > 0 ? ` [${evLk}L/${evSk}S]` : evLk === 10 ? " [10L]" : "";
+            const idPrefix = ev.id ? `#${ev.id} ` : "";
+            return `<option value="${i}" ${i === evalIndex ? "selected" : ""}>${escapeHtml(`${idPrefix}${modeTag}${bookTag}${cmpTag} • ${winStr}${shStr}`)}</option>`;
+          })
+          .join("")}
+      </select>`
+    : '<span class="text-muted" style="font-size:11.5px;">No stored backtest runs yet</span>';
+
+  const pillHorizons = curveHorizons.length ? curveHorizons : (activeHKeys.length ? activeHKeys : ["1d", "2d", "5d"]);
+  const horizonPillsHtml = pillHorizons
+    .map(
+      (hk) =>
+        `<button type="button" class="btn btn-xs ${hk === selectedH ? "active" : ""}" data-action="set-detail-horizon" data-horizon="${escapeHtml(hk)}">${escapeHtml(hk)}</button>`
+    )
+    .join("");
+
+  // Mode comparison banner if Compare 1-Pass vs Multi-Pass was run
+  const modeCmp = evalMet.mode_comparison || (rootCurves?.single_screen_blend && rootCurves?.multi_pass_blend
+    ? {
+        single_screen: rootCurves.single_screen_blend,
+        multi_pass: rootCurves.multi_pass_blend,
+        delta_alpha: Number(rootCurves.multi_pass_blend.alpha || 0) - Number(rootCurves.single_screen_blend.alpha || 0),
+        delta_sharpe: Number(rootCurves.multi_pass_blend.sharpe || 0) - Number(rootCurves.single_screen_blend.sharpe || 0),
+      }
+    : null);
+  const comparisonBannerHtml = modeCmp
+    ? `<div class="mode-comparison-banner font-mono">
+        <div>
+          <strong style="color:#38bdf8;">1-Pass:</strong> Ret ${fmtSimplePctBadge(modeCmp.single_screen?.actual_return)} • α ${fmtSimplePctBadge(modeCmp.single_screen?.alpha)} • Sharpe ${Number(modeCmp.single_screen?.sharpe ?? 0).toFixed(2)}
+          &nbsp;&rarr;&nbsp;
+          <strong style="color:#10b981;">${escapeHtml(modeCmp.multi_pass?.label || "Multi-Pass")}:</strong> Ret ${fmtSimplePctBadge(modeCmp.multi_pass?.actual_return)} • α ${fmtSimplePctBadge(modeCmp.multi_pass?.alpha)} • Sharpe ${Number(modeCmp.multi_pass?.sharpe ?? 0).toFixed(2)}
+        </div>
+        <div>
+          <span class="badge ${Number(modeCmp.delta_alpha || 0) >= 0 ? "badge-bullish" : "badge-bearish"}">
+            Δα: ${Number(modeCmp.delta_alpha || 0) >= 0 ? "+" : ""}${(Number(modeCmp.delta_alpha || 0) * 100).toFixed(2)}%
+          </span>
+          <span class="badge ${Number(modeCmp.delta_sharpe || 0) >= 0 ? "badge-bullish" : "badge-bearish"}" style="margin-left:4px;">
+            ΔSharpe: ${Number(modeCmp.delta_sharpe || 0) >= 0 ? "+" : ""}${Number(modeCmp.delta_sharpe || 0).toFixed(2)}
+          </span>
+        </div>
+      </div>`
+    : "";
+
+  // Extract CAPM KPIs for currently selected horizon & Top-K tranche
+  const ts = trancheStats || {};
+  const capmAlpha = ts.alpha ?? evalMet.alpha ?? null;
+  const capmAlphaAnn = ts.alpha_annualized ?? evalMet.alpha_annualized ?? null;
+  const alphaTStat = ts.alpha_t_stat ?? evalMet.alpha_t_stat ?? null;
+  const betaVal = ts.beta ?? evalMet.beta ?? null;
+  const betaActive = ts.beta_active ?? evalMet.beta_active ?? null;
+  const rSq = ts.r_squared ?? evalMet.r_squared ?? null;
+  const sharpeVal = ts.sharpe ?? evalMet.sharpe ?? null;
+  const spySharpe = ts.benchmark_sharpe ?? evalMet.benchmark_sharpe ?? null;
+  const rfRate = ts.risk_free_rate ?? activeEval?.risk_free_rate ?? evalMet.risk_free_rate ?? 0.04;
+  const infoRatio = ts.information_ratio ?? evalMet.information_ratio ?? null;
+  const sortinoVal = ts.sortino ?? evalMet.sortino ?? null;
+  const calmarVal = ts.calmar ?? evalMet.calmar ?? null;
+  const maxDdVal = ts.max_drawdown ?? evalMet.max_drawdown ?? null;
+  const upCap = ts.up_capture ?? evalMet.up_capture ?? null;
+  const downCap = ts.down_capture ?? evalMet.down_capture ?? null;
+  const actRetVal = ts.actual_return ?? evalMet.actual_return ?? null;
+  const spyRetVal = ts.benchmark_return ?? evalMet.benchmark_return ?? null;
+  const winRateVal = ts.win_rate ?? evalMet.win_rate ?? null;
+  const actDaysVal = ts.active_days ?? "--";
+  const totDaysVal = ts.total_days ?? activeEval?.trading_days ?? 63;
+
+  const evLongK = Number(ts.long_k ?? activeEval?.long_k ?? evalMet.long_k ?? 5);
+  const evShortK = Number(ts.short_k ?? activeEval?.short_k ?? evalMet.short_k ?? 0);
+  const evBorrowPct = Number(ts.short_borrow_rate ?? activeEval?.short_borrow_rate ?? evalMet.short_borrow_rate ?? 0.005) * 100;
+  const longLegRet = ts.long_leg_return ?? evalMet.long_leg_return ?? null;
+  const shortLegRet = ts.short_leg_return ?? evalMet.short_leg_return ?? null;
+  const longWinVal = ts.long_win_rate ?? evalMet.long_win_rate ?? null;
+  const shortWinVal = ts.short_win_rate ?? evalMet.short_win_rate ?? null;
+  const lsAttributionHtml =
+    evShortK > 0
+      ? `<div class="ls-attribution-banner font-mono">
+          <div>
+            <strong>${evLongK > 0 ? `Long/Short Book (${evLongK}L / ${evShortK}S)` : `Short-Only Book (0L / ${evShortK}S)`}</strong>
+            <span class="text-muted" style="margin-left:6px;">Borrow: ${evBorrowPct.toFixed(1)}%/yr</span>
+          </div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            ${evLongK > 0 ? `<span>Long Leg: ${fmtSimplePctBadge(longLegRet)} (Win ${longWinVal !== null ? (Number(longWinVal) * 100).toFixed(0) + "%" : "--"})</span>` : ""}
+            <span>Short Leg (Net): ${fmtSimplePctBadge(shortLegRet)} (Win ${shortWinVal !== null ? (Number(shortWinVal) * 100).toFixed(0) + "%" : "--"})</span>
+          </div>
+        </div>`
+      : "";
+
+  const annAlphaStr =
+    capmAlphaAnn !== null && capmAlphaAnn !== undefined
+      ? `Ann: ${Number(capmAlphaAnn) >= 0 ? "+" : ""}${(Number(capmAlphaAnn) * 100).toFixed(1)}%/yr`
+      : "Ann: --";
+  const tStatStr = alphaTStat !== null && alphaTStat !== undefined ? `t = ${Number(alphaTStat).toFixed(2)}` : "";
+
+  const capmKpiHtml = `
+    ${lsAttributionHtml}
+    <div class="capm-kpi-grid" style="margin-top: 12px;">
+      <div class="backtest-kpi-card">
+        <div class="bk-label">CAPM Alpha (α vs SPY) <button type="button" class="info-tip-badge" data-tooltip-key="capm_alpha">ⓘ</button></div>
+        <div class="bk-val font-mono">${capmAlpha !== null && capmAlpha !== undefined ? fmtSimplePctBadge(capmAlpha) : "--"}</div>
+        <div class="bk-sub font-mono">${annAlphaStr}${tStatStr ? ` • ${tStatStr}` : ""}</div>
+      </div>
+      <div class="backtest-kpi-card">
+        <div class="bk-label">Market Beta (β vs SPY) <button type="button" class="info-tip-badge" data-tooltip-key="market_beta">ⓘ</button></div>
+        <div class="bk-val font-mono">${betaVal !== null && betaVal !== undefined ? Number(betaVal).toFixed(2) : "--"}</div>
+        <div class="bk-sub font-mono">Active β: ${betaActive !== null && betaActive !== undefined ? Number(betaActive).toFixed(2) : "--"} • R²: ${rSq !== null && rSq !== undefined ? (Number(rSq) * 100).toFixed(0) + "%" : "--"}</div>
+      </div>
+      <div class="backtest-kpi-card">
+        <div class="bk-label">Sharpe Ratio (T-Bill) <button type="button" class="info-tip-badge" data-tooltip-key="sharpe_tbill">ⓘ</button></div>
+        <div class="bk-val font-mono ${Number(sharpeVal) >= 1.0 ? "text-bull" : ""}">${sharpeVal !== null && sharpeVal !== undefined ? Number(sharpeVal).toFixed(2) : "--"}</div>
+        <div class="bk-sub font-mono">SPY Sharpe: ${spySharpe !== null && spySharpe !== undefined ? Number(spySharpe).toFixed(2) : "--"} • r<sub>f</sub>: ${(Number(rfRate) * 100).toFixed(1)}%</div>
+      </div>
+      <div class="backtest-kpi-card">
+        <div class="bk-label">Information Ratio &amp; Return</div>
+        <div class="bk-val font-mono">${infoRatio !== null && infoRatio !== undefined ? Number(infoRatio).toFixed(2) : "--"} <span style="font-size:12px;font-weight:400;">IR</span></div>
+        <div class="bk-sub font-mono">Port: ${fmtSimplePctBadge(actRetVal)} vs SPY: ${fmtSimplePctBadge(spyRetVal)}</div>
+      </div>
+      <div class="backtest-kpi-card">
+        <div class="bk-label">Sortino &amp; Calmar</div>
+        <div class="bk-val font-mono">${sortinoVal !== null && sortinoVal !== undefined ? Number(sortinoVal).toFixed(2) : "--"} <span class="text-muted" style="font-size:12px;">/</span> ${calmarVal !== null && calmarVal !== undefined ? Number(calmarVal).toFixed(2) : "--"}</div>
+        <div class="bk-sub font-mono">Win: ${winRateVal !== null && winRateVal !== undefined ? (Number(winRateVal) * 100).toFixed(1) + "%" : "--"} (${actDaysVal}/${totDaysVal}d)</div>
+      </div>
+      <div class="backtest-kpi-card">
+        <div class="bk-label">Max Drawdown &amp; Capture</div>
+        <div class="bk-val font-mono text-bear">${maxDdVal !== null && maxDdVal !== undefined ? (-Math.abs(Number(maxDdVal)) * 100).toFixed(2) + "%" : "--"}</div>
+        <div class="bk-sub font-mono">Up/Down Cap: ${upCap !== null && upCap !== undefined ? (Number(upCap) * 100).toFixed(0) + "%" : "--"} / ${downCap !== null && downCap !== undefined ? (Number(downCap) * 100).toFixed(0) + "%" : "--"}</div>
+      </div>
+    </div>
+  `;
+
+  const winLabel = activeEval?.window_start && activeEval?.window_end
+    ? `${activeEval.window_start} → ${activeEval.window_end} (${activeEval.trading_days || totDaysVal}d)`
+    : `${hp.test_start || "2026-07-01"} → ${hp.test_end || "2026-10-02"}`;
+
+  const perfCardHtml = `
+    <div class="model-perf-card">
+      <div class="model-perf-toolbar">
+        <div class="model-perf-toolbar-left">
+          <strong style="font-size:13.5px;">📊 Stored Performance &amp; Drawdown Graph</strong>
+          ${formatTestModeBadge(activeEval)}
+          <span class="text-muted font-mono" style="font-size:11px;">${escapeHtml(winLabel)}</span>
+          ${evalSelectorHtml}
+        </div>
+        <div class="model-perf-toolbar-right">
+          <div class="btn-group toggle-group" role="group" aria-label="Chart Horizon">${horizonPillsHtml}</div>
+          <div class="btn-group toggle-group" role="group" aria-label="Portfolio Tranche Size">
+            <button type="button" class="btn btn-xs ${topKKey === "top5" ? "active" : ""}" data-action="set-detail-topk" data-topk="top5">Top-5</button>
+            <button type="button" class="btn btn-xs ${topKKey === "top10" ? "active" : ""}" data-action="set-detail-topk" data-topk="top10">Top-10</button>
+          </div>
+          <button type="button" class="btn btn-xs ${AppState.detailChartShowDrawdown !== false ? "active" : ""}" data-action="toggle-detail-drawdown" title="Toggle Underwater Drawdown Sub-Pane">Drawdown</button>
+          <button type="button" class="btn btn-xs btn-primary" data-action="run-detail-backtest" data-run-id="${safeRunId}" title="Run 63d backtest with current Test Mode settings and store graph">▶ Test This Model</button>
+        </div>
+      </div>
+      ${comparisonBannerHtml}
+      <div class="canvas-container" style="position:relative;">
+        <canvas class="model-detail-equity-canvas" data-pane="${escapeHtml(paneId)}" height="345"></canvas>
+      </div>
+      ${capmKpiHtml}
+    </div>
+  `;
+
+  if (!activeHKeys.length && !npzMeta && !rawCurves) {
+    return `${perfCardHtml}<div class="text-muted" style="padding:8px 0;">No per-horizon out-of-sample backtest table recorded yet for this checkpoint.</div>`;
   }
 
-  const topK = bt?.top_k ?? 5;
-  const testStart = hp.test_start || "2026-07-01";
-  const testEnd = hp.test_end || "2026-10-02";
+  const topKLabel = topKKey === "top10" ? 10 : (bt?.top_k ?? 5);
 
-  // Find best actual return horizon for KPI highlight
   let bestH = null;
   let bestAct = -Infinity;
   activeHKeys.forEach((k) => {
@@ -927,58 +1383,23 @@ function buildBacktestSectionHtml(data, sum, metrics) {
     }
   });
 
-  const h1Data = btHorizons["1d"] || btHorizons["1h"] || perHorizon["1d"] || perHorizon["1h"] || {};
-  const h2Data = btHorizons["2d"] || btHorizons["2h"] || perHorizon["2d"] || perHorizon["2h"] || {};
-  const totDays = h1Data.total_days ?? h1Data.backtest_total_days ?? h2Data.total_days ?? h2Data.backtest_total_days ?? 63;
-
-  const npzCardHtml = npzMeta
-    ? `<div class="backtest-kpi-card">
-         <div class="bk-label">Test Predictions Archive (.npz)</div>
-         <div class="bk-val font-mono">${Number(npzMeta.num_samples || npzMeta.preds_shape?.[0] || 8064).toLocaleString()} samples</div>
-         <div class="bk-sub font-mono">Shape: ${JSON.stringify(npzMeta.preds_shape || [8064, 4, 7])} • Milestones: ${(npzMeta.milestones || []).join(",")}d</div>
-       </div>`
-    : `<div class="backtest-kpi-card">
-         <div class="bk-label">Test Evaluation Window</div>
-         <div class="bk-val font-mono">${escapeHtml(testStart)} → ${escapeHtml(testEnd)}</div>
-         <div class="bk-sub">${totDays} Out-of-Sample Trading Days</div>
-       </div>`;
-
-  const kpiStripHtml = `
-    <div class="backtest-kpi-grid">
-      <div class="backtest-kpi-card">
-        <div class="bk-label">Portfolio Strategy</div>
-        <div class="bk-val">Top-${topK} Long-Only Positive</div>
-        <div class="bk-sub">Staggered 1/M Daily Tranche • Compounded</div>
-      </div>
-      <div class="backtest-kpi-card">
-        <div class="bk-label">1-Day Tranche Return (100%/d)</div>
-        <div class="bk-val font-mono">${fmtSimplePctBadge(h1Data.actual_return ?? h1Data.backtest_actual_return)}</div>
-        <div class="bk-sub font-mono">Alpha: ${fmtSimplePctBadge(h1Data.excess_return ?? h1Data.backtest_excess_return)} • Win: ${h1Data.win_rate !== undefined || h1Data.backtest_win_rate !== undefined ? ((Number(h1Data.win_rate ?? h1Data.backtest_win_rate) * 100).toFixed(1) + "%") : "--"}</div>
-      </div>
-      <div class="backtest-kpi-card">
-        <div class="bk-label">2-Day Tranche Return (50%/d)</div>
-        <div class="bk-val font-mono">${fmtSimplePctBadge(h2Data.actual_return ?? h2Data.backtest_actual_return)}</div>
-        <div class="bk-sub font-mono">Alpha: ${fmtSimplePctBadge(h2Data.excess_return ?? h2Data.backtest_excess_return)} • Win: ${h2Data.win_rate !== undefined || h2Data.backtest_win_rate !== undefined ? ((Number(h2Data.win_rate ?? h2Data.backtest_win_rate) * 100).toFixed(1) + "%") : "--"}</div>
-      </div>
-      ${npzCardHtml}
-    </div>
-  `;
-
   const rowsHtml = activeHKeys
     .map((hKey) => {
-      const b = btHorizons[hKey] || {};
+      const cTr = rootCurves?.per_horizon?.[hKey]?.[topKKey] || {};
+      const b = { ...(btHorizons[hKey] || {}), ...cTr };
       const p = perHorizon[hKey] || {};
       const mDays = parseHorizonStep(hKey) || 1;
       const alloc = b.daily_allocation_fraction ?? 1.0 / mDays;
-      const actDays = b.active_days ?? p.backtest_active_days ?? "--";
-      const totalDays = b.total_days ?? p.backtest_total_days ?? "--";
-      const predRet = b.predicted_return ?? p.backtest_pred_return;
-      const actRet = b.actual_return ?? p.backtest_actual_return;
-      const benchRet = b.benchmark_return ?? p.backtest_bench_return;
-      const excRet = b.excess_return ?? p.backtest_excess_return;
-      const winRate = b.win_rate ?? p.backtest_win_rate;
-      const meanPredTrade = b.mean_predicted_trade_return;
-      const meanActTrade = b.mean_actual_trade_return;
+      const actDays = b.active_days ?? p.active_days ?? p.backtest_active_days ?? "--";
+      const totalDays = b.total_days ?? p.total_days ?? p.backtest_total_days ?? "--";
+      const actRet = b.actual_return ?? p.actual_return ?? p.backtest_actual_return;
+      const benchRet = b.benchmark_return ?? p.benchmark_return ?? p.backtest_bench_return;
+      const alphaP = b.alpha ?? p.alpha ?? b.excess_return ?? p.backtest_excess_return;
+      const alphaA = b.alpha_annualized ?? p.alpha_annualized ?? null;
+      const betaH = b.beta ?? p.beta ?? null;
+      const sharpeH = b.sharpe ?? p.sharpe ?? null;
+      const mddH = b.max_drawdown ?? p.max_drawdown ?? null;
+      const winRate = b.win_rate ?? p.win_rate ?? p.backtest_win_rate;
       const isBestRow = hKey === bestH;
 
       return `
@@ -986,12 +1407,13 @@ function buildBacktestSectionHtml(data, sum, metrics) {
           <td class="col-nowrap"><strong>${escapeHtml(hKey)} Horizon</strong> ${isBestRow ? '<span class="badge badge-champion">Best Return</span>' : ""}</td>
           <td class="col-nowrap font-mono">${(Number(alloc) * 100).toFixed(1)}% (1/${mDays})</td>
           <td class="col-nowrap font-mono">${actDays} / ${totalDays}d</td>
-          <td class="col-nowrap font-mono">${fmtSimplePctBadge(predRet)}</td>
           <td class="col-nowrap font-mono"><strong>${fmtSimplePctBadge(actRet)}</strong></td>
           <td class="col-nowrap font-mono">${fmtSimplePctBadge(benchRet)}</td>
-          <td class="col-nowrap font-mono"><strong>${fmtSimplePctBadge(excRet)}</strong></td>
+          <td class="col-nowrap font-mono">${fmtCapmAlphaCell(alphaP, alphaA)}</td>
+          <td class="col-nowrap font-mono">${betaH !== null && betaH !== undefined ? Number(betaH).toFixed(2) : "--"}</td>
+          <td class="col-nowrap font-mono">${sharpeH !== null && sharpeH !== undefined ? Number(sharpeH).toFixed(2) : "--"}</td>
+          <td class="col-nowrap font-mono text-bear">${mddH !== null && mddH !== undefined ? (-Math.abs(Number(mddH)) * 100).toFixed(1) + "%" : "--"}</td>
           <td class="col-nowrap font-mono">${winRate !== null && winRate !== undefined ? (Number(winRate) * 100).toFixed(1) + "%" : "--"}</td>
-          <td class="col-nowrap font-mono text-muted">${meanPredTrade !== undefined && meanPredTrade !== null ? fmtSimplePctBadge(meanPredTrade) : "--"} / ${meanActTrade !== undefined && meanActTrade !== null ? fmtSimplePctBadge(meanActTrade) : "--"}</td>
         </tr>
       `;
     })
@@ -999,8 +1421,8 @@ function buildBacktestSectionHtml(data, sum, metrics) {
 
   return `
     <div>
-      <h3 class="sub-heading">📈 Staggered-Tranche Top-${topK} Positive Backtest (Compounded 1/M Daily Allocation)</h3>
-      ${kpiStripHtml}
+      ${perfCardHtml}
+      <h3 class="sub-heading">📈 Multi-Horizon Staggered-Tranche Top-${topKLabel} Factor Attribution (Compounded 1/M Allocation)</h3>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
@@ -1008,12 +1430,13 @@ function buildBacktestSectionHtml(data, sum, metrics) {
               <th>Milestone Horizon</th>
               <th>Daily Tranche Alloc</th>
               <th>Active / Total Days</th>
-              <th>Compounded Pred Return</th>
-              <th>Compounded Actual Return</th>
-              <th>Benchmark Return</th>
-              <th>Net Excess Return (Alpha)</th>
-              <th>Daily Tranche Win Rate</th>
-              <th>Mean Trade (Pred / Actual)</th>
+              <th>Portfolio Return</th>
+              <th>SPY Benchmark</th>
+              <th>CAPM Alpha (Period / Ann.)</th>
+              <th>Beta (β)</th>
+              <th>Sharpe</th>
+              <th>Max Drawdown</th>
+              <th>Daily Win Rate</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -1116,11 +1539,11 @@ export function renderRunSubtabs(data) {
   }
 
   // Render Backtest & Out-of-Sample Simulation in both Subtab 1 summary section and Subtab 2 full pane
-  const btHtml = buildBacktestSectionHtml(data, sum, metrics);
   const btSummarySection = document.getElementById("runBacktestSummarySection");
-  if (btSummarySection) btSummarySection.innerHTML = btHtml;
+  if (btSummarySection) btSummarySection.innerHTML = buildBacktestSectionHtml(data, sum, metrics, "summary");
   const btFullPane = document.getElementById("runBacktestFullPane");
-  if (btFullPane) btFullPane.innerHTML = btHtml;
+  if (btFullPane) btFullPane.innerHTML = buildBacktestSectionHtml(data, sum, metrics, "full");
+  renderDetailEquityCanvases(data);
 
   // 3. Probability Cone Calibration (Aggregate + Per-Horizon)
   const calibStrip = document.getElementById("runCalibrationSummaryStrip");

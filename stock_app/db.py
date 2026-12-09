@@ -137,11 +137,18 @@ class StockAppDatabase:
                     is_strictly_oos INTEGER NOT NULL DEFAULT 1,
                     metrics_json TEXT NOT NULL,
                     equity_curves_json TEXT NOT NULL,
-                    members_snapshot_json TEXT
+                    members_snapshot_json TEXT,
+                    screen_mode TEXT NOT NULL DEFAULT 'single',
+                    num_passes INTEGER NOT NULL DEFAULT 1,
+                    cohort_fraction REAL NOT NULL DEFAULT 1.0,
+                    ranking_mode TEXT NOT NULL DEFAULT 'q50',
+                    risk_free_rate REAL NOT NULL DEFAULT 0.04,
+                    eval_source TEXT NOT NULL DEFAULT 'rolling_backtest',
+                    position_mode TEXT NOT NULL DEFAULT 'long_only',
+                    long_k INTEGER NOT NULL DEFAULT 5,
+                    short_k INTEGER NOT NULL DEFAULT 0,
+                    short_borrow_rate REAL NOT NULL DEFAULT 0.005
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_model_evals_config
-                    ON model_evaluations(config_id, created_at DESC, id DESC);
 
                 CREATE TABLE IF NOT EXISTS shortlist (
                     ticker TEXT PRIMARY KEY,
@@ -188,6 +195,36 @@ class StockAppDatabase:
                 conn.execute("ALTER TABLE screening_runs ADD COLUMN anchor_timestamp TEXT;")
             if "ensemble_json" not in screen_cols:
                 conn.execute("ALTER TABLE screening_runs ADD COLUMN ensemble_json TEXT;")
+
+            # Idempotent v5 schema migrations for model_evaluations
+            eval_cols = [c[1] for c in conn.execute("PRAGMA table_info(model_evaluations)").fetchall()]
+            if "created_at" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN created_at TEXT NOT NULL DEFAULT '';")
+                if "evaluated_at" in eval_cols:
+                    conn.execute("UPDATE model_evaluations SET created_at = evaluated_at WHERE created_at = '';")
+            if "screen_mode" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN screen_mode TEXT NOT NULL DEFAULT 'single';")
+            if "num_passes" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN num_passes INTEGER NOT NULL DEFAULT 1;")
+            if "cohort_fraction" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN cohort_fraction REAL NOT NULL DEFAULT 1.0;")
+            if "ranking_mode" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN ranking_mode TEXT NOT NULL DEFAULT 'q50';")
+            if "risk_free_rate" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN risk_free_rate REAL NOT NULL DEFAULT 0.04;")
+            if "eval_source" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN eval_source TEXT NOT NULL DEFAULT 'rolling_backtest';")
+            if "position_mode" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN position_mode TEXT NOT NULL DEFAULT 'long_only';")
+            if "long_k" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN long_k INTEGER NOT NULL DEFAULT 5;")
+            if "short_k" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN short_k INTEGER NOT NULL DEFAULT 0;")
+            if "short_borrow_rate" not in eval_cols:
+                conn.execute("ALTER TABLE model_evaluations ADD COLUMN short_borrow_rate REAL NOT NULL DEFAULT 0.005;")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_model_evals_config ON model_evaluations(config_id, created_at DESC, id DESC);"
+            )
 
             # Unconditionally backfill any NULL columns to defaults
             conn.execute("UPDATE predictions SET run_id = 'default' WHERE run_id IS NULL;")
@@ -916,6 +953,16 @@ class StockAppDatabase:
             "queries_per_date": int(d.get("queries_per_date", 256)),
             "top_k": int(d.get("top_k", 5)),
             "is_strictly_oos": bool(d.get("is_strictly_oos", 1)),
+            "screen_mode": d.get("screen_mode") or ("multi_pass" if int(d.get("num_passes") or 1) > 1 else "single"),
+            "num_passes": int(d.get("num_passes") or 1),
+            "cohort_fraction": float(d["cohort_fraction"]) if d.get("cohort_fraction") is not None else 1.0,
+            "ranking_mode": d.get("ranking_mode") or "q50",
+            "risk_free_rate": float(d["risk_free_rate"]) if d.get("risk_free_rate") is not None else 0.04,
+            "eval_source": d.get("eval_source") or "rolling_backtest",
+            "position_mode": d.get("position_mode") or "long_only",
+            "long_k": int(d["long_k"]) if d.get("long_k") is not None else int(d.get("top_k", 5)),
+            "short_k": int(d["short_k"]) if d.get("short_k") is not None else 0,
+            "short_borrow_rate": float(d["short_borrow_rate"]) if d.get("short_borrow_rate") is not None else 0.005,
             "metrics": json.loads(d["metrics_json"]) if d.get("metrics_json") else {},
             "equity_curves": json.loads(d["equity_curves_json"]) if d.get("equity_curves_json") else {},
             "members_snapshot": members_snap,
@@ -1061,11 +1108,26 @@ class StockAppDatabase:
         metrics: Dict[str, Any],
         equity_curves: Dict[str, Any],
         members_snapshot: Optional[List[Dict[str, Any]]] = None,
+        screen_mode: str = "single",
+        num_passes: int = 1,
+        cohort_fraction: float = 1.0,
+        ranking_mode: str = "q50",
+        risk_free_rate: float = 0.04,
+        eval_source: str = "rolling_backtest",
+        position_mode: str = "long_only",
+        long_k: Optional[int] = None,
+        short_k: int = 0,
+        short_borrow_rate: float = 0.005,
     ) -> Dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         members_snap_json = (
             safe_json_dumps(members_snapshot) if members_snapshot is not None else None
         )
+        eff_passes = max(1, int(num_passes))
+        eff_mode = str(screen_mode or ("multi_pass" if eff_passes > 1 else "single")).strip()
+        eff_long_k = int(top_k) if long_k is None else max(0, int(long_k))
+        eff_short_k = max(0, int(short_k or 0))
+        eff_pos_mode = str(position_mode or ("long_short" if (eff_long_k > 0 and eff_short_k > 0) else ("short_only" if eff_short_k > 0 else "long_only"))).strip()
 
         with self._lock, self._connect() as conn:
             cur = conn.execute(
@@ -1073,8 +1135,11 @@ class StockAppDatabase:
                 INSERT INTO model_evaluations (
                     config_id, kind, created_at, window_start, window_end,
                     trading_days, queries_per_date, top_k, is_strictly_oos,
-                    metrics_json, equity_curves_json, members_snapshot_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metrics_json, equity_curves_json, members_snapshot_json,
+                    screen_mode, num_passes, cohort_fraction, ranking_mode,
+                    risk_free_rate, eval_source, position_mode, long_k,
+                    short_k, short_borrow_rate
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     config_id,
@@ -1089,6 +1154,16 @@ class StockAppDatabase:
                     safe_json_dumps(metrics),
                     safe_json_dumps(equity_curves),
                     members_snap_json,
+                    eff_mode,
+                    eff_passes,
+                    float(cohort_fraction),
+                    str(ranking_mode or "q50"),
+                    float(risk_free_rate),
+                    str(eval_source or "rolling_backtest"),
+                    eff_pos_mode,
+                    eff_long_k,
+                    eff_short_k,
+                    float(short_borrow_rate if short_borrow_rate is not None else 0.005),
                 ),
             )
             eval_id = cur.lastrowid

@@ -329,7 +329,29 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 )
 
             if path.startswith("/api/models/"):
-                run_id = unquote(path[len("/api/models/") :]).strip()
+                sub_path = unquote(path[len("/api/models/") :]).strip()
+                if sub_path.endswith("/evaluations"):
+                    eval_run_id = sub_path[: -len("/evaluations")].strip("/")
+                    limit = int(qs.get("limit", ["25"])[0])
+                    if hasattr(self.bridge, "get_model_evaluations"):
+                        eval_res = self.bridge.get_model_evaluations(eval_run_id, limit=limit)
+                    else:
+                        d_tmp = self.bridge.get_model_detail(eval_run_id)
+                        eval_res = (
+                            {
+                                "ok": True,
+                                "run_id": eval_run_id,
+                                "evaluations": list(d_tmp.get("evaluations_history") or [])[:limit],
+                                "count": len(d_tmp.get("evaluations_history") or []),
+                            }
+                            if d_tmp.get("ok", True)
+                            else d_tmp
+                        )
+                    if not eval_res.get("ok", True):
+                        return self._send_json(eval_res, status=HTTPStatus.NOT_FOUND)
+                    return self._send_json(eval_res)
+
+                run_id = sub_path
                 detail = self.bridge.get_model_detail(run_id)
                 if not detail.get("ok", True):
                     return self._send_json(detail, status=HTTPStatus.NOT_FOUND)
@@ -441,7 +463,49 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 top_k = int(body.get("top_k", 5))
                 save_config = body.get("save_config")
                 force_recompute = bool(body.get("force_recompute", False))
+                screen_mode = str(body.get("screen_mode", "single")).strip()
+                num_passes = int(body.get("num_passes", 1))
+                cohort_fraction = float(body.get("cohort_fraction", 1.0))
+                ranking_mode = str(body.get("ranking_mode", "q50")).strip()
+                risk_free_rate = float(body.get("risk_free_rate", 0.04))
+                compare_single_vs_multipass = bool(body.get("compare_single_vs_multipass", False))
+                long_k = int(body["long_k"]) if body.get("long_k") is not None else None
+                short_k = int(body.get("short_k", 0) or 0)
+                short_borrow_rate = float(body.get("short_borrow_rate", 0.005))
+                compare_long_short = bool(body.get("compare_long_short", False))
                 async_job = bool(body.get("async_job", False))
+
+                def _invoke_preview(j_ctx: Any = None) -> Dict[str, Any]:
+                    base_kw: Dict[str, Any] = {
+                        "member_run_ids": member_run_ids,
+                        "optimizer_mode": optimizer_mode,
+                        "manual_weights": manual_weights,
+                        "trading_days": trading_days,
+                        "queries_per_date": queries_per_date,
+                        "full_universe": full_universe,
+                        "top_k": top_k,
+                        "save_config": save_config,
+                        "force_recompute": force_recompute,
+                    }
+                    if j_ctx is not None:
+                        base_kw["job_ctx"] = j_ctx
+                    ext_kw = {
+                        **base_kw,
+                        "screen_mode": screen_mode,
+                        "num_passes": num_passes,
+                        "cohort_fraction": cohort_fraction,
+                        "ranking_mode": ranking_mode,
+                        "risk_free_rate": risk_free_rate,
+                        "compare_single_vs_multipass": compare_single_vs_multipass,
+                        "long_k": long_k,
+                        "short_k": short_k,
+                        "short_borrow_rate": short_borrow_rate,
+                        "compare_long_short": compare_long_short,
+                    }
+                    try:
+                        return self.bridge.preview_ensemble(**ext_kw)
+                    except TypeError:
+                        return self.bridge.preview_ensemble(**base_kw)
 
                 if async_job:
                     if not hasattr(self.bridge, "jobs") or not hasattr(
@@ -454,32 +518,11 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     job = self.bridge.jobs.submit_job(
                         job_type="ensemble_preview",
                         title=f"Preview ensemble ({len(member_run_ids)} models)",
-                        fn=lambda job_ctx: self.bridge.preview_ensemble(
-                            member_run_ids=member_run_ids,
-                            optimizer_mode=optimizer_mode,
-                            manual_weights=manual_weights,
-                            trading_days=trading_days,
-                            queries_per_date=queries_per_date,
-                            full_universe=full_universe,
-                            top_k=top_k,
-                            save_config=save_config,
-                            force_recompute=force_recompute,
-                            job_ctx=job_ctx,
-                        ),
+                        fn=_invoke_preview,
                     )
                     return self._send_json({"ok": True, "job": job})
                 else:
-                    res = self.bridge.preview_ensemble(
-                        member_run_ids=member_run_ids,
-                        optimizer_mode=optimizer_mode,
-                        manual_weights=manual_weights,
-                        trading_days=trading_days,
-                        queries_per_date=queries_per_date,
-                        full_universe=full_universe,
-                        top_k=top_k,
-                        save_config=save_config,
-                        force_recompute=force_recompute,
-                    )
+                    res = _invoke_preview(None)
                     return self._send_json({"ok": True, "result": res})
 
             if path == "/api/ensembles":
@@ -567,14 +610,27 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             "test_calib_mae": ens_m.get("calibration_mae"),
                             "primary_horizon": prim_h,
                             "actual_return": ens_m.get("actual_return", prim_d.get("actual_return")),
+                            "benchmark_return": ens_m.get("benchmark_return", prim_d.get("benchmark_return")),
                             "excess_return": ens_m.get("excess_return", prim_d.get("excess_return")),
+                            "alpha": ens_m.get("alpha", prim_d.get("alpha")),
+                            "alpha_annualized": ens_m.get("alpha_annualized", prim_d.get("alpha_annualized")),
+                            "alpha_t_stat": ens_m.get("alpha_t_stat", prim_d.get("alpha_t_stat")),
+                            "beta": ens_m.get("beta", prim_d.get("beta")),
+                            "beta_active": ens_m.get("beta_active", prim_d.get("beta_active")),
+                            "r_squared": ens_m.get("r_squared", prim_d.get("r_squared")),
                             "sharpe": ens_m.get("sharpe", prim_d.get("sharpe")),
+                            "benchmark_sharpe": ens_m.get("benchmark_sharpe", prim_d.get("benchmark_sharpe")),
+                            "information_ratio": ens_m.get("information_ratio", prim_d.get("information_ratio")),
+                            "sortino": ens_m.get("sortino", prim_d.get("sortino")),
+                            "calmar": ens_m.get("calmar", prim_d.get("calmar")),
                             "max_drawdown": ens_m.get("max_drawdown", prim_d.get("max_drawdown")),
                             "per_horizon": eval_res.get("per_horizon"),
                             "backtest": {**bt_raw, "horizons": bt_raw.get("top5", {})},
                             "delta_ic": eval_res.get("ic_lift_vs_best_single"),
                             "ic_lift_vs_best_single": eval_res.get("ic_lift_vs_best_single"),
                             "alpha_lift_vs_best_single": eval_res.get("alpha_lift_vs_best_single"),
+                            "capm_alpha_lift_vs_best_single": eval_res.get("capm_alpha_lift_vs_best_single"),
+                            "mode_comparison": eval_res.get("mode_comparison"),
                             "oos_metrics": eval_res.get("oos_metrics"),
                             "weights": eval_res.get("weights"),
                         }
@@ -590,6 +646,16 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             metrics=metrics_payload,
                             equity_curves=eval_res.get("equity_curves") or {},
                             members_snapshot=eval_res.get("constituents") or members,
+                            screen_mode=str(eval_res.get("screen_mode", "single")),
+                            num_passes=int(eval_res.get("num_passes", 1)),
+                            cohort_fraction=float(eval_res.get("cohort_fraction", 1.0)),
+                            ranking_mode=str(eval_res.get("ranking_mode", "q50")),
+                            risk_free_rate=float(eval_res.get("risk_free_rate", 0.04)),
+                            eval_source=str(eval_res.get("eval_source", "rolling_backtest")),
+                            position_mode=str(eval_res.get("position_mode", "long_only")),
+                            long_k=int(eval_res.get("long_k", 5)),
+                            short_k=int(eval_res.get("short_k", 0)),
+                            short_borrow_rate=float(eval_res.get("short_borrow_rate", 0.005)),
                         )
                     except Exception as eval_exc:
                         logger.warning("Failed persisting preview evaluation on ensemble save: %s", eval_exc)
@@ -611,8 +677,48 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 full_universe = bool(body.get("full_universe", False))
                 top_k = int(body.get("top_k", 5))
                 force_recompute = bool(body.get("force_recompute", False))
+                screen_mode = str(body.get("screen_mode", "single")).strip()
+                num_passes = int(body.get("num_passes", 1))
+                cohort_fraction = float(body.get("cohort_fraction", 1.0))
+                ranking_mode = str(body.get("ranking_mode", "q50")).strip()
+                risk_free_rate = float(body.get("risk_free_rate", 0.04))
+                compare_single_vs_multipass = bool(body.get("compare_single_vs_multipass", False))
+                long_k = int(body["long_k"]) if body.get("long_k") is not None else None
+                short_k = int(body.get("short_k", 0) or 0)
+                short_borrow_rate = float(body.get("short_borrow_rate", 0.005))
+                compare_long_short = bool(body.get("compare_long_short", False))
                 async_job = bool(body.get("async_job", False))
 
+                def _invoke_eval(j_ctx: Any = None) -> Dict[str, Any]:
+                    base_kw: Dict[str, Any] = {
+                        "run_ids": run_ids,
+                        "trading_days": trading_days,
+                        "queries_per_date": queries_per_date,
+                        "full_universe": full_universe,
+                        "top_k": top_k,
+                        "force_recompute": force_recompute,
+                    }
+                    if j_ctx is not None:
+                        base_kw["job_ctx"] = j_ctx
+                    ext_kw = {
+                        **base_kw,
+                        "screen_mode": screen_mode,
+                        "num_passes": num_passes,
+                        "cohort_fraction": cohort_fraction,
+                        "ranking_mode": ranking_mode,
+                        "risk_free_rate": risk_free_rate,
+                        "compare_single_vs_multipass": compare_single_vs_multipass,
+                        "long_k": long_k,
+                        "short_k": short_k,
+                        "short_borrow_rate": short_borrow_rate,
+                        "compare_long_short": compare_long_short,
+                    }
+                    try:
+                        return self.bridge.evaluate_models(**ext_kw)
+                    except TypeError:
+                        return self.bridge.evaluate_models(**base_kw)
+
+                mode_badge = f"{num_passes}x multi-pass" if (screen_mode == "multi_pass" or num_passes > 1) else "1-pass"
                 if async_job:
                     if not hasattr(self.bridge, "jobs") or not hasattr(
                         self.bridge.jobs, "submit_job"
@@ -623,27 +729,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         )
                     job = self.bridge.jobs.submit_job(
                         job_type="model_backtest",
-                        title=f"Backtest {len(run_ids)} models (63d)",
-                        fn=lambda job_ctx: self.bridge.evaluate_models(
-                            run_ids=run_ids,
-                            trading_days=trading_days,
-                            queries_per_date=queries_per_date,
-                            full_universe=full_universe,
-                            top_k=top_k,
-                            force_recompute=force_recompute,
-                            job_ctx=job_ctx,
-                        ),
+                        title=f"Backtest {len(run_ids)} model(s) ({trading_days}d, {mode_badge})",
+                        fn=_invoke_eval,
                     )
                     return self._send_json({"ok": True, "job": job})
                 else:
-                    res = self.bridge.evaluate_models(
-                        run_ids=run_ids,
-                        trading_days=trading_days,
-                        queries_per_date=queries_per_date,
-                        full_universe=full_universe,
-                        top_k=top_k,
-                        force_recompute=force_recompute,
-                    )
+                    res = _invoke_eval(None)
                     return self._send_json({"ok": True, "result": res})
 
             if path == "/api/backtest/retest-all":
@@ -652,14 +743,52 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 full_universe = bool(body.get("full_universe", False))
                 top_k = int(body.get("top_k", 5))
                 force_recompute = bool(body.get("force_recompute", True))
+                screen_mode = str(body.get("screen_mode", "single")).strip()
+                num_passes = int(body.get("num_passes", 1))
+                cohort_fraction = float(body.get("cohort_fraction", 1.0))
+                ranking_mode = str(body.get("ranking_mode", "q50")).strip()
+                risk_free_rate = float(body.get("risk_free_rate", 0.04))
+                compare_single_vs_multipass = bool(body.get("compare_single_vs_multipass", False))
+                long_k = int(body["long_k"]) if body.get("long_k") is not None else None
+                short_k = int(body.get("short_k", 0) or 0)
+                short_borrow_rate = float(body.get("short_borrow_rate", 0.005))
+                compare_long_short = bool(body.get("compare_long_short", False))
 
-                # async_job defaults to True for retest-all unless explicitly False
                 async_job_val = body.get("async_job", True)
                 if isinstance(async_job_val, str):
                     async_job = async_job_val.lower() in ("true", "1", "yes")
                 else:
                     async_job = bool(async_job_val)
 
+                def _invoke_retest(j_ctx: Any = None) -> Dict[str, Any]:
+                    base_kw: Dict[str, Any] = {
+                        "trading_days": trading_days,
+                        "queries_per_date": queries_per_date,
+                        "full_universe": full_universe,
+                        "top_k": top_k,
+                        "force_recompute": force_recompute,
+                    }
+                    if j_ctx is not None:
+                        base_kw["job_ctx"] = j_ctx
+                    ext_kw = {
+                        **base_kw,
+                        "screen_mode": screen_mode,
+                        "num_passes": num_passes,
+                        "cohort_fraction": cohort_fraction,
+                        "ranking_mode": ranking_mode,
+                        "risk_free_rate": risk_free_rate,
+                        "compare_single_vs_multipass": compare_single_vs_multipass,
+                        "long_k": long_k,
+                        "short_k": short_k,
+                        "short_borrow_rate": short_borrow_rate,
+                        "compare_long_short": compare_long_short,
+                    }
+                    try:
+                        return self.bridge.retest_all_configurations(**ext_kw)
+                    except TypeError:
+                        return self.bridge.retest_all_configurations(**base_kw)
+
+                mode_badge = f"{num_passes}x multi-pass" if (screen_mode == "multi_pass" or num_passes > 1) else "1-pass"
                 if async_job:
                     if not hasattr(self.bridge, "jobs") or not hasattr(
                         self.bridge.jobs, "submit_job"
@@ -670,25 +799,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         )
                     job = self.bridge.jobs.submit_job(
                         job_type="retest_all",
-                        title="Re-test all saved configurations (3M)",
-                        fn=lambda job_ctx: self.bridge.retest_all_configurations(
-                            trading_days=trading_days,
-                            queries_per_date=queries_per_date,
-                            full_universe=full_universe,
-                            top_k=top_k,
-                            force_recompute=force_recompute,
-                            job_ctx=job_ctx,
-                        ),
+                        title=f"Re-test all saved configurations ({trading_days}d, {mode_badge})",
+                        fn=_invoke_retest,
                     )
                     return self._send_json({"ok": True, "job": job})
                 else:
-                    res = self.bridge.retest_all_configurations(
-                        trading_days=trading_days,
-                        queries_per_date=queries_per_date,
-                        full_universe=full_universe,
-                        top_k=top_k,
-                        force_recompute=force_recompute,
-                    )
+                    res = _invoke_retest(None)
                     return self._send_json({"ok": True, "result": res})
 
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):

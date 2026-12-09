@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import datetime, timezone
+import gc
 import logging
 from pathlib import Path
 import sys
@@ -224,11 +225,20 @@ logger = logging.getLogger(__name__)
 
 
 def is_cuda_oom(exc: BaseException) -> bool:
-    """Returns True if an exception represents a CUDA out-of-memory error."""
+    """Returns True if an exception represents a CUDA / driver out-of-memory error."""
     if isinstance(exc, torch.cuda.OutOfMemoryError):
         return True
+    accel_err = getattr(torch, "AcceleratorError", None)
     msg = str(exc).lower()
-    return "cuda out of memory" in msg or "out of memory" in msg
+    if accel_err is not None and isinstance(exc, accel_err) and (
+        "out of memory" in msg or "cudaerrormemoryallocation" in msg
+    ):
+        return True
+    return (
+        "cuda out of memory" in msg
+        or "out of memory" in msg
+        or "cudaerrormemoryallocation" in msg
+    )
 
 
 def _resolve_model_device(model: Any, fallback: torch.device) -> torch.device:
@@ -285,8 +295,13 @@ def select_compute_device(pref: str = STOCK_APP_DEVICE) -> str:
                 free_bytes / (1024 * 1024),
             )
             return "cpu"
-    except Exception:
-        pass
+    except Exception as exc:
+        if is_cuda_oom(exc):
+            logger.info(
+                "GPU VRAM exhausted during device probe (%s); defaulting Stock_app inference to CPU.",
+                exc,
+            )
+            return "cpu"
     return "cuda"
 
 
@@ -470,6 +485,55 @@ class InferenceEngine:
                 except Exception:
                     pass
 
+    def trim_gpu_cache_for_backtest(
+        self,
+        keep_path: Optional[Path] = None,
+        min_free_mb: int = 1500,
+        force: bool = False,
+    ) -> int:
+        """Offloads idle cached GPU screeners to CPU when free VRAM is below min_free_mb."""
+        if not torch.cuda.is_available():
+            return 0
+        if not force:
+            try:
+                free_bytes, _ = torch.cuda.mem_get_info()
+                if free_bytes >= int(min_free_mb) * 1024 * 1024:
+                    return 0
+            except Exception:
+                return 0
+
+        keep_keys = set()
+        if keep_path is not None:
+            try:
+                keep_keys.add(str(keep_path.resolve()))
+            except Exception:
+                pass
+            keep_keys.add(str(keep_path))
+
+        offloaded = 0
+        with self.inference_lock, self.lock:
+            for k in list(self._screeners.keys()):
+                if k in keep_keys:
+                    continue
+                scr, _ = self._screeners.pop(k)
+                try:
+                    _offload_screener_to_cpu(scr)
+                    del scr
+                    offloaded += 1
+                except Exception:
+                    pass
+            gc.collect()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        if offloaded > 0:
+            logger.info(
+                "Trimmed %d idle cached model(s) from GPU VRAM prior to backtest.",
+                offloaded,
+            )
+        return offloaded
+
     def get_screener_for_path(self, ckpt_path: Path) -> MarketScreener:
         """Lazily loads or retrieves cached MarketScreener for a specific checkpoint file."""
         if not ckpt_path.exists():
@@ -495,7 +559,21 @@ class InferenceEngine:
                 scr, cached_mtime = self._screeners[key]
                 if cached_mtime == mtime:
                     if hasattr(scr, "model") and scr.model is not None:
-                        scr.model = scr.model.to(self.device)
+                        try:
+                            scr.model = scr.model.to(self.device)
+                        except Exception as move_exc:
+                            if is_cuda_oom(move_exc):
+                                logger.warning(
+                                    "Low GPU VRAM while restoring cached model %s; keeping on CPU for now.",
+                                    ckpt_path.name,
+                                )
+                                _offload_screener_to_cpu(scr)
+                                try:
+                                    torch.cuda.empty_cache()
+                                except Exception:
+                                    pass
+                            else:
+                                raise
                     scr.device = _resolve_model_device(getattr(scr, "model", None), self.device)
                     self._screeners.move_to_end(key)
                     return scr

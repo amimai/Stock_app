@@ -10,15 +10,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+# Mitigate CUDA reserved-but-unallocated memory fragmentation when sharing GPU with training jobs
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 # Base directory of Stock_app (repo root)
 APP_DIR: Path = Path(__file__).resolve().parent.parent
 
 # Static frontend assets directory
 STATIC_DIR: Path = APP_DIR / "static"
 
-# Path to the external ML_stock repository
+# Path to the external ML_stock repository (defaults to sibling ML_stock directory)
 ML_STOCK_DIR: Path = Path(
-    os.environ.get("ML_STOCK_DIR", "/home/amilap2/code/ML_stock")
+    os.environ.get("ML_STOCK_DIR", str(APP_DIR.parent / "ML_stock"))
 ).resolve()
 
 # ML_stock resource paths (accessed via ML_stock modules / data_loader.py)

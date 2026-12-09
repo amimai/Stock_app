@@ -80,6 +80,8 @@ import {
   saveEnsembleToCatalog,
   deleteEnsemble,
   retestModels,
+  renderDetailEquityCanvases,
+  handleModelDetailAction,
 } from "./views/model_runs.js";
 import { initTooltips } from "./tooltips.js";
 import { runTrackedJob } from "./jobs_poller.js";
@@ -235,8 +237,64 @@ window.addEventListener("DOMContentLoaded", async () => {
     retestModels(null);
   });
   document.getElementById("btnRetestSelectedModels")?.addEventListener("click", () => {
-    retestModels(Array.from(AppState.selectedLeaderboardRunIds));
+    const ids = Array.from(AppState.selectedLeaderboardRunIds);
+    if (!ids.length && AppState.selectedLeaderboardRunId) {
+      retestModels([AppState.selectedLeaderboardRunId]);
+      return;
+    }
+    retestModels(ids);
   });
+  document.getElementById("btnBacktestSelectedSingle")?.addEventListener("click", () => {
+    if (AppState.selectedLeaderboardRunId) {
+      retestModels([AppState.selectedLeaderboardRunId]);
+    }
+  });
+  document.getElementById("btScreenModeSelect")?.addEventListener("change", (e) => {
+    // Auto-switch cohort default nicely when user toggles multi-pass vs single
+    const cohortSel = document.getElementById("btCohortSelect");
+    if (!cohortSel) return;
+    if (String(e.target.value).startsWith("multi_pass:")) {
+      if (cohortSel.value === "sample:1.0") cohortSel.value = "sample:0.5";
+      else if (cohortSel.value === "full:1.0") cohortSel.value = "full:0.5";
+    } else if (e.target.value === "single:1") {
+      if (cohortSel.value === "sample:0.5") cohortSel.value = "sample:1.0";
+      else if (cohortSel.value === "full:0.5") cohortSel.value = "full:1.0";
+    }
+  });
+  const syncBookSummary = (changedId = null) => {
+    const longSel = document.getElementById("btLongCountSelect");
+    const shortSel = document.getElementById("btShortCountSelect");
+    const pill = document.getElementById("btBookSummaryPill");
+    if (!longSel || !shortSel) return;
+    let lk = parseInt(longSel.value || "5", 10) || 0;
+    let sk = parseInt(shortSel.value || "0", 10) || 0;
+    if (lk === 0 && sk === 0) {
+      if (changedId === "btLongCountSelect") {
+        shortSel.value = "5";
+        sk = 5;
+      } else {
+        longSel.value = "5";
+        lk = 5;
+      }
+    }
+    if (pill) {
+      if (sk === 0) {
+        pill.textContent = `Book: Long Only (${lk}L / 0S)`;
+        pill.className = "badge badge-universe font-mono";
+      } else if (lk === 0) {
+        pill.textContent = `Book: Short Only (0L / ${sk}S)`;
+        pill.className = "badge-book-short font-mono";
+      } else {
+        const lw = Math.round((lk / (lk + sk)) * 100);
+        const sw = 100 - lw;
+        pill.textContent = `Book: L/S ${lk}L/${sk}S (${lw}%L / ${sw}%S)`;
+        pill.className = "badge-book-ls font-mono";
+      }
+    }
+  };
+  document.getElementById("btLongCountSelect")?.addEventListener("change", () => syncBookSummary("btLongCountSelect"));
+  document.getElementById("btShortCountSelect")?.addEventListener("change", () => syncBookSummary("btShortCountSelect"));
+  syncBookSummary();
   document.getElementById("btnOpenEnsembleBuilder")?.addEventListener("click", () => {
     openEnsembleBuilder();
   });
@@ -266,7 +324,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  // Model detail subtabs
+  // Model detail subtabs & interactive performance graph controls
   document.querySelectorAll("#modelDetailPanel .tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("#modelDetailPanel .tab-btn").forEach((b) => b.classList.remove("active"));
@@ -275,9 +333,12 @@ window.addEventListener("DOMContentLoaded", async () => {
       const targetId = btn.dataset.modeltab;
       if (targetId) {
         document.getElementById(targetId)?.classList.remove("hidden");
+        renderDetailEquityCanvases();
       }
     });
   });
+  document.getElementById("modelDetailPanel")?.addEventListener("click", handleModelDetailAction);
+  document.getElementById("modelDetailPanel")?.addEventListener("change", handleModelDetailAction);
 
   // Horizon Switcher Pills on Tracked Stocks Table (0d, 1d, 2d, 3d, 5d, 20d)
   document.querySelectorAll("#trackedHorizonToggle button").forEach((btn) => {
@@ -546,6 +607,17 @@ window.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("resize", () => {
     if (AppState.view === "stock") {
       renderStockChartsAndMilestones();
+    } else if (AppState.view === "model_runs") {
+      renderDetailEquityCanvases();
+      if (AppState.ensemblePreviewResult && !document.getElementById("ensembleResultsWrap")?.classList.contains("hidden")) {
+        const ensCanvas = document.getElementById("ensembleEquityCanvas");
+        if (ensCanvas && window.StockAppCharts?.renderEquityCurveChart) {
+          window.StockAppCharts.renderEquityCurveChart(
+            ensCanvas,
+            AppState.ensemblePreviewResult.equity_curves || AppState.ensemblePreviewResult
+          );
+        }
+      }
     }
   });
 
@@ -687,6 +759,14 @@ window.addEventListener("DOMContentLoaded", async () => {
       e.stopPropagation();
       const configId = delEnsBtn.dataset.configId;
       if (configId) deleteEnsemble(configId);
+      return;
+    }
+    // Quick single-model backtest action button
+    const btBtn = e.target.closest('[data-action="backtest-single-model"]');
+    if (btBtn) {
+      e.stopPropagation();
+      const runId = btBtn.dataset.runId;
+      if (runId) retestModels([runId]);
       return;
     }
     // Activate model action button

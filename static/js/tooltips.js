@@ -223,6 +223,54 @@ export const STRATEGY_TOOLTIPS = {
       "Use 'Update 1d + 1h Cache' to maintain dual synchronization in Parquet storage."
     ],
     caveat: "Hourly bars require regular trading hours coverage; crypto or off-hours indices may vary."
+  },
+  capm_alpha: {
+    title: "CAPM Jensen's Alpha (α) vs SPY & T-Bill Rate",
+    formula: "(r_p,t - r_f,d) = α_d + β · (r_SPY,t - r_f,d) + ε_t  |  Period α = (1 + α_d)^T - 1",
+    strategy: [
+      "Measures pure stock-selection skill after stripping out both risk-free T-bill yield (r_f) and market directional exposure (β · SPY).",
+      "Primary value shows Period CAPM α (matching the 63-day backtest window); sub-label displays Annualized α (252 trading days/yr).",
+      "Prefer models with Period α > +2.5% and t-stat (t_α) ≥ 2.0 for statistically significant idiosyncratic alpha."
+    ],
+    caveat: "High raw return with α ≤ 0 indicates gains came purely from high-beta market exposure rather than predictive edge."
+  },
+  market_beta: {
+    title: "Market Beta (β vs SPY) & Factor R²",
+    formula: "β = Cov(r_p - r_f, r_SPY - r_f) / Var(r_SPY - r_f)",
+    strategy: [
+      "β < 0.80: Defensive / low-correlation selection suitable for unhedged long-only deployment.",
+      "β ≈ 1.00: Market-tracking systematic exposure; pair with SPY hedge sized at β × Notional for market-neutral book.",
+      "β > 1.25: High-octane momentum regime tilt; reduce gross leverage or hedge β during macro drawdowns."
+    ],
+    caveat: "Active Beta (β_active) measures sensitivity strictly on days when capital is deployed (excluding cash days)."
+  },
+  sharpe_tbill: {
+    title: "T-Bill Adjusted Annualized Sharpe & Information Ratio",
+    formula: "Sharpe = [ Mean(r_p - r_f,d) / Std(r_p - r_f,d) ] × √252  |  IR = [ Mean(r_p - r_SPY) / TrackingError ] × √252",
+    strategy: [
+      "Sharpe > 1.50 and Information Ratio (IR) > 1.00 indicate institutional-grade risk-adjusted consistency.",
+      "Sortino isolates downside volatility below T-bill hurdle; Calmar scales annualized return against worst peak-to-trough drawdown."
+    ],
+    caveat: "Higher T-bill rates raise the hurdle for cash-heavy models that stay uninvested on low-conviction days."
+  },
+  backtest_screen_mode: {
+    title: "Single-Screen (1-Pass) vs. Multi-Pass Cohort Consensus Backtest",
+    formula: "1-Pass: Single deterministic cross-section  |  Multi-Pass: R randomized sub-cohorts aggregated by consensus",
+    strategy: [
+      "Single Screen (1-Pass): Fast baseline backtest ideal for batch re-testing all checkpoints.",
+      "Multi-Pass Consensus (3x–12x): Simulates randomized peer cohorts & market context sets on every historical day, eliminating context-sampling noise.",
+      "Pair Multi-Pass with 'Multi-Pass Conviction' ranking to test the exact live consensus screening workflow."
+    ],
+    caveat: "Multi-Pass runtime scales linearly with pass count R; results are cached to disk by (passes, cohort %) for instant reloads."
+  },
+  compare_single_vs_multipass: {
+    title: "Compare Single-Screen vs. Multi-Pass on Same Graph",
+    formula: "Overlays 1-Pass NAV (Cyan) and Multi-Pass Consensus NAV (Emerald) vs SPY (Dashed)",
+    strategy: [
+      "Directly quantifies ΔAlpha, ΔSharpe, and Drawdown reduction gained from multi-pass cohort consensus over a single screen pass.",
+      "Use before deploying live multi-pass screens to verify whether 6x/12x passes materially improve Sharpe on your active model."
+    ],
+    caveat: "Executes both modes over the identical 63-day window on first run (subsequent views load instantaneously from cache)."
   }
 };
 
