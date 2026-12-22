@@ -313,6 +313,7 @@ class MultiPassScreener:
         ensemble_members: Optional[List[Dict[str, Any]]] = None,
         require_term_alignment: bool = False,
         max_per_sector: int = 0,
+        allow_partial_daily: bool = False,
         job_ctx: Any = None,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -554,20 +555,10 @@ class MultiPassScreener:
                             except Exception:
                                 s_m = s_m_cached
                         sync_screener_device(s_m, getattr(self.inference_engine, "device", None))
+                        prev_allow_partial = getattr(s_m, "allow_partial_daily", False)
+                        s_m.allow_partial_daily = bool(allow_partial_daily)
                         try:
-                            df_m = s_m.screen(
-                                tickers=pass_screen_pool,
-                                interval="1d" if not getattr(s_m, "is_dual", False) else "1h",
-                                batch_size=batch_size,
-                                min_price=0.0,
-                            )
-                            if not df_m.empty:
-                                member_dfs.append((df_m, w_m))
-                        except Exception as exc:
-                            if is_cuda_oom(exc) and getattr(s_m, "device", None) is not None:
-                                self.inference_engine.switch_to_cpu_on_oom()
-                                s_m.device = self.inference_engine.device
-                                s_m.model.to(self.inference_engine.device)
+                            try:
                                 df_m = s_m.screen(
                                     tickers=pass_screen_pool,
                                     interval="1d" if not getattr(s_m, "is_dual", False) else "1h",
@@ -576,8 +567,23 @@ class MultiPassScreener:
                                 )
                                 if not df_m.empty:
                                     member_dfs.append((df_m, w_m))
-                            else:
-                                logger.warning("Ensemble member failed pass inference: %s", exc)
+                            except Exception as exc:
+                                if is_cuda_oom(exc) and getattr(s_m, "device", None) is not None:
+                                    self.inference_engine.switch_to_cpu_on_oom()
+                                    s_m.device = self.inference_engine.device
+                                    s_m.model.to(self.inference_engine.device)
+                                    df_m = s_m.screen(
+                                        tickers=pass_screen_pool,
+                                        interval="1d" if not getattr(s_m, "is_dual", False) else "1h",
+                                        batch_size=batch_size,
+                                        min_price=0.0,
+                                    )
+                                    if not df_m.empty:
+                                        member_dfs.append((df_m, w_m))
+                                else:
+                                    logger.warning("Ensemble member failed pass inference: %s", exc)
+                        finally:
+                            s_m.allow_partial_daily = prev_allow_partial
 
                     if not member_dfs:
                         continue
@@ -634,26 +640,31 @@ class MultiPassScreener:
                 else:
                     # Single model screening
                     sync_screener_device(primary_screener, getattr(self.inference_engine, "device", None))
+                    prev_allow_partial = getattr(primary_screener, "allow_partial_daily", False)
+                    primary_screener.allow_partial_daily = bool(allow_partial_daily)
                     try:
-                        pass_df = primary_screener.screen(
-                            tickers=pass_screen_pool,
-                            interval=active_interval,
-                            batch_size=batch_size,
-                            min_price=0.0,
-                        )
-                    except Exception as exc:
-                        if is_cuda_oom(exc) and getattr(primary_screener, "device", None) is not None:
-                            self.inference_engine.switch_to_cpu_on_oom()
-                            primary_screener.device = self.inference_engine.device
-                            primary_screener.model.to(self.inference_engine.device)
+                        try:
                             pass_df = primary_screener.screen(
                                 tickers=pass_screen_pool,
                                 interval=active_interval,
                                 batch_size=batch_size,
                                 min_price=0.0,
                             )
-                        else:
-                            raise
+                        except Exception as exc:
+                            if is_cuda_oom(exc) and getattr(primary_screener, "device", None) is not None:
+                                self.inference_engine.switch_to_cpu_on_oom()
+                                primary_screener.device = self.inference_engine.device
+                                primary_screener.model.to(self.inference_engine.device)
+                                pass_df = primary_screener.screen(
+                                    tickers=pass_screen_pool,
+                                    interval=active_interval,
+                                    batch_size=batch_size,
+                                    min_price=0.0,
+                                )
+                            else:
+                                raise
+                    finally:
+                        primary_screener.allow_partial_daily = prev_allow_partial
 
             if pass_df.empty:
                 continue

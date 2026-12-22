@@ -471,6 +471,7 @@ export async function submitScreenModal() {
   const termAlignment = Boolean(document.getElementById("modalScreenTermAlignment")?.checked);
   const saveAll = Boolean(document.getElementById("modalScreenSaveAll")?.checked);
   const refreshData = Boolean(document.getElementById("modalScreenRefreshData")?.checked);
+  const allowPartialDaily = Boolean(document.getElementById("modalScreenAllowPartialDaily")?.checked);
   const modelRun = document.getElementById("modalScreenModel")?.value || null;
 
   btn.disabled = true;
@@ -492,6 +493,7 @@ export async function submitScreenModal() {
       require_term_alignment: termAlignment,
       save_all_screened: saveAll,
       refresh_data: refreshData,
+      allow_partial_daily: allowPartialDaily,
       model_run: modelRun,
       async_job: true,
     };

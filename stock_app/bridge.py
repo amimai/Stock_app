@@ -888,6 +888,7 @@ class MLStockBridge:
         target_horizon: Optional[int] = None,
         require_term_alignment: bool = False,
         max_per_sector: int = 0,
+        allow_partial_daily: bool = False,
         job_ctx: Any = None,
     ) -> Dict[str, Any]:
         """Runs market screening delegating to multi-pass screener when available."""
@@ -914,6 +915,7 @@ class MLStockBridge:
                     target_horizon=target_horizon,
                     require_term_alignment=require_term_alignment,
                     max_per_sector=max_per_sector,
+                    allow_partial_daily=allow_partial_daily,
                     job_ctx=job_ctx,
                 )
             except Exception as exc:
@@ -938,4 +940,5 @@ class MLStockBridge:
             save_all_screened=save_all_screened,
             model_run=model_run,
             active_run_id=self.active_run_id,
+            allow_partial_daily=allow_partial_daily,
         )

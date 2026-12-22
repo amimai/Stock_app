@@ -923,6 +923,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         target_horizon = None
                 require_term_alignment = bool(body.get("require_term_alignment", False))
                 max_per_sector = int(body.get("max_per_sector", 0))
+                allow_partial_daily = bool(body.get("allow_partial_daily", False))
                 async_job = bool(body.get("async_job", False))
 
                 if async_job:
@@ -959,6 +960,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                                 target_horizon=target_horizon,
                                 require_term_alignment=require_term_alignment,
                                 max_per_sector=max_per_sector,
+                                allow_partial_daily=allow_partial_daily,
                                 job_ctx=job_ctx,
                             )
                         },
@@ -982,6 +984,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         target_horizon=target_horizon,
                         require_term_alignment=require_term_alignment,
                         max_per_sector=max_per_sector,
+                        allow_partial_daily=allow_partial_daily,
                     )
                     return self._send_json({"ok": True, "screening_run": run_data})
 

@@ -93,6 +93,15 @@ export const STRATEGY_TOOLTIPS = {
     ],
     caveat: "Lower fractions (< 35%) require higher pass counts to guarantee adequate coverage."
   },
+  allow_partial_daily: {
+    title: "Allow Partial Daily Bar (--allow-partial-daily)",
+    formula: "1D-only models: include today's in-progress daily bar as today's close",
+    strategy: [
+      "Keep OFF (default) before market open so incomplete intraday daily bars are excluded.",
+      "Turn ON only if you intentionally want a near-close screen on a 1D-only model to treat today's almost-complete bar as today's close."
+    ],
+    caveat: "Do not enable mid-session unless you want partial-day volume/range treated as a full completed daily bar."
+  },
   term_alignment: {
     title: "Multi-Horizon Term Structure Alignment (1d → 5d)",
     formula: "Sign(r_1d) == Sign(r_2d) == Sign(r_3d) == Sign(r_5d)",

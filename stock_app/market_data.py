@@ -36,7 +36,6 @@ if str(ML_STOCK_DIR) not in sys.path:
 
 import src.metadata as ml_metadata  # noqa: E402
 import src.universe as ml_universe  # noqa: E402
-from predict import load_cached_market_context_pool  # noqa: E402
 from screen import load_universe_metadata  # noqa: E402
 from src.data_loader import YahooParquetDataLoader  # noqa: E402
 from src.features import (  # noqa: E402
@@ -44,7 +43,51 @@ from src.features import (  # noqa: E402
     FEATURE_COLUMNS,
     FeatureExtractor,
 )
+from src.run_manager import filter_completed_daily_bars  # noqa: E402
 from src.universe import UniverseManager  # noqa: E402
+
+
+def load_cached_market_context_pool(
+    loader: YahooParquetDataLoader,
+    target_ticker: str,
+    lookback: int,
+    fe: FeatureExtractor,
+    max_pool_size: int = 150,
+    as_of_utc: Optional[Any] = None,
+    allow_partial_daily: bool = False,
+) -> List[Tuple[str, np.ndarray]]:
+    """Loads a pool of candidate cross-sectional stock windows from disk for market context."""
+    pool: List[Tuple[str, np.ndarray]] = []
+    target_sym = target_ticker.upper().strip()
+    stored = loader.list_stored_tickers(interval="1d")
+
+    # Prioritize key anchors
+    anchors = ["SPY", "QQQ", "IWM", "DIA", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL"]
+    candidate_tickers = [sym for sym in anchors if sym in stored and sym != target_sym]
+
+    # Add other stored tickers
+    rng = np.random.default_rng(42)
+    remaining = [sym for sym in stored if sym not in candidate_tickers and sym != target_sym]
+    if remaining:
+        shuffled = rng.permutation(remaining).tolist()
+        candidate_tickers.extend(shuffled)
+
+    active_cols = fe.feature_cols
+    for sym in candidate_tickers[:max_pool_size]:
+        df = loader.load(ticker=sym, interval="1d", auto_fetch=False)
+        df, _ = filter_completed_daily_bars(
+            sym, df, as_of_utc=as_of_utc, allow_partial_daily=allow_partial_daily
+        )
+        if df is None or df.empty or len(df) < lookback:
+            continue
+        feat_df = fe.transform(df, include_targets=False)
+        valid_mask = feat_df[active_cols].notna().all(axis=1)
+        clean = feat_df.loc[valid_mask]
+        if len(clean) >= lookback:
+            arr = clean.iloc[-lookback:][active_cols].values.astype(np.float32)
+            pool.append((sym, arr))
+
+    return pool
 
 # Point ML_stock default config dirs to absolute paths
 ml_universe.DEFAULT_CONFIG_DIR = ML_STOCK_CONFIG_DIR

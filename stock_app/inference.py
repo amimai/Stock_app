@@ -39,8 +39,8 @@ from stock_app.config import (
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
 
-from predict import enable_mc_dropout  # noqa: E402
-from screen import MarketScreener, is_dual_checkpoint  # noqa: E402
+from predict import enable_mc_dropout, is_dual_checkpoint  # noqa: E402
+from screen import MarketScreener  # noqa: E402
 from src.dataset import extract_latest_dual_window  # noqa: E402
 from src.features import (  # noqa: E402
     EXTENDED_FEATURE_COLUMNS,

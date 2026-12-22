@@ -195,6 +195,7 @@ class ScreeningService:
         require_term_alignment: bool = False,
         max_per_sector: int = 0,
         ensemble_members: Optional[List[Dict[str, Any]]] = None,
+        allow_partial_daily: bool = False,
         job_ctx: Any = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
@@ -238,6 +239,7 @@ class ScreeningService:
                 ensemble_members=ensemble_members,
                 require_term_alignment=require_term_alignment,
                 max_per_sector=max_per_sector,
+                allow_partial_daily=allow_partial_daily,
                 job_ctx=job_ctx,
                 **kwargs,
             )
@@ -267,26 +269,31 @@ class ScreeningService:
 
         with self.inference_engine.inference_lock:
             sync_screener_device(screener, getattr(self.inference_engine, "device", None))
+            prev_allow_partial_daily = getattr(screener, "allow_partial_daily", False)
+            screener.allow_partial_daily = bool(allow_partial_daily)
             try:
-                df_results = screener.screen(
-                    tickers=tickers,
-                    interval=interval,
-                    batch_size=int(batch_size),
-                    min_price=min_price,
-                )
-            except Exception as exc:
-                if is_cuda_oom(exc) and screener.device.type != "cpu":
-                    self.inference_engine.switch_to_cpu_on_oom()
-                    screener.device = self.inference_engine.device
-                    screener.model.to(self.inference_engine.device)
+                try:
                     df_results = screener.screen(
                         tickers=tickers,
                         interval=interval,
                         batch_size=int(batch_size),
                         min_price=min_price,
                     )
-                else:
-                    raise
+                except Exception as exc:
+                    if is_cuda_oom(exc) and screener.device.type != "cpu":
+                        self.inference_engine.switch_to_cpu_on_oom()
+                        screener.device = self.inference_engine.device
+                        screener.model.to(self.inference_engine.device)
+                        df_results = screener.screen(
+                            tickers=tickers,
+                            interval=interval,
+                            batch_size=int(batch_size),
+                            min_price=min_price,
+                        )
+                    else:
+                        raise
+            finally:
+                screener.allow_partial_daily = prev_allow_partial_daily
 
         if df_results.empty:
             raise ValueError(
