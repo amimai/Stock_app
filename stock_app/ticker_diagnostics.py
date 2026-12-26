@@ -1283,3 +1283,97 @@ def ticker_rows_to_csv(rows: Iterable[Dict[str, Any]]) -> str:
         safe_row = {col: _sanitize_csv_cell(r.get(col)) for col in columns}
         writer.writerow(safe_row)
     return buf.getvalue()
+
+
+def filter_tickers_by_reliability(
+    db: Any,
+    tickers: Sequence[str],
+    config_id: Optional[str] = None,
+    min_ticker_ic: Optional[float] = None,
+    min_ticker_hit_rate: Optional[float] = None,
+    keep_unrated: bool = False,
+    horizon: Optional[str] = None,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Filters candidate equity tickers using persisted per-ticker backtest IC and/or hit rate.
+
+    Returns (kept_tickers, filter_metadata). Raises ValueError when thresholds are active and
+    either no persisted diagnostics exist (with keep_unrated=False) or every candidate is excluded.
+    """
+    ticker_list = [str(t) for t in tickers]
+    ic_thresh: Optional[float] = None
+    if min_ticker_ic is not None and str(min_ticker_ic).strip() != "":
+        ic_val = float(min_ticker_ic)
+        if not math.isfinite(ic_val) or ic_val < -1.0 or ic_val > 1.0:
+            raise ValueError(f"min_ticker_ic must be between -1.0 and 1.0, got {min_ticker_ic!r}.")
+        ic_thresh = ic_val
+
+    hr_thresh: Optional[float] = None
+    if min_ticker_hit_rate is not None and str(min_ticker_hit_rate).strip() != "":
+        hr_val = float(min_ticker_hit_rate)
+        if not math.isfinite(hr_val) or hr_val < 0.0 or hr_val > 1.0:
+            raise ValueError(
+                f"min_ticker_hit_rate must be between 0.0 and 1.0, got {min_ticker_hit_rate!r}."
+            )
+        hr_thresh = hr_val
+
+    if ic_thresh is None and hr_thresh is None:
+        return ticker_list, {
+            "active": False,
+            "min_ticker_ic": None,
+            "min_ticker_hit_rate": None,
+            "keep_unrated": bool(keep_unrated),
+            "before_count": len(ticker_list),
+            "after_count": len(ticker_list),
+            "excluded_count": 0,
+        }
+
+    rel_map: Dict[str, Dict[str, Any]] = {}
+    if db is not None and hasattr(db, "get_tickers_reliability_batch") and ticker_list:
+        rel_map = db.get_tickers_reliability_batch(
+            ticker_list, config_id=config_id, horizon=horizon
+        ) or {}
+
+    if not rel_map and not keep_unrated:
+        raise ValueError(
+            f"No persisted backtest ticker diagnostics found for '{config_id or 'active model'}'. "
+            "Run a rolling backtest first or enable 'Keep stocks without backtest history'."
+        )
+
+    kept: List[str] = []
+    for sym in ticker_list:
+        rel = rel_map.get(sym.strip().upper())
+        if rel is None:
+            if keep_unrated:
+                kept.append(sym)
+            continue
+        if ic_thresh is not None:
+            ic_raw = rel.get("ts_ic_spearman")
+            if ic_raw is None or not math.isfinite(float(ic_raw)) or float(ic_raw) < ic_thresh:
+                continue
+        if hr_thresh is not None:
+            hr_raw = rel.get("dir_hit_rate")
+            if hr_raw is None or not math.isfinite(float(hr_raw)) or float(hr_raw) < hr_thresh:
+                continue
+        kept.append(sym)
+
+    if ticker_list and not kept:
+        parts = []
+        if ic_thresh is not None:
+            parts.append(f"Min IC >= {ic_thresh:+.2f}")
+        if hr_thresh is not None:
+            parts.append(f"Min Hit Rate >= {hr_thresh * 100:.0f}%")
+        raise ValueError(
+            f"Reliability filter ({', '.join(parts)}) excluded all {len(ticker_list)} candidate equities. "
+            "Lower the thresholds or enable 'Keep stocks without backtest history'."
+        )
+
+    return kept, {
+        "active": True,
+        "min_ticker_ic": ic_thresh,
+        "min_ticker_hit_rate": hr_thresh,
+        "keep_unrated": bool(keep_unrated),
+        "before_count": len(ticker_list),
+        "after_count": len(kept),
+        "excluded_count": len(ticker_list) - len(kept),
+    }
+

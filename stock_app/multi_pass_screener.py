@@ -39,6 +39,7 @@ from stock_app.market_data import (
     get_fx_to_usd_rates,
     infer_ticker_currency,
 )
+from stock_app.ticker_diagnostics import filter_tickers_by_reliability
 
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
@@ -721,6 +722,9 @@ class MultiPassScreener:
         require_term_alignment: bool = False,
         max_per_sector: int = 0,
         allow_partial_daily: bool = False,
+        min_ticker_ic: Optional[float] = None,
+        min_ticker_hit_rate: Optional[float] = None,
+        keep_unrated_reliability: bool = False,
         job_ctx: Any = None,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -843,6 +847,17 @@ class MultiPassScreener:
                 index_symbols.append(sym)
             else:
                 equity_symbols.append(sym)
+
+        # Optional historical backtest IC / hit-rate reliability pre-filter on equities only
+        # (macro anchors and global indexes are always retained for market context).
+        equity_symbols, reliability_filter_meta = filter_tickers_by_reliability(
+            db=db,
+            tickers=equity_symbols,
+            config_id=used_run_id,
+            min_ticker_ic=min_ticker_ic,
+            min_ticker_hit_rate=min_ticker_hit_rate,
+            keep_unrated=keep_unrated_reliability,
+        )
 
         # Refresh data if requested
         all_pool = list(dict.fromkeys(equity_symbols + index_symbols + macro_anchors))
@@ -1633,6 +1648,7 @@ class MultiPassScreener:
             "cohort_fraction": cohort_fraction,
             "ranking_mode": ranking_mode,
             "target_horizon": target_h,
+            "reliability_filter": reliability_filter_meta if reliability_filter_meta.get("active") else None,
             "require_term_alignment": require_term_alignment,
             "max_per_sector": max_per_sector,
         }

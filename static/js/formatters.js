@@ -610,3 +610,27 @@ export function renderTickerReliabilityBadge(rel, { clickable = false, compact =
   return `<span class="reliability-badge ${tierCls}" title="${safeTip}">${escapeHtml(text)}</span>`;
 }
 
+/**
+ * Evaluates whether a stock's persisted reliability stats pass optional Min IC and/or
+ * Min Directional Hit Rate (%) filters.
+ */
+export function passesReliabilityFilter(rel, { minIc = null, minHitRatePct = null, keepUnrated = false } = {}) {
+  const hasIc = isFiniteNumeric(minIc);
+  const hasHr = isFiniteNumeric(minHitRatePct);
+  if (!hasIc && !hasHr) return true;
+
+  const rec = rel && (rel.latest || (rel.available !== false ? rel : null));
+  if (!rec) return Boolean(keepUnrated);
+
+  if (hasIc) {
+    if (!isFiniteNumeric(rec.ts_ic_spearman)) return Boolean(keepUnrated);
+    if (Number(rec.ts_ic_spearman) < Number(minIc)) return false;
+  }
+  if (hasHr) {
+    if (!isFiniteNumeric(rec.dir_hit_rate)) return Boolean(keepUnrated);
+    if (Number(rec.dir_hit_rate) * 100 < Number(minHitRatePct)) return false;
+  }
+  return true;
+}
+
+

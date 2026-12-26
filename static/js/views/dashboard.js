@@ -18,6 +18,8 @@ import {
   renderShortlistStar,
   fmtConeSharpe,
   fmtWinProb,
+  renderTickerReliabilityBadge,
+  passesReliabilityFilter,
 } from "../formatters.js";
 import { openStockDetail, quickRunPrediction } from "./stock_detail.js";
 import { inspectScreeningRun } from "./screening_inspector.js";
@@ -423,6 +425,9 @@ export function clearTrackedTableFilters() {
   const customRow = document.getElementById("filterTracked2dCustomRow");
   const topF = document.getElementById("trackedFilterSelect");
   const topS = document.getElementById("trackedSearchInput");
+  const minIcEl = document.getElementById("filterTrackedMinIc");
+  const minHrEl = document.getElementById("filterTrackedMinHitRate");
+  const keepUnrEl = document.getElementById("filterTrackedKeepUnrated");
 
   const prevModel = tm?.value || m?.value || "all";
   const needsOverviewReload = prevModel !== "all";
@@ -441,6 +446,9 @@ export function clearTrackedTableFilters() {
   if (customRow) customRow.style.display = "none";
   if (topF) topF.value = "all";
   if (topS) topS.value = "";
+  if (minIcEl) minIcEl.value = "";
+  if (minHrEl) minHrEl.value = "";
+  if (keepUnrEl) keepUnrEl.checked = false;
 
   AppState.shortlistFilterActive = false;
   document.getElementById("btnFilterShortlist")?.classList.remove("active");
@@ -583,6 +591,13 @@ export function renderTrackedStocksTable() {
   const topFilterCat = document.getElementById("trackedFilterSelect")?.value || "all";
   const topSearchQ = (document.getElementById("trackedSearchInput")?.value || "").trim().toUpperCase();
 
+  // Backtest reliability (IC / Directional Hit Rate) filters
+  const rawTrackedMinIc = document.getElementById("filterTrackedMinIc")?.value?.trim();
+  const rawTrackedMinHr = document.getElementById("filterTrackedMinHitRate")?.value?.trim();
+  const trackedMinIc = rawTrackedMinIc !== "" && rawTrackedMinIc !== undefined ? Number(rawTrackedMinIc) : null;
+  const trackedMinHrPct = rawTrackedMinHr !== "" && rawTrackedMinHr !== undefined ? Number(rawTrackedMinHr) : null;
+  const trackedKeepUnrated = Boolean(document.getElementById("filterTrackedKeepUnrated")?.checked);
+
   function getItemMetricVal(item, horizon) {
     const hMetrics = getHorizonMetrics(item, horizon);
     if (mode === "volatility") {
@@ -678,6 +693,17 @@ export function renderTrackedStocksTable() {
       if (maxBound !== null && val > maxBound) return false;
     }
 
+    // 7. Backtest Reliability (Min IC / Min Directional Hit Rate %) filter
+    if (
+      !passesReliabilityFilter(item.reliability, {
+        minIc: trackedMinIc,
+        minHitRatePct: trackedMinHrPct,
+        keepUnrated: trackedKeepUnrated,
+      })
+    ) {
+      return false;
+    }
+
     return true;
   });
 
@@ -729,7 +755,7 @@ export function renderTrackedStocksTable() {
   if (!list.length) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="10" style="text-align:center; padding: 24px;" class="text-muted">
+        <td colspan="11" style="text-align:center; padding: 24px;" class="text-muted">
           No tracked stocks match the current filters.
           <button type="button" class="btn btn-xs btn-secondary" style="margin-left:8px;" data-action="reset-filters">Reset Filters</button>
         </td>
@@ -821,6 +847,7 @@ export function renderTrackedStocksTable() {
           <td class="col-nowrap">$${Number(item.latest_anchor_close).toFixed(2)}</td>
           <td class="col-nowrap">${metricCell}</td>
           <td class="col-nowrap">${rangeCell}</td>
+          <td class="col-nowrap">${renderTickerReliabilityBadge(item.reliability, { compact: true })}</td>
           <td>
             <div class="action-cell">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}" data-pred-id="${predId}">Chart &amp; Cones</button>

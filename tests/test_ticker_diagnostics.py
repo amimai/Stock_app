@@ -1024,6 +1024,134 @@ class TestTickerDiagnosticsPersistenceAndAPI(unittest.TestCase):
         und_matches = self.db.get_evaluation_ticker_metrics(ev["id"], horizon="2d", search="_")
         self.assertEqual([r["ticker"] for r in und_matches], ["A_B%C"])
 
+    def test_reliability_pre_filter_and_overview_and_screen_api(self) -> None:
+        """Tests filter_tickers_by_reliability, GET /api/overview reliability attachment, and POST /api/screen params."""
+        from stock_app.ticker_diagnostics import filter_tickers_by_reliability
+
+        rows = [
+            {
+                "horizon": "2d", "ticker": "HIGH_BOTH", "n_obs": 60, "n_eff": 30.0,
+                "ts_ic_spearman": 0.22, "dir_hit_rate": 0.62, "accuracy_tier": "strong",
+            },
+            {
+                "horizon": "2d", "ticker": "LOW_IC", "n_obs": 60, "n_eff": 30.0,
+                "ts_ic_spearman": -0.08, "dir_hit_rate": 0.60, "accuracy_tier": "weak",
+            },
+            {
+                "horizon": "2d", "ticker": "LOW_HR", "n_obs": 60, "n_eff": 30.0,
+                "ts_ic_spearman": 0.15, "dir_hit_rate": 0.44, "accuracy_tier": "neutral",
+            },
+        ]
+        self.db.save_model_evaluation(
+            config_id="m_rel", kind="single",
+            window_start="2026-09-01", window_end="2026-12-01",
+            trading_days=60, queries_per_date=256, top_k=5, is_strictly_oos=True,
+            metrics={"ic": 0.08}, equity_curves={}, ticker_rows=rows,
+        )
+
+        # No thresholds -> no-op
+        kept, meta = filter_tickers_by_reliability(self.db, ["HIGH_BOTH", "LOW_IC", "UNRATED"], config_id="m_rel")
+        self.assertEqual(kept, ["HIGH_BOTH", "LOW_IC", "UNRATED"])
+        self.assertFalse(meta["active"])
+
+        # Min IC + Min HR without keep_unrated
+        kept, meta = filter_tickers_by_reliability(
+            self.db, ["HIGH_BOTH", "LOW_IC", "LOW_HR", "UNRATED"],
+            config_id="m_rel", min_ticker_ic=0.05, min_ticker_hit_rate=0.52, keep_unrated=False,
+        )
+        self.assertEqual(kept, ["HIGH_BOTH"])
+        self.assertTrue(meta["active"])
+        self.assertEqual(meta["excluded_count"], 3)
+
+        # With keep_unrated=True -> UNRATED retained
+        kept2, _ = filter_tickers_by_reliability(
+            self.db, ["HIGH_BOTH", "LOW_IC", "LOW_HR", "UNRATED"],
+            config_id="m_rel", min_ticker_ic=0.05, min_ticker_hit_rate=0.52, keep_unrated=True,
+        )
+        self.assertEqual(kept2, ["HIGH_BOTH", "UNRATED"])
+
+        # Out-of-bounds thresholds rejected
+        with self.assertRaises(ValueError):
+            filter_tickers_by_reliability(self.db, ["HIGH_BOTH"], config_id="m_rel", min_ticker_ic=1.5)
+        with self.assertRaises(ValueError):
+            filter_tickers_by_reliability(self.db, ["HIGH_BOTH"], config_id="m_rel", min_ticker_hit_rate=1.2)
+
+        # All candidates excluded raises helpful error
+        with self.assertRaises(ValueError):
+            filter_tickers_by_reliability(self.db, ["LOW_IC"], config_id="m_rel", min_ticker_ic=0.50)
+
+        # Save a prediction so GET /api/overview includes tracked_stocks with reliability attached
+        self.db.save_prediction(
+            ticker="HIGH_BOTH", name="High Both Corp", sector="Technology", universe="sp500",
+            is_index=False, anchor_date="2026-12-01", anchor_close=100.0, source="manual",
+            milestones=[1, 2], quantiles=[0.1, 0.5, 0.9], cone=[], summary={"cum2d_ret_50": 0.02},
+            run_id="m_rel",
+        )
+
+        bridge = object.__new__(MLStockBridge)
+        bridge._db = self.db
+        bridge._backtester = None
+        bridge._lock = threading.RLock()
+        bridge._active_run_id = "m_rel"
+        bridge.get_system_status = lambda: {"active_run_id": "m_rel"}
+        captured_screen_kwargs: dict = {}
+
+        def _fake_screen(**kwargs):
+            captured_screen_kwargs.update(kwargs)
+            return {
+                "id": 99, "universe": "sp500", "run_id": "m_rel",
+                "results": {"top_bullish": [{"ticker": "HIGH_BOTH", "last_close": 100.0}]},
+            }
+
+        bridge.run_market_screening = _fake_screen
+        server = create_server(host="127.0.0.1", port=0, db=self.db, bridge=bridge)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/overview")
+            resp = conn.getresponse()
+            ov = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            ts = {s["ticker"]: s for s in ov["tracked_stocks"]}
+            self.assertIn("HIGH_BOTH", ts)
+            self.assertAlmostEqual(ts["HIGH_BOTH"]["reliability"]["ts_ic_spearman"], 0.22, places=3)
+
+            # POST /api/screen passes min_ticker_ic, min_ticker_hit_rate, keep_unrated_reliability
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            payload = json.dumps({
+                "universe": "sp500", "min_ticker_ic": 0.05,
+                "min_ticker_hit_rate": 0.55, "keep_unrated_reliability": True, "async_job": False,
+            })
+            conn.request(
+                "POST", "/api/screen", body=payload,
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertAlmostEqual(captured_screen_kwargs["min_ticker_ic"], 0.05)
+            self.assertAlmostEqual(captured_screen_kwargs["min_ticker_hit_rate"], 0.55)
+            self.assertTrue(captured_screen_kwargs["keep_unrated_reliability"])
+
+            # Invalid bounds -> 400
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST", "/api/screen",
+                body=json.dumps({"universe": "sp500", "min_ticker_ic": 2.0, "async_job": False}),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

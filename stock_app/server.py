@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import logging
+import math
 import mimetypes
 from pathlib import Path
 import re
@@ -44,7 +45,7 @@ ALLOWED_ENSEMBLE_RESOLUTIONS = frozenset({"1d", "1h", "dual_1d_1h"})
 ALLOWED_HORIZON_UNITS = frozenset({"d", "h"})
 ENSEMBLE_CONFIG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 OPTIMIZER_MODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
-RELIABILITY_TICKER_RE = re.compile(r"^(?:\^[A-Z0-9][A-Z0-9._\-=]{0,30}|[A-Z0-9][A-Z0-9._\-=]{0,31})$")
+RELIABILITY_TICKER_RE = re.compile(r"^(?:\^[A-Z0-9][A-Z0-9._\-=&]{0,30}|[A-Z0-9][A-Z0-9._\-=&]{0,31})$")
 MAX_RELIABILITY_TICKERS = 500
 MAX_ENSEMBLE_NAME_LEN = 120
 MAX_ENSEMBLE_NOTES_LEN = 2000
@@ -56,10 +57,12 @@ def _validate_reliability_ticker(raw_ticker: str) -> str:
     if (
         not sym
         or ".." in sym
+        or "&&" in sym
         or "/" in sym
         or "\\" in sym
         or "\x00" in sym
         or sym.endswith(".")
+        or sym.endswith("&")
         or not RELIABILITY_TICKER_RE.fullmatch(sym)
     ):
         raise ValueError(f"Invalid ticker symbol: '{raw_ticker}'")
@@ -428,14 +431,32 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 )
 
                 status = self.bridge.get_system_status()
+                tracked_stocks = self.db.get_tracked_stocks(
+                    model_run=model_run, resolution=resolution
+                )
+                try:
+                    if tracked_stocks and hasattr(self.bridge, "get_tickers_reliability_batch"):
+                        rel_cfg = (
+                            model_run
+                            if (model_run and model_run != "all")
+                            else status.get("active_run_id", self.bridge.active_run_id)
+                        )
+                        rel_map = self.bridge.get_tickers_reliability_batch(
+                            [str(s.get("ticker") or "") for s in tracked_stocks if s.get("ticker")],
+                            config_id=rel_cfg,
+                        )
+                        for s in tracked_stocks:
+                            sym = str(s.get("ticker") or "").strip().upper()
+                            s["reliability"] = rel_map.get(sym)
+                except Exception as rel_exc:
+                    logger.debug("Could not attach tracked stocks reliability: %s", rel_exc)
+
                 return self._send_json(
                     {
                         "ok": True,
                         "status": status,
                         "active_run_id": status.get("active_run_id", self.bridge.active_run_id),
-                        "tracked_stocks": self.db.get_tracked_stocks(
-                            model_run=model_run, resolution=resolution
-                        ),
+                        "tracked_stocks": tracked_stocks,
                         "prediction_history": self.db.get_prediction_history(
                             limit=int(qs.get("pred_limit", ["150"])[0]),
                             source=source_filter,
@@ -1298,6 +1319,23 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 require_term_alignment = bool(body.get("require_term_alignment", False))
                 max_per_sector = int(body.get("max_per_sector", 0))
                 allow_partial_daily = bool(body.get("allow_partial_daily", False))
+                raw_min_ic = body.get("min_ticker_ic")
+                min_ticker_ic = (
+                    float(raw_min_ic)
+                    if (raw_min_ic is not None and str(raw_min_ic).strip() != "")
+                    else None
+                )
+                if min_ticker_ic is not None and (not math.isfinite(min_ticker_ic) or min_ticker_ic < -1.0 or min_ticker_ic > 1.0):
+                    raise ValueError("Field 'min_ticker_ic' must be between -1.0 and 1.0.")
+                raw_min_hr = body.get("min_ticker_hit_rate")
+                min_ticker_hit_rate = (
+                    float(raw_min_hr)
+                    if (raw_min_hr is not None and str(raw_min_hr).strip() != "")
+                    else None
+                )
+                if min_ticker_hit_rate is not None and (not math.isfinite(min_ticker_hit_rate) or min_ticker_hit_rate < 0.0 or min_ticker_hit_rate > 1.0):
+                    raise ValueError("Field 'min_ticker_hit_rate' must be between 0.0 and 1.0.")
+                keep_unrated_reliability = bool(body.get("keep_unrated_reliability", False))
                 async_job = bool(body.get("async_job", False))
 
                 if async_job:
@@ -1338,6 +1376,9 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                                     require_term_alignment=require_term_alignment,
                                     max_per_sector=max_per_sector,
                                     allow_partial_daily=allow_partial_daily,
+                                    min_ticker_ic=min_ticker_ic,
+                                    min_ticker_hit_rate=min_ticker_hit_rate,
+                                    keep_unrated_reliability=keep_unrated_reliability,
                                     job_ctx=job_ctx,
                                 ),
                             )
@@ -1363,6 +1404,9 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         require_term_alignment=require_term_alignment,
                         max_per_sector=max_per_sector,
                         allow_partial_daily=allow_partial_daily,
+                        min_ticker_ic=min_ticker_ic,
+                        min_ticker_hit_rate=min_ticker_hit_rate,
+                        keep_unrated_reliability=keep_unrated_reliability,
                     )
                     _attach_screening_reliability(self.bridge, run_data)
                     return self._send_json({"ok": True, "screening_run": run_data})

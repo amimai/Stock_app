@@ -625,3 +625,127 @@ test("L3: clickable reliability badge renders <button type='button'> with aria-e
   assert.match(html, /fallback_model_v3/);
   assert.match(html, /fallback/i);
 });
+
+test("passesReliabilityFilter, Tracked Stocks table filter, and Screening Call Inspector filter work cleanly", async () => {
+  const { passesReliabilityFilter } = await import("../static/js/formatters.js");
+  const { renderTrackedStocksTable, clearTrackedTableFilters } = await import("../static/js/views/dashboard.js");
+
+  // 1. Unit checks for passesReliabilityFilter
+  const strongRel = { ts_ic_spearman: 0.18, dir_hit_rate: 0.60 };
+  const weakIcRel = { ts_ic_spearman: -0.05, dir_hit_rate: 0.62 };
+  const weakHrRel = { ts_ic_spearman: 0.14, dir_hit_rate: 0.45 };
+
+  assert.equal(passesReliabilityFilter(strongRel, { minIc: 0.05, minHitRatePct: 55 }), true);
+  assert.equal(passesReliabilityFilter(weakIcRel, { minIc: 0.05, minHitRatePct: 55 }), false);
+  assert.equal(passesReliabilityFilter(weakHrRel, { minIc: 0.05, minHitRatePct: 55 }), false);
+  assert.equal(passesReliabilityFilter(null, { minIc: 0.05, keepUnrated: false }), false);
+  assert.equal(passesReliabilityFilter(null, { minIc: 0.05, keepUnrated: true }), true);
+  assert.equal(passesReliabilityFilter(null, { minIc: null, minHitRatePct: null }), true);
+
+  // 2. Tracked Stocks UI (1. Stocks with Predictions & Screen Hits)
+  const trackedTbody = makeEl("trackedStocksTbody");
+  const trackedMinIc = makeEl("filterTrackedMinIc");
+  const trackedMinHr = makeEl("filterTrackedMinHitRate");
+  const trackedKeepUnr = makeEl("filterTrackedKeepUnrated");
+  const trackedBadge = makeEl("trackedFilterCountBadge");
+  trackedBadge.style = {};
+  domRegistry.set("trackedStocksTbody", trackedTbody);
+  domRegistry.set("filterTrackedMinIc", trackedMinIc);
+  domRegistry.set("filterTrackedMinHitRate", trackedMinHr);
+  domRegistry.set("filterTrackedKeepUnrated", trackedKeepUnr);
+  domRegistry.set("trackedFilterCountBadge", trackedBadge);
+
+  AppState.overview = {
+    tracked_stocks: [
+      {
+        ticker: "GOOD", name: "Good Co", sector: "Tech", universe: "sp500",
+        latest_run_id: "m1", latest_anchor_date: "2026-12-01", latest_anchor_close: 100,
+        manual_count: 1, screen_hit_count: 0, latest_summary: { cum2d_ret_50: 0.03 },
+        reliability: { ...strongRel, accuracy_tier: "strong", horizon: "2d", n_obs: 60 },
+      },
+      {
+        ticker: "BAD_IC", name: "Bad IC Co", sector: "Tech", universe: "sp500",
+        latest_run_id: "m1", latest_anchor_date: "2026-12-01", latest_anchor_close: 50,
+        manual_count: 1, screen_hit_count: 0, latest_summary: { cum2d_ret_50: 0.02 },
+        reliability: { ...weakIcRel, accuracy_tier: "weak", horizon: "2d", n_obs: 60 },
+      },
+      {
+        ticker: "UNRATED", name: "Unrated Co", sector: "Tech", universe: "sp500",
+        latest_run_id: "m1", latest_anchor_date: "2026-12-01", latest_anchor_close: 75,
+        manual_count: 1, screen_hit_count: 0, latest_summary: { cum2d_ret_50: 0.01 },
+        reliability: null,
+      },
+    ],
+  };
+
+  trackedMinIc.value = "0.05";
+  trackedMinHr.value = "55";
+  trackedKeepUnr.checked = false;
+  renderTrackedStocksTable();
+  assert.match(trackedTbody.innerHTML, /GOOD/);
+  assert.doesNotMatch(trackedTbody.innerHTML, /BAD_IC/);
+  assert.doesNotMatch(trackedTbody.innerHTML, /UNRATED/);
+  assert.match(trackedBadge.textContent, /Showing 1 of 3/);
+
+  trackedKeepUnr.checked = true;
+  renderTrackedStocksTable();
+  assert.match(trackedTbody.innerHTML, /GOOD/);
+  assert.match(trackedTbody.innerHTML, /UNRATED/);
+  assert.doesNotMatch(trackedTbody.innerHTML, /BAD_IC/);
+
+  clearTrackedTableFilters();
+  assert.equal(trackedMinIc.value, "");
+  assert.equal(trackedMinHr.value, "");
+  assert.equal(trackedKeepUnr.checked, false);
+  assert.match(trackedTbody.innerHTML, /BAD_IC/);
+
+  // 3. Screening Call Inspector UI filter
+  const scrPanel = makeEl("screenRunInspectorPanel");
+  const theadRow = makeEl("screenInspectorTheadRow");
+  const tbody = makeEl("screenInspectorTbody");
+  const scrMeta = makeEl("screenInspectorMeta");
+  const scrMinIc = makeEl("filterScreenMinIc");
+  const scrMinHr = makeEl("filterScreenMinHitRate");
+  const scrKeepUnr = makeEl("filterScreenKeepUnrated");
+  const scrCount = makeEl("screenFilterCountBadge");
+  domRegistry.set("screenRunInspectorPanel", scrPanel);
+  domRegistry.set("screenInspectorTheadRow", theadRow);
+  domRegistry.set("screenInspectorTbody", tbody);
+  domRegistry.set("screenInspectorMeta", scrMeta);
+  domRegistry.set("filterScreenMinIc", scrMinIc);
+  domRegistry.set("filterScreenMinHitRate", scrMinHr);
+  domRegistry.set("filterScreenKeepUnrated", scrKeepUnr);
+  domRegistry.set("screenFilterCountBadge", scrCount);
+
+  AppState.activeScreenTab = "bullish";
+  AppState.activeScreenRun = {
+    id: 12,
+    universe: "sp500",
+    created_at: "2026-12-20T00:00:00Z",
+    results: {
+      milestones: [1, 2],
+      reliability_filter: { active: true, min_ticker_ic: 0.0, min_ticker_hit_rate: 0.5, excluded_count: 14 },
+      top_bullish: [
+        { ticker: "GOOD", name: "Good Co", last_close: 100.0, day1_ret_50: 0.02, cum2d_ret_50: 0.04 },
+        { ticker: "BAD_HR", name: "Bad HR Co", last_close: 80.0, day1_ret_50: 0.01, cum2d_ret_50: 0.03 },
+        { ticker: "UNR", name: "Unrated Co", last_close: 60.0, day1_ret_50: 0.01, cum2d_ret_50: 0.02 },
+      ],
+    },
+    ticker_reliability: {
+      GOOD: { ...strongRel, accuracy_tier: "strong", horizon: "2d", n_obs: 60 },
+      BAD_HR: { ...weakHrRel, accuracy_tier: "neutral", horizon: "2d", n_obs: 60 },
+    },
+  };
+
+  scrMinIc.value = "0.05";
+  scrMinHr.value = "55";
+  scrKeepUnr.checked = false;
+  renderScreenRunInspector();
+  assert.match(tbody.innerHTML, /GOOD/);
+  assert.doesNotMatch(tbody.innerHTML, /BAD_HR/);
+  assert.doesNotMatch(tbody.innerHTML, /UNR/);
+  assert.deepEqual(AppState.activeNavigationList, ["GOOD"]);
+  assert.match(scrCount.textContent, /Showing 1 \/ 3/);
+  assert.match(scrMeta.textContent, /Pre-filter: IC≥0\.00, HR≥50% \(excluded 14\)/);
+});
+

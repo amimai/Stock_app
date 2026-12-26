@@ -356,6 +356,8 @@ class TestH5MarketDataValidators(unittest.TestCase):
             "CL=F",
             "DX-Y.NYB",
             "000001.SS",
+            "PE&OLES.MX",
+            "M&M.NS",
         ]
         for sym in valid_symbols:
             with self.subTest(sym=sym):
@@ -372,6 +374,9 @@ class TestH5MarketDataValidators(unittest.TestCase):
             "AAPL/B",
             "AAPL\\B",
             "AAPL..HK",
+            "AAPL&&B",
+            "&AAPL",
+            "AAPL&",
             ".AAPL",
             "AAPL.",
             "^",

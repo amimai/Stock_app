@@ -16,6 +16,7 @@ import {
   fmtConviction,
   fmtTermStructure,
   renderTickerReliabilityBadge,
+  passesReliabilityFilter,
   RELIABILITY_OVERFIT_CAVEAT,
 } from "../formatters.js";
 import { loadOverview, renderScreeningHistory } from "./dashboard.js";
@@ -270,7 +271,7 @@ export function renderScreenRunInspector() {
     btn.classList.toggle("active", btn.dataset.screentab === tab);
   });
 
-  const rows =
+  const rawRows =
     tab === "bullish"
       ? res.top_bullish || []
       : tab === "bearish"
@@ -280,6 +281,32 @@ export function renderScreenRunInspector() {
       : tab === "macro"
       ? res.macro_assets || res.macro || []
       : res.indexes || [];
+
+  const relMap = run.ticker_reliability || {};
+  const rawScreenMinIc = document.getElementById("filterScreenMinIc")?.value?.trim();
+  const rawScreenMinHr = document.getElementById("filterScreenMinHitRate")?.value?.trim();
+  const screenMinIc = rawScreenMinIc !== "" && rawScreenMinIc !== undefined ? Number(rawScreenMinIc) : null;
+  const screenMinHrPct = rawScreenMinHr !== "" && rawScreenMinHr !== undefined ? Number(rawScreenMinHr) : null;
+  const screenKeepUnrated = Boolean(document.getElementById("filterScreenKeepUnrated")?.checked);
+
+  const rows = rawRows.filter((r) =>
+    passesReliabilityFilter(relMap[String(r?.ticker || "").toUpperCase()], {
+      minIc: screenMinIc,
+      minHitRatePct: screenMinHrPct,
+      keepUnrated: screenKeepUnrated,
+    })
+  );
+
+  const screenCountEl = document.getElementById("screenFilterCountBadge");
+  if (screenCountEl) {
+    if (rows.length < rawRows.length) {
+      screenCountEl.textContent = `Showing ${rows.length} / ${rawRows.length}`;
+      screenCountEl.className = "badge badge-manual";
+    } else {
+      screenCountEl.textContent = `${rawRows.length} instruments`;
+      screenCountEl.className = "badge badge-universe";
+    }
+  }
 
   // Synchronize rapid navigation list for [ and ] stepping
   AppState.activeNavigationList = rows.map((r) => r.ticker).filter(Boolean);
@@ -291,7 +318,7 @@ export function renderScreenRunInspector() {
       ? res.milestones.map(Number)
       : Array.isArray(run.milestones) && run.milestones.length
       ? run.milestones.map(Number)
-      : rows[0]?.ret_3d_50 !== undefined || rows[0]?.cum3d_ret_50 !== undefined
+      : rawRows[0]?.ret_3d_50 !== undefined || rawRows[0]?.cum3d_ret_50 !== undefined
       ? [1, 2, 3, 5]
       : [1, 2, 5, 20];
   const unit = run.horizon_unit || res.horizon_unit || "d";
@@ -310,12 +337,25 @@ export function renderScreenRunInspector() {
   if (metaEl) {
     const rankingMode = run.ranking_mode || res.ranking_mode;
     const objectiveStr = rankingMode ? ` • Objective: ${String(rankingMode).toUpperCase()}` : "";
-    metaEl.textContent = `Executed ${formatDate(run.created_at)} • Milestones: ${milestones.join(", ")}${unit}${objectiveStr} • Screened ${run.total_screened || 0}/${run.total_candidates || 0} instruments in ${run.duration_sec || 0}s`;
+    const rf = res.reliability_filter;
+    let relFilterStr = "";
+    if (rf && rf.active) {
+      const fParts = [];
+      if (rf.min_ticker_ic !== null && rf.min_ticker_ic !== undefined) {
+        fParts.push(`IC≥${Number(rf.min_ticker_ic).toFixed(2)}`);
+      }
+      if (rf.min_ticker_hit_rate !== null && rf.min_ticker_hit_rate !== undefined) {
+        fParts.push(`HR≥${(Number(rf.min_ticker_hit_rate) * 100).toFixed(0)}%`);
+      }
+      if (fParts.length) {
+        relFilterStr = ` • Pre-filter: ${fParts.join(", ")} (excluded ${rf.excluded_count || 0})`;
+      }
+    }
+    metaEl.textContent = `Executed ${formatDate(run.created_at)} • Milestones: ${milestones.join(", ")}${unit}${objectiveStr}${relFilterStr} • Screened ${run.total_screened || 0}/${run.total_candidates || 0} instruments in ${run.duration_sec || 0}s`;
   }
 
   const theadRow = document.getElementById("screenInspectorTheadRow");
   const tbody = document.getElementById("screenInspectorTbody");
-  const relMap = run.ticker_reliability || {};
   const relThTitle = escapeHtml(`Historical rolling backtest reliability for this ticker. ${RELIABILITY_OVERFIT_CAVEAT}`);
 
   if (tab === "volatility") {
@@ -517,6 +557,23 @@ export async function submitScreenModal() {
   const allowPartialDaily = Boolean(document.getElementById("modalScreenAllowPartialDaily")?.checked);
   const modelRun = document.getElementById("modalScreenModel")?.value || null;
 
+  const rawMinIc = document.getElementById("modalScreenMinIc")?.value?.trim();
+  const minTickerIc =
+    rawMinIc !== "" && rawMinIc !== undefined && Number.isFinite(Number(rawMinIc))
+      ? Number(rawMinIc)
+      : null;
+  const rawMinHr = document.getElementById("modalScreenMinHitRate")?.value?.trim();
+  const minTickerHitRate =
+    rawMinHr !== "" && rawMinHr !== undefined && Number.isFinite(Number(rawMinHr))
+      ? Math.max(0, Math.min(1, Number(rawMinHr) / 100.0))
+      : null;
+  const keepUnratedReliability = Boolean(document.getElementById("modalScreenKeepUnrated")?.checked);
+
+  if (minTickerIc !== null && (minTickerIc < -1 || minTickerIc > 1)) {
+    showToast("Min Backtest IC must be between -1.0 and 1.0.", true);
+    return;
+  }
+
   btn.disabled = true;
   btn.textContent = "Screening Universe...";
   document.getElementById("screenModal")?.classList.add("hidden");
@@ -537,6 +594,9 @@ export async function submitScreenModal() {
       save_all_screened: saveAll,
       refresh_data: refreshData,
       allow_partial_daily: allowPartialDaily,
+      min_ticker_ic: minTickerIc,
+      min_ticker_hit_rate: minTickerHitRate,
+      keep_unrated_reliability: keepUnratedReliability,
       model_run: modelRun,
       async_job: true,
     };

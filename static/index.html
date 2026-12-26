@@ -149,6 +149,7 @@
                       </div>
                     </th>
                     <th id="thTrackedRangeTitle">80% Range [10%–90%]</th>
+                    <th title="Historical rolling backtest reliability (Spearman IC &amp; Directional Hit Rate)">Reliability</th>
                     <th>Actions</th>
                   </tr>
                   <tr class="table-filter-row">
@@ -209,6 +210,15 @@
                       </div>
                     </th>
                     <th class="filter-empty"><span class="text-muted" style="font-size:11px;">—</span></th>
+                    <th>
+                      <div class="col-filter-rel-box">
+                        <input type="number" id="filterTrackedMinIc" class="col-filter-input range-num" step="0.01" min="-1" max="1" placeholder="Min IC" title="Filter out stocks with backtest Spearman IC below this threshold" />
+                        <input type="number" id="filterTrackedMinHitRate" class="col-filter-input range-num" step="1" min="0" max="100" placeholder="Min HR %" title="Filter out stocks with backtest Directional Hit Rate (%) below this threshold" />
+                        <label class="filter-unrated-toggle" title="Keep stocks without persisted backtest IC/HR history">
+                          <input type="checkbox" id="filterTrackedKeepUnrated" /> Unrated
+                        </label>
+                      </div>
+                    </th>
                     <th class="filter-action-th">
                       <button type="button" id="btnClearTrackedFilters" class="btn btn-xs btn-reset-filters" title="Reset all column filters">Reset</button>
                     </th>
@@ -330,6 +340,16 @@
               <button class="subtab-btn" data-screentab="volatility">Top Volatility</button>
               <button class="subtab-btn" data-screentab="indexes">Global Indexes</button>
               <button class="subtab-btn" data-screentab="macro" id="subtabScreenMacro">Macro &amp; Global Indexes</button>
+            </div>
+            <div class="subfilter-bar screen-rel-filter-bar">
+              <span class="muted-label">Filter Reliability:</span>
+              <input type="number" id="filterScreenMinIc" class="input-sm range-num" step="0.01" min="-1" max="1" placeholder="Min IC (e.g. 0.05)" title="Hide stocks with historical backtest Spearman IC below this value" />
+              <input type="number" id="filterScreenMinHitRate" class="input-sm range-num" step="1" min="0" max="100" placeholder="Min HR % (e.g. 52)" title="Hide stocks with historical backtest Directional Hit Rate (%) below this value" />
+              <label class="checkbox-inline" style="font-size:11.5px;" title="Include stocks that have no persisted backtest IC/HR history">
+                <input type="checkbox" id="filterScreenKeepUnrated" /> Keep unrated
+              </label>
+              <button type="button" id="btnResetScreenRelFilters" class="btn btn-xs btn-secondary">Reset</button>
+              <span id="screenFilterCountBadge" class="badge badge-universe" style="margin-left:auto;"></span>
             </div>
             <div class="table-wrap table-scroll-md">
               <table class="data-table" style="min-width: 720px;">
@@ -1064,7 +1084,23 @@
               <option value="5">5 Max per Sector</option>
             </select>
           </div>
+          <div class="form-group">
+            <label for="modalScreenMinIc" title="Exclude equities whose persisted rolling backtest Spearman IC is below this threshold">
+              Min Backtest IC (Optional):
+            </label>
+            <input type="number" id="modalScreenMinIc" class="input-sm full-width" step="0.01" min="-1" max="1" placeholder="Off (e.g. 0.05)" />
+          </div>
+          <div class="form-group">
+            <label for="modalScreenMinHitRate" title="Exclude equities whose persisted rolling backtest Directional Hit Rate (%) is below this threshold">
+              Min Backtest Hit Rate % (Optional):
+            </label>
+            <input type="number" id="modalScreenMinHitRate" class="input-sm full-width" step="1" min="0" max="100" placeholder="Off (e.g. 52)" />
+          </div>
           <div class="form-group checkbox-group" style="grid-column: 1 / -1;">
+            <label class="checkbox-inline" title="When Min Backtest IC or Hit Rate is set, keep stocks that do not yet have persisted backtest history">
+              <input type="checkbox" id="modalScreenKeepUnrated" />
+              Keep stocks without persisted backtest IC/HR history <span class="text-muted" style="font-size:11px;">(Note: 63d historical sample — avoid overly strict thresholds to prevent overfitting)</span>
+            </label>
             <label class="checkbox-inline">
               <input type="checkbox" id="modalScreenTermAlignment" checked />
               Require Multi-Horizon Term Alignment (1d&rarr;5d)

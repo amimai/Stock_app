@@ -2289,6 +2289,44 @@ canvas {
   margin-top: 12px;
 }
 
+.col-filter-rel-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 148px;
+}
+
+.col-filter-rel-box .range-num {
+  width: 66px;
+  padding: 3px 5px;
+  font-size: 11px;
+}
+
+.filter-unrated-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.screen-rel-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.screen-rel-filter-bar .range-num {
+  width: 128px;
+}
+
+
 
 
 

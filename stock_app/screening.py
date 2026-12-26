@@ -26,6 +26,7 @@ from stock_app.cones import (
 from stock_app.config import ML_STOCK_DIR
 from stock_app.inference import is_cuda_oom, sync_screener_device
 from stock_app.market_data import get_fx_to_usd_rates, infer_ticker_currency
+from stock_app.ticker_diagnostics import filter_tickers_by_reliability
 
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
@@ -285,6 +286,9 @@ class ScreeningService:
         max_per_sector: int = 0,
         ensemble_members: Optional[List[Dict[str, Any]]] = None,
         allow_partial_daily: bool = False,
+        min_ticker_ic: Optional[float] = None,
+        min_ticker_hit_rate: Optional[float] = None,
+        keep_unrated_reliability: bool = False,
         job_ctx: Any = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
@@ -376,6 +380,18 @@ class ScreeningService:
             tickers = screener.resolve_tickers(u_clean)
         if not tickers:
             raise ValueError(f"No tickers resolved for universe '{u_clean}'.")
+
+        non_idx_tickers = [t for t in tickers if not str(t).startswith("^")]
+        idx_tickers = [t for t in tickers if str(t).startswith("^")]
+        kept_non_idx, reliability_filter_meta = filter_tickers_by_reliability(
+            db=db,
+            tickers=non_idx_tickers,
+            config_id=effective_run_id,
+            min_ticker_ic=min_ticker_ic,
+            min_ticker_hit_rate=min_ticker_hit_rate,
+            keep_unrated=keep_unrated_reliability,
+        )
+        tickers = kept_non_idx + idx_tickers
 
         if refresh_data:
             self.market_data.loader.fetch_multiple(
@@ -583,6 +599,7 @@ class ScreeningService:
         duration = round(time.time() - t0, 3)
         results_payload = {
             "top_bullish": bull_list,
+            "reliability_filter": reliability_filter_meta if reliability_filter_meta.get("active") else None,
             "top_bearish": bear_list,
             "top_volatility": vol_list,
             "indexes": idx_list,

@@ -1404,6 +1404,9 @@ class MLStockBridge:
         require_term_alignment: bool = False,
         max_per_sector: int = 0,
         allow_partial_daily: bool = False,
+        min_ticker_ic: Optional[float] = None,
+        min_ticker_hit_rate: Optional[float] = None,
+        keep_unrated_reliability: bool = False,
         job_ctx: Any = None,
     ) -> Dict[str, Any]:
         """Runs market screening delegating to multi-pass screener when available."""
@@ -1437,6 +1440,9 @@ class MLStockBridge:
                     require_term_alignment=require_term_alignment,
                     max_per_sector=max_per_sector,
                     allow_partial_daily=allow_partial_daily,
+                    min_ticker_ic=min_ticker_ic,
+                    min_ticker_hit_rate=min_ticker_hit_rate,
+                    keep_unrated_reliability=keep_unrated_reliability,
                     job_ctx=job_ctx,
                 )
             except JobCancelledError:
@@ -1469,5 +1475,8 @@ class MLStockBridge:
             target_horizon=target_horizon,
             ensemble_members=ensemble_members,
             allow_partial_daily=allow_partial_daily,
+            min_ticker_ic=min_ticker_ic,
+            min_ticker_hit_rate=min_ticker_hit_rate,
+            keep_unrated_reliability=keep_unrated_reliability,
             job_ctx=job_ctx,
         )

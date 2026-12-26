@@ -100,10 +100,10 @@ VALID_INTERVALS: frozenset[str] = frozenset({"1d", "1h"})
 
 # Allows valid Yahoo Finance symbols:
 #   AAPL, V, BRK-B, BRK.B, ^GSPC, ^VIX, 0005.HK, 005930.KS, BTC-USD,
-#   EURUSD=X, CL=F, DX-Y.NYB, 000001.SS
-# Rejects: empty, "/", "\", "..", leading/trailing ".", NUL, whitespace, globs.
+#   EURUSD=X, CL=F, DX-Y.NYB, 000001.SS, PE&OLES.MX, M&M.NS
+# Rejects: empty, "/", "\", "..", "&&", leading/trailing "." or "&", NUL, whitespace, globs.
 _VALID_TICKER_RE = re.compile(
-    r"^(?:\^[A-Z0-9][A-Z0-9.\-=]{0,30}|[A-Z0-9][A-Z0-9.\-=]{0,31})$"
+    r"^(?:\^[A-Z0-9][A-Z0-9.\-=&]{0,30}|[A-Z0-9][A-Z0-9.\-=&]{0,31})$"
 )
 _VALID_UNIVERSE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -114,10 +114,12 @@ def validate_ticker(ticker: str) -> str:
     if (
         not sym
         or ".." in sym
+        or "&&" in sym
         or "/" in sym
         or "\\" in sym
         or "\x00" in sym
         or sym.endswith(".")
+        or sym.endswith("&")
         or not _VALID_TICKER_RE.fullmatch(sym)
     ):
         raise ValueError(f"Invalid ticker symbol: '{ticker}'")

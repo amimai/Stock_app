@@ -397,6 +397,9 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("filterTrackedSector")?.addEventListener("change", renderTrackedStocksTable);
   document.getElementById("filterTrackedPredsHits")?.addEventListener("change", renderTrackedStocksTable);
   document.getElementById("filterTrackedAnchorDate")?.addEventListener("change", renderTrackedStocksTable);
+  document.getElementById("filterTrackedMinIc")?.addEventListener("input", renderTrackedStocksTable);
+  document.getElementById("filterTrackedMinHitRate")?.addEventListener("input", renderTrackedStocksTable);
+  document.getElementById("filterTrackedKeepUnrated")?.addEventListener("change", renderTrackedStocksTable);
 
   // Model filter sync
   const trackedModelSel = document.getElementById("trackedModelFilterSelect");
@@ -536,6 +539,18 @@ window.addEventListener("DOMContentLoaded", async () => {
     AppState.activeScreenRun = null;
     renderScreenRunInspector();
     renderScreeningHistory();
+  });
+  document.getElementById("filterScreenMinIc")?.addEventListener("input", renderScreenRunInspector);
+  document.getElementById("filterScreenMinHitRate")?.addEventListener("input", renderScreenRunInspector);
+  document.getElementById("filterScreenKeepUnrated")?.addEventListener("change", renderScreenRunInspector);
+  document.getElementById("btnResetScreenRelFilters")?.addEventListener("click", () => {
+    const icEl = document.getElementById("filterScreenMinIc");
+    const hrEl = document.getElementById("filterScreenMinHitRate");
+    const unrEl = document.getElementById("filterScreenKeepUnrated");
+    if (icEl) icEl.value = "";
+    if (hrEl) hrEl.value = "";
+    if (unrEl) unrEl.checked = false;
+    renderScreenRunInspector();
   });
 
   // Screening Modal Controls

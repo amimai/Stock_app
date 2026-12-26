@@ -420,6 +420,8 @@ class TestH5PathTraversalAndValidation(unittest.TestCase):
             "CL=F",
             "DX-Y.NYB",
             "000001.SS",
+            "PE&OLES.MX",
+            "M&M.NS",
         ]
         for sym in valid_tickers:
             self.assertEqual(validate_ticker(sym), sym)
@@ -432,6 +434,9 @@ class TestH5PathTraversalAndValidation(unittest.TestCase):
             "AAPL/B",
             "AAPL\\B",
             "AAPL..HK",
+            "AAPL&&B",
+            "&AAPL",
+            "AAPL&",
             ".AAPL",
             "AAPL.",
             "^",
