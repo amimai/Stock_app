@@ -83,6 +83,11 @@ import {
   renderDetailEquityCanvases,
   handleModelDetailAction,
 } from "./views/model_runs.js";
+import {
+  loadAndRenderModelTickerDiagnostics,
+  renderTickerDiagnosticsScatter,
+  handleTickerDiagnosticsEvent,
+} from "./views/ticker_diagnostics.js";
 import { initTooltips } from "./tooltips.js";
 import { runTrackedJob } from "./jobs_poller.js";
 
@@ -147,6 +152,7 @@ export function setupDateInputWrappers() {
 export function showView(viewName) {
   AppState.view = viewName;
   AppState.navigationSeq += 1;
+  window.StockAppCharts?.hideChartHoverTooltip?.();
   const dashView = document.getElementById("dashboardView");
   const runsView = document.getElementById("modelRunsView");
   const stockView = document.getElementById("stockDetailView");
@@ -167,6 +173,10 @@ export function showView(viewName) {
     runsView?.classList.remove("hidden");
     btnRuns?.classList.add("active");
     renderModelRunsView();
+    const tickerPane = document.getElementById("subtabTickerAccuracy");
+    if (tickerPane && !tickerPane.classList.contains("hidden")) {
+      renderTickerDiagnosticsScatter();
+    }
   } else if (viewName === "stock") {
     stockView?.classList.remove("hidden");
     renderStockChartsAndMilestones();
@@ -326,8 +336,10 @@ window.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Model detail subtabs & interactive performance graph controls
+  window.__stockAppOpenStockDetail = openStockDetail;
   document.querySelectorAll("#modelDetailPanel .tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      window.StockAppCharts?.hideChartHoverTooltip?.();
       document.querySelectorAll("#modelDetailPanel .tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll("#modelDetailPanel .tab-pane").forEach((p) => p.classList.add("hidden"));
       btn.classList.add("active");
@@ -335,11 +347,29 @@ window.addEventListener("DOMContentLoaded", async () => {
       if (targetId) {
         document.getElementById(targetId)?.classList.remove("hidden");
         renderDetailEquityCanvases();
+        if (targetId === "subtabTickerAccuracy" && AppState.selectedModelDetail?.run_id) {
+          loadAndRenderModelTickerDiagnostics(AppState.selectedModelDetail.run_id);
+        }
       }
     });
   });
-  document.getElementById("modelDetailPanel")?.addEventListener("click", handleModelDetailAction);
-  document.getElementById("modelDetailPanel")?.addEventListener("change", handleModelDetailAction);
+  const modelDetailPanel = document.getElementById("modelDetailPanel");
+  modelDetailPanel?.addEventListener("click", (e) => {
+    const stockRow = e.target.closest('#runTickerAccuracyPane [data-action="open-stock"]');
+    if (stockRow && stockRow.dataset.ticker) {
+      openStockDetail(stockRow.dataset.ticker);
+      return;
+    }
+    handleTickerDiagnosticsEvent(e);
+    handleModelDetailAction(e);
+  });
+  modelDetailPanel?.addEventListener("change", (e) => {
+    handleTickerDiagnosticsEvent(e);
+    handleModelDetailAction(e);
+  });
+  modelDetailPanel?.addEventListener("input", (e) => {
+    handleTickerDiagnosticsEvent(e);
+  });
 
   // Horizon Switcher Pills on Tracked Stocks Table (0d, 1d, 2d, 3d, 5d, 20d)
   document.querySelectorAll("#trackedHorizonToggle button").forEach((btn) => {
@@ -610,6 +640,10 @@ window.addEventListener("DOMContentLoaded", async () => {
       renderStockChartsAndMilestones();
     } else if (AppState.view === "model_runs") {
       renderDetailEquityCanvases();
+      const tickerPane = document.getElementById("subtabTickerAccuracy");
+      if (tickerPane && !tickerPane.classList.contains("hidden")) {
+        renderTickerDiagnosticsScatter();
+      }
       if (AppState.ensemblePreviewResult && !document.getElementById("ensembleResultsWrap")?.classList.contains("hidden")) {
         const ensCanvas = document.getElementById("ensembleEquityCanvas");
         if (ensCanvas && window.StockAppCharts?.renderEquityCurveChart) {

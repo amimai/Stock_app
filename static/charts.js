@@ -1491,6 +1491,293 @@
     bindEquityCanvasHover(canvas);
   }
 
+  function renderTickerAccuracyScatterChart(canvas, rows, options) {
+    if (!canvas) return;
+    hideChartHoverTooltip();
+    const opts = options || {};
+    const { ctx, width, height } = setupHiDPICanvas(canvas);
+    ctx.clearRect(0, 0, width, height);
+
+    const validRows = (Array.isArray(rows) ? rows : []).filter(
+      (r) =>
+        r &&
+        r.ts_ic_spearman !== null &&
+        r.ts_ic_spearman !== undefined &&
+        Number.isFinite(Number(r.ts_ic_spearman)) &&
+        r.dir_hit_rate !== null &&
+        r.dir_hit_rate !== undefined &&
+        Number.isFinite(Number(r.dir_hit_rate))
+    );
+
+    if (!validRows.length) {
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("No qualified ticker observations for scatter plot.", width / 2, height / 2);
+      canvas._scatterMeta = null;
+      return;
+    }
+
+    const pad = { top: 28, right: 24, bottom: 40, left: 54 };
+    const plotW = Math.max(40, width - pad.left - pad.right);
+    const plotH = Math.max(40, height - pad.top - pad.bottom);
+
+    const ics = validRows.map((r) => Number(r.ts_ic_spearman));
+    const hrs = validRows.map((r) => Number(r.dir_hit_rate) * 100);
+    const minIc = Math.max(-1.0, Math.min(-0.15, Math.min(...ics) - 0.08));
+    const maxIc = Math.min(1.0, Math.max(0.15, Math.max(...ics) + 0.08));
+    const minHr = Math.max(0, Math.min(35, Math.min(...hrs) - 4));
+    const maxHr = Math.min(100, Math.max(65, Math.max(...hrs) + 4));
+
+    const xFn = (ic) => pad.left + ((ic - minIc) / Math.max(1e-6, maxIc - minIc)) * plotW;
+    const yFn = (hrPct) => pad.top + plotH - ((hrPct - minHr) / Math.max(1e-6, maxHr - minHr)) * plotH;
+
+    // Quadrant tint backgrounds
+    const xZero = Math.max(pad.left, Math.min(pad.left + plotW, xFn(0)));
+    const yFifty = Math.max(pad.top, Math.min(pad.top + plotH, yFn(50)));
+    ctx.fillStyle = "rgba(16, 185, 129, 0.05)";
+    ctx.fillRect(xZero, pad.top, pad.left + plotW - xZero, yFifty - pad.top);
+    ctx.fillStyle = "rgba(244, 63, 94, 0.05)";
+    ctx.fillRect(pad.left, yFifty, xZero - pad.left, pad.top + plotH - yFifty);
+
+    // Grid lines
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const yv = minHr + (i / 4) * (maxHr - minHr);
+      const yy = yFn(yv);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, yy);
+      ctx.lineTo(pad.left + plotW, yy);
+      ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10.5px monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(`${yv.toFixed(0)}%`, pad.left - 8, yy + 3.5);
+    }
+    for (let i = 0; i <= 4; i++) {
+      const xv = minIc + (i / 4) * (maxIc - minIc);
+      const xx = xFn(xv);
+      ctx.beginPath();
+      ctx.moveTo(xx, pad.top);
+      ctx.lineTo(xx, pad.top + plotH);
+      ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10.5px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(`${xv >= 0 ? "+" : ""}${xv.toFixed(2)}`, xx, pad.top + plotH + 15);
+    }
+
+    // Zero IC and 50% HR crosshairs
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.42)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(xZero, pad.top);
+    ctx.lineTo(xZero, pad.top + plotH);
+    ctx.moveTo(pad.left, yFifty);
+    ctx.lineTo(pad.left + plotW, yFifty);
+    ctx.stroke();
+    ctx.restore();
+
+    // Quadrant labels
+    ctx.font = "10px sans-serif";
+    ctx.fillStyle = "rgba(52, 211, 153, 0.72)";
+    ctx.textAlign = "right";
+    ctx.fillText("Accurate (IC > 0, HR > 50%)", pad.left + plotW - 6, pad.top + 13);
+    ctx.fillStyle = "rgba(251, 113, 133, 0.72)";
+    ctx.textAlign = "left";
+    ctx.fillText("Inaccurate (IC < 0, HR < 50%)", pad.left + 6, pad.top + plotH - 6);
+
+    // Axis titles
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "11px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Per-Ticker Time-Series Spearman IC", pad.left + plotW / 2, height - 6);
+    ctx.save();
+    ctx.translate(14, pad.top + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText("Directional Hit Rate (%)", 0, 0);
+    ctx.restore();
+
+    const tierColors = {
+      strong: "rgba(16, 185, 129, 0.78)",
+      weak: "rgba(244, 63, 94, 0.78)",
+      neutral: "rgba(56, 189, 248, 0.62)",
+      insufficient: "rgba(148, 163, 184, 0.42)",
+    };
+
+    const points = [];
+    for (const r of validRows) {
+      const px = xFn(Number(r.ts_ic_spearman));
+      const py = yFn(Number(r.dir_hit_rate) * 100);
+      const picks = Number(r.topk_picks || 0);
+      const nObs = Number(r.n_obs || 0);
+      const radius = picks > 0 ? Math.min(11, 4.5 + Math.sqrt(picks) * 1.4) : Math.min(6.5, 2.8 + Math.sqrt(Math.max(1, nObs)) * 0.35);
+      const tier = String(r.accuracy_tier || "neutral").toLowerCase();
+      const isDrag = picks >= 2 && Number(r.topk_pnl_contrib || 0) < 0;
+
+      ctx.beginPath();
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
+      ctx.fillStyle = tierColors[tier] || tierColors.neutral;
+      ctx.fill();
+
+      if (isDrag) {
+        ctx.strokeStyle = "#fbbf24";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else if (picks > 0) {
+        ctx.strokeStyle = "rgba(255,255,255,0.65)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      points.push({ px, py, r: radius, row: r });
+    }
+
+    // Label top 4 most extreme / picked tickers for immediate readability
+    const labelCands = [...points]
+      .sort((a, b) => (Number(b.row.topk_picks || 0) * 0.1 + Math.abs(Number(b.row.ic_shrunk || 0))) - (Number(a.row.topk_picks || 0) * 0.1 + Math.abs(Number(a.row.ic_shrunk || 0))))
+      .slice(0, 8);
+    ctx.font = "10px monospace";
+    ctx.fillStyle = "#e2e8f0";
+    ctx.textAlign = "left";
+    for (const pt of labelCands) {
+      ctx.fillText(String(pt.row.ticker || ""), pt.px + pt.r + 3, pt.py + 3);
+    }
+
+    // Top legend
+    const legItems = [
+      { label: "Accurate", color: "#10b981" },
+      { label: "Neutral", color: "#38bdf8" },
+      { label: "Inaccurate", color: "#f43f5e" },
+      { label: "Low n", color: "#94a3b8" },
+      { label: "Gold Ring = Top-K Drag", color: "#fbbf24" },
+    ];
+    let lx = pad.left;
+    ctx.font = "10.5px sans-serif";
+    for (const item of legItems) {
+      ctx.fillStyle = item.color;
+      ctx.beginPath();
+      ctx.arc(lx + 4, 13, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#cbd5e1";
+      ctx.textAlign = "left";
+      ctx.fillText(item.label, lx + 12, 16.5);
+      lx += ctx.measureText(item.label).width + 26;
+    }
+
+    canvas._scatterMeta = { points, onTickerClick: opts.onTickerClick || null };
+
+    if (!canvas._scatterHoverBound) {
+      canvas._scatterHoverBound = true;
+      const findNearestScatterPoint = (meta, mx, my) => {
+        let best = null;
+        let bestDist = Infinity;
+        for (const pt of meta.points) {
+          const d = Math.hypot(pt.px - mx, pt.py - my);
+          const hitR = Math.max(14, pt.r + 4);
+          if (d <= hitR && d < bestDist) {
+            best = pt;
+            bestDist = d;
+          }
+        }
+        return best;
+      };
+      canvas.addEventListener("mousemove", (evt) => {
+        const meta = canvas._scatterMeta;
+        if (!meta || !meta.points.length) {
+          hideChartHoverTooltip();
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const mx = evt.clientX - rect.left;
+        const my = evt.clientY - rect.top;
+        const best = findNearestScatterPoint(meta, mx, my);
+        const tipEl = ensureHoverTooltipEl();
+        if (!best) {
+          canvas.style.cursor = "default";
+          tipEl.style.display = "none";
+          return;
+        }
+        canvas.style.cursor = meta.onTickerClick ? "pointer" : "default";
+        const r = best.row;
+        const icS = toFiniteNumber(r.ts_ic_spearman);
+        const icShrunkN = toFiniteNumber(r.ic_shrunk);
+        const hrP = toFiniteNumber(r.dir_hit_rate) * 100;
+        const bhrN = toFiniteNumber(r.balanced_hit_rate);
+        const covN = toFiniteNumber(r.cov_80);
+        const pnlN = toFiniteNumber(r.topk_pnl_contrib);
+        const nObsN = toFiniteNumber(r.n_obs);
+        const nEffN = toFiniteNumber(r.n_eff);
+        const picksN = toFiniteNumber(r.topk_picks);
+
+        const icStr = Number.isFinite(icS) ? `${icS >= 0 ? "+" : ""}${icS.toFixed(3)}` : "--";
+        const shrunkStr = Number.isFinite(icShrunkN) ? `${icShrunkN >= 0 ? "+" : ""}${icShrunkN.toFixed(3)}` : "--";
+        const hrStr = Number.isFinite(hrP) ? `${hrP.toFixed(1)}%` : "--";
+        const bhrStr = Number.isFinite(bhrN) ? `${(bhrN * 100).toFixed(1)}%` : "--";
+        const covStr = Number.isFinite(covN) ? `${(covN * 100).toFixed(1)}%` : "--";
+        const pnlStr = Number.isFinite(pnlN) ? `${pnlN >= 0 ? "+" : ""}${(pnlN * 100).toFixed(2)}%` : "--";
+        const nObsStr = Number.isFinite(nObsN) ? String(Math.round(nObsN)) : "--";
+        const nEffPart = Number.isFinite(nEffN) ? ` (eff ${nEffN.toFixed(1)})` : "";
+        const picksStr = Number.isFinite(picksN) ? String(Math.round(picksN)) : "0";
+
+        tipEl.innerHTML =
+          `<strong>${escapeHtml(r.ticker || "")}</strong> (${escapeHtml(r.sector || "Unknown")} · ${escapeHtml(r.region || "AMER")})<br/>` +
+          `Spearman IC: <strong>${escapeHtml(icStr)}</strong> (Shrunk: ${escapeHtml(shrunkStr)})<br/>` +
+          `Dir HR: <strong>${escapeHtml(hrStr)}</strong> • Bal HR: ${escapeHtml(bhrStr)} • 80% Cov: ${escapeHtml(covStr)}<br/>` +
+          `Obs: ${escapeHtml(nObsStr)}${escapeHtml(nEffPart)} • Top-K Picks: ${escapeHtml(picksStr)} (PnL ${escapeHtml(pnlStr)})<br/>` +
+          `<span style="color:#94a3b8;font-size:10px;">Click bubble to open Stock Detail</span>`;
+        tipEl.style.display = "block";
+        const tipW = tipEl.offsetWidth || 280;
+        const tipH = tipEl.offsetHeight || 110;
+        const vw = window.innerWidth || 1024;
+        const vh = window.innerHeight || 768;
+        const maxLeft = Math.max(8, vw - tipW - 8);
+        const maxTop = Math.max(8, vh - tipH - 8);
+        const left = Math.max(8, Math.min(maxLeft, evt.clientX + 14));
+        const top = Math.max(8, Math.min(maxTop, evt.clientY - 20));
+        tipEl.style.left = `${left}px`;
+        tipEl.style.top = `${top}px`;
+      });
+      canvas.addEventListener("mouseleave", () => {
+        hideChartHoverTooltip();
+      });
+      canvas.addEventListener("click", (evt) => {
+        const meta = canvas._scatterMeta;
+        if (!meta || !meta.onTickerClick || !meta.points.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = evt.clientX - rect.left;
+        const my = evt.clientY - rect.top;
+        const best = findNearestScatterPoint(meta, mx, my);
+        if (best && best.row?.ticker) {
+          hideChartHoverTooltip();
+          meta.onTickerClick(best.row.ticker);
+        }
+      });
+    }
+  }
+
+  function hideChartHoverTooltip() {
+    const tipEl = document.getElementById("stockAppChartHoverTooltip");
+    if (tipEl) tipEl.style.display = "none";
+  }
+
+  function ensureHoverTooltipEl() {
+    let el = document.getElementById("stockAppChartHoverTooltip");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "stockAppChartHoverTooltip";
+      el.style.cssText =
+        "position:fixed;z-index:9999;pointer-events:none;display:none;background:rgba(15,23,42,0.96);" +
+        "border:1px solid rgba(148,163,184,0.35);border-radius:6px;padding:7px 10px;font-size:11.5px;" +
+        "line-height:1.45;color:#f1f5f9;box-shadow:0 8px 24px rgba(0,0,0,0.45);max-width:280px;";
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
   window.StockAppCharts = {
     renderMarketOverlayChart: function (canvas, state) {
       renderMarketOverlayChart(canvas, state);
@@ -1504,6 +1791,10 @@
       renderEquityCurveChart(canvas, equityCurves, options);
       bindHoverTooltips();
     },
+    renderTickerAccuracyScatterChart: function (canvas, rows, options) {
+      renderTickerAccuracyScatterChart(canvas, rows, options);
+    },
+    hideChartHoverTooltip,
     fmtPrice,
     fmtPctFromLog,
     formatTimelineLabel,

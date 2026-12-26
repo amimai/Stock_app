@@ -7,6 +7,11 @@ import { AppState, apiFetch, showToast } from "../state.js";
 import { escapeHtml, fmtSimplePctBadge, renderModelBadge, fmtRetBadge } from "../formatters.js";
 import { loadOverview, populateModelFilterDropdowns } from "./dashboard.js";
 import { runTrackedJob } from "../jobs_poller.js";
+import {
+  loadAndRenderModelTickerDiagnostics,
+  renderEnsembleTickerDiagnosticsHtml,
+  resetTickerDiagnosticsState,
+} from "./ticker_diagnostics.js";
 
 export function getBacktestSettingsPayload(overrideFullUniverse = null) {
   const modeRaw = document.getElementById("btScreenModeSelect")?.value || "single:1";
@@ -605,6 +610,12 @@ export function renderEnsemblePreviewResults(res) {
   if (canvas && window.StockAppCharts?.renderEquityCurveChart) {
     window.StockAppCharts.renderEquityCurveChart(canvas, res.equity_curves || res);
   }
+
+  // Render Ensemble Ticker Accuracy & Constituent Sector Attribution summary
+  const tdWrap = document.getElementById("ensembleTickerDiagnosticsWrap");
+  if (tdWrap) {
+    tdWrap.innerHTML = renderEnsembleTickerDiagnosticsHtml(res);
+  }
 }
 
 export async function saveEnsembleToCatalog() {
@@ -1073,6 +1084,11 @@ export async function inspectModelRun(runId, reRenderTable = true, forceFetch = 
     }
 
     renderRunSubtabs(data);
+    resetTickerDiagnosticsState(runId, { force: forceFetch });
+    const tickerTabPane = document.getElementById("subtabTickerAccuracy");
+    if (tickerTabPane && !tickerTabPane.classList.contains("hidden")) {
+      loadAndRenderModelTickerDiagnostics(runId);
+    }
   } catch (err) {
     if (seq !== inspectModelRequestSeq) return;
     console.error("Failed fetching model detail for", runId, err);

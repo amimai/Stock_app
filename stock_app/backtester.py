@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import tempfile
 import threading
@@ -52,6 +53,11 @@ from stock_app.optimizer import (
 )
 from stock_app.inference import _resolve_model_device, sync_screener_device
 from stock_app.serialization import safe_json_dumps, sanitize_for_json
+from stock_app.ticker_diagnostics import (
+    build_horizon_summary_from_rows,
+    compare_model_ticker_diagnostics,
+    compute_ticker_diagnostics,
+)
 
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
@@ -168,6 +174,31 @@ class RollingBacktester:
         self._spy_series_cache: Optional[Tuple[List[str], np.ndarray]] = None
         self._spy_h1_anchor_cache: Optional[Dict[str, float]] = None
         self._store_views: Dict[Any, Any] = {}
+        self._preview_ticker_rows_cache: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _get_meta_lookup(self) -> Dict[str, Dict[str, Any]]:
+        """Returns ticker metadata map (name, sector, universe) from market_data if available."""
+        meta = getattr(getattr(self, "market_data", None), "meta_lookup", None)
+        return dict(meta) if isinstance(meta, dict) else {}
+
+    def _cache_preview_ticker_rows(self, token: str, rows: List[Dict[str, Any]]) -> None:
+        if not token or not rows:
+            return
+        lock = getattr(self, "_lock", None) or contextlib.nullcontext()
+        with lock:
+            cache = self.__dict__.setdefault("_preview_ticker_rows_cache", {})
+            cache[token] = rows
+            while len(cache) > 16:
+                oldest = next(iter(cache))
+                cache.pop(oldest, None)
+
+    def pop_or_get_preview_ticker_rows(self, token: str) -> Optional[List[Dict[str, Any]]]:
+        if not token:
+            return None
+        lock = getattr(self, "_lock", None) or contextlib.nullcontext()
+        with lock:
+            cache = self.__dict__.setdefault("_preview_ticker_rows_cache", {})
+            return cache.get(token)
 
     def invalidate_cache(self) -> None:
         """Clears in-memory shared store and calendar caches."""
@@ -1859,6 +1890,7 @@ class RollingBacktester:
         short_k: int = 0,
         short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
         compare_long_short: bool = False,
+        compute_diagnostics: bool = True,
     ) -> Dict[str, Any]:
         """Evaluates a single model checkpoint over the latest realized trading window.
 
@@ -1930,7 +1962,7 @@ class RollingBacktester:
             job_ctx=job_ctx,
         )
 
-        trad_preds, trad_targets, trad_dates, _, trad_hits, trad_signs, trad_short_hits = self._filter_tradable_equities(
+        trad_preds, trad_targets, trad_dates, trad_tickers, trad_hits, trad_signs, trad_short_hits = self._filter_tradable_equities(
             raw_preds, raw_targets, sample_dates, sample_tickers, hit_rates, sign_consistency, short_hit_rates
         )
         spy_fwd = (
@@ -1998,6 +2030,27 @@ class RollingBacktester:
         primary_h = "2d" if 2 in milestones else f"{milestones[0]}d"
         primary_curve = curves_top5.get(primary_h, {})
         equity_curves = self._build_v2_equity_curves(primary_h, curves_top5, curves_top10)
+
+        if compute_diagnostics:
+            ticker_diag = compute_ticker_diagnostics(
+                y_pred=trad_preds,
+                y_true=trad_targets,
+                dates=trad_dates,
+                tickers=trad_tickers,
+                quantiles=quantiles,
+                milestones=milestones,
+                meta_lookup=self._get_meta_lookup(),
+                ranking_mode=eff_ranking,
+                top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+                long_k=eff_long_k,
+                short_k=eff_short_k,
+                short_borrow_rate=eff_borrow,
+                hit_rates=trad_hits,
+                sign_consistency=trad_signs,
+                short_hit_rates=trad_short_hits,
+            )
+        else:
+            ticker_diag = {"rows": [], "summary": {"per_horizon": {}}}
 
         if compare_long_short and eff_short_k > 0:
             lo_k = eff_long_k if eff_long_k > 0 else eff_short_k
@@ -2209,6 +2262,7 @@ class RollingBacktester:
             "max_drawdown": primary_curve.get("max_drawdown", 0.0),
             "mode_comparison": mode_comparison,
             "equity_curves": equity_curves,
+            "ticker_diagnostics_summary": ticker_diag["summary"],
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
             "_raw_preds": raw_preds,
             "_raw_targets": raw_targets,
@@ -2217,6 +2271,7 @@ class RollingBacktester:
             "_hit_rates": hit_rates,
             "_short_hit_rates": short_hit_rates,
             "_sign_consistency": sign_consistency,
+            "_ticker_rows": ticker_diag["rows"],
         }
 
         if persist:
@@ -2430,6 +2485,7 @@ class RollingBacktester:
         short_k: int = 0,
         short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
         compare_long_short: bool = False,
+        compute_diagnostics: bool = True,
     ) -> Dict[str, Any]:
         """Loads cached 63d predictions for members, aligns samples, optimizes weights, and evaluates."""
         eff_mode, eff_passes, eff_cf, eff_ranking, eff_rf = self._normalize_backtest_mode(
@@ -2494,6 +2550,7 @@ class RollingBacktester:
                     short_k=eff_short_k,
                     short_borrow_rate=eff_borrow,
                     compare_long_short=False,
+                    compute_diagnostics=not _is_comparison_subrun,
                 )
             member_evals.append(ev)
 
@@ -2638,6 +2695,7 @@ class RollingBacktester:
                 for i in range(M)
             ]
             aligned_dates = np.array([k[0] for k in common_sorted], dtype=object)
+            aligned_tickers = np.array([k[1] for k in common_sorted], dtype=object)
 
             # Re-base 1d predictions from C_{t-1} to dual intraday anchor P_{t,1h}
             for i in daily_indices:
@@ -2721,6 +2779,7 @@ class RollingBacktester:
                 for i in range(M)
             ]
             aligned_dates = np.array([k[0] for k in common_sorted], dtype=object)
+            aligned_tickers = np.array([k[1] for k in common_sorted], dtype=object)
 
             # Targets on the superset milestone grid
             aligned_targets = np.full((len(common_sorted), len(target_milestones)), np.nan, dtype=np.float32)
@@ -2737,6 +2796,7 @@ class RollingBacktester:
             aligned_signs = [s[valid_rows] if s is not None else None for s in aligned_signs]
             aligned_targets = aligned_targets[valid_rows]
             aligned_dates = aligned_dates[valid_rows]
+            aligned_tickers = aligned_tickers[valid_rows]
         if len(aligned_dates) == 0:
             raise RuntimeError("No realized targets available across ensemble members' common samples.")
 
@@ -3285,6 +3345,96 @@ class RollingBacktester:
             **_extract_capm_flat(primary_eq_curve),
         }
 
+        ens_ticker_diag: Dict[str, Any] = {"rows": [], "summary": {"per_horizon": {}}}
+        preview_ticker_token: Optional[str] = None
+        if not _is_comparison_subrun:
+            ens_ticker_diag = compute_ticker_diagnostics(
+                y_pred=blended_eval,
+                y_true=aligned_targets,
+                dates=aligned_dates,
+                tickers=aligned_tickers,
+                quantiles=quantiles,
+                milestones=target_milestones,
+                meta_lookup=self._get_meta_lookup(),
+                ranking_mode=eff_ranking,
+                top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+                long_k=eff_long_k,
+                short_k=eff_short_k,
+                short_borrow_rate=eff_borrow,
+                hit_rates=blended_hits_eval,
+                sign_consistency=blended_signs_eval,
+                short_hit_rates=blended_short_hits_eval,
+            )
+            if ens_ticker_diag["rows"]:
+                preview_ticker_token = secrets.token_hex(12)
+                self._cache_preview_ticker_rows(preview_ticker_token, ens_ticker_diag["rows"])
+
+        constituent_attribution: Optional[Dict[str, Any]] = None
+        if not _is_comparison_subrun and M >= 2:
+            # Compute constituent attribution on the aligned (dates, tickers, targets) grid over a common horizon
+            attr_m = int(primary_h[:-1]) if primary_h[:-1].isdigit() else common_ms[0]
+            eligible_members = [
+                idx_m for idx_m in range(M)
+                if attr_m in effective_member_ms[idx_m] and attr_m in t_index
+            ]
+            if len(eligible_members) >= 2:
+                # Compare top-2 highest-weight eligible members apples-to-apples
+                top2_idx = sorted(
+                    eligible_members,
+                    key=lambda idx_m: (-float(weights[idx_m]), idx_m),
+                )[:2]
+                eff_ens_min_obs = int((ens_ticker_diag.get("summary") or {}).get("min_obs") or 15)
+                t_col = t_index[attr_m]
+                aligned_t_slice = aligned_targets[:, [t_col]]
+                meta_lkp = self._get_meta_lookup()
+
+                aligned_member_rows: List[Tuple[str, List[Dict[str, Any]]]] = []
+                for idx_m in top2_idx:
+                    eff_ms_m = effective_member_ms[idx_m]
+                    m_col = eff_ms_m.index(attr_m)
+                    shift_1d_m = is_mixed_dual and not member_is_dual[idx_m]
+                    m_hits = _remap_member_consensus(aligned_hits[idx_m], member_ms[idx_m], eff_ms_m, shift_1d_m)
+                    m_signs = _remap_member_consensus(aligned_signs[idx_m], member_ms[idx_m], eff_ms_m, shift_1d_m)
+                    m_shits = _remap_member_consensus(aligned_short_hits[idx_m], member_ms[idx_m], eff_ms_m, shift_1d_m)
+                    m_diag = compute_ticker_diagnostics(
+                        y_pred=aligned_p[idx_m][:, [m_col], :],
+                        y_true=aligned_t_slice,
+                        dates=aligned_dates,
+                        tickers=aligned_tickers,
+                        quantiles=member_quantiles[idx_m],
+                        milestones=[attr_m],
+                        meta_lookup=meta_lkp,
+                        ranking_mode=eff_ranking,
+                        top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+                        long_k=eff_long_k,
+                        short_k=eff_short_k,
+                        short_borrow_rate=eff_borrow,
+                        hit_rates=m_hits[:, [m_col]] if m_hits is not None else None,
+                        sign_consistency=m_signs[:, [m_col]] if m_signs is not None else None,
+                        short_hit_rates=m_shits[:, [m_col]] if m_shits is not None else None,
+                        min_obs=eff_ens_min_obs,
+                    )
+                    m_rows = m_diag.get("rows") or []
+                    if m_rows:
+                        aligned_member_rows.append((member_evals[idx_m]["run_id"], m_rows))
+
+                if len(aligned_member_rows) >= 2:
+                    m_a_id, m_a_rows = aligned_member_rows[0]
+                    m_b_id, m_b_rows = aligned_member_rows[1]
+                    constituent_attribution = compare_model_ticker_diagnostics(
+                        rows_a=m_a_rows,
+                        rows_b=m_b_rows,
+                        label_a=m_a_id,
+                        label_b=m_b_id,
+                        horizon=f"{attr_m}d",
+                        min_obs=eff_ens_min_obs,
+                        top_n=8,
+                    )
+                    constituent_attribution["compared_members"] = [m_a_id, m_b_id]
+                    constituent_attribution["total_members"] = M
+                    # Strip full paired_tickers from preview payload to keep it compact
+                    constituent_attribution.pop("paired_tickers", None)
+
         ensemble_result: Dict[str, Any] = {
             "config_id": (save_config or {}).get("config_id") or f"ens_{hashlib.md5(str(sorted(member_run_ids)).encode()).hexdigest()[:8]}",
             "name": (save_config or {}).get("name") or f"Ensemble ({M} models)",
@@ -3337,11 +3487,21 @@ class RollingBacktester:
             "capm_alpha_lift_vs_best_single": capm_alpha_lift_vs_best_single,
             "oos_metrics": raw_oos,
             "fold_weights": opt_result.get("fold_weights", []),
+            "ticker_diagnostics_summary": ens_ticker_diag["summary"],
+            "constituent_attribution": constituent_attribution,
+            "preview_ticker_token": preview_ticker_token,
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
         }
 
         if save_config and db is not None and not _is_comparison_subrun:
-            self._persist_ensemble(db, ensemble_result, save_config, member_evals, top_k)
+            self._persist_ensemble(
+                db,
+                ensemble_result,
+                save_config,
+                member_evals,
+                top_k,
+                ticker_rows=ens_ticker_diag["rows"],
+            )
 
         if job_ctx and hasattr(job_ctx, "update") and not _is_comparison_subrun:
             job_ctx.update(progress=1.0, message="Ensemble evaluation complete.")
@@ -3426,6 +3586,17 @@ class RollingBacktester:
             payload.update(extra)
         return sanitize_for_json(payload)
 
+    @staticmethod
+    def _fn_accepts_kwarg(fn: Any, kw: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for name, param in sig.parameters.items():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or name == kw:
+                return True
+        return False
+
     def _persist_single_evaluation(self, db: Any, ev: Dict[str, Any], top_k: int) -> None:
         fn = getattr(db, "save_model_evaluation", None) if db is not None else None
         if not callable(fn):
@@ -3440,10 +3611,15 @@ class RollingBacktester:
             "long_k": ev.get("long_k", top_k),
             "short_k": ev.get("short_k", 0),
             "short_borrow_rate": ev.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE),
+            "full_universe": bool(ev.get("full_universe", False)),
+            "is_dual": bool(ev.get("is_dual", False)),
             "mode_comparison": ev.get("mode_comparison"),
+            "ticker_diagnostics_summary": ev.get("ticker_diagnostics_summary"),
         }
+        ticker_rows = ev.get("_ticker_rows") or []
+        accepts_atomic_rows = self._fn_accepts_kwarg(fn, "ticker_rows")
         try:
-            fn(
+            call_kwargs: Dict[str, Any] = dict(
                 config_id=ev["run_id"],
                 kind="single",
                 window_start=ev["window_start"],
@@ -3468,6 +3644,19 @@ class RollingBacktester:
                 short_k=int(ev.get("short_k", 0)),
                 short_borrow_rate=float(ev.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE)),
             )
+            if accepts_atomic_rows and ticker_rows:
+                call_kwargs["ticker_rows"] = ticker_rows
+            saved_eval = fn(**call_kwargs)
+            if not accepts_atomic_rows:
+                save_tm = getattr(db, "save_evaluation_ticker_metrics", None)
+                if callable(save_tm) and isinstance(saved_eval, dict) and saved_eval.get("id") and ticker_rows:
+                    save_tm(
+                        evaluation_id=int(saved_eval["id"]),
+                        config_id=ev["run_id"],
+                        window_start=ev["window_start"],
+                        window_end=ev["window_end"],
+                        ticker_rows=ticker_rows,
+                    )
         except Exception as exc:
             logger.warning("Failed saving single-model evaluation for %s: %s", ev.get("run_id"), exc)
 
@@ -3478,6 +3667,7 @@ class RollingBacktester:
         save_config: Dict[str, Any],
         member_evals: List[Dict[str, Any]],
         top_k: int,
+        ticker_rows: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         members = [
             {
@@ -3530,6 +3720,7 @@ class RollingBacktester:
                     "short_k": ens.get("short_k", 0),
                     "short_borrow_rate": ens.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE),
                     "mode_comparison": ens.get("mode_comparison"),
+                    "ticker_diagnostics_summary": ens.get("ticker_diagnostics_summary"),
                 }
                 metrics = self._flatten_eval_metrics(
                     ens["ensemble_metrics_top5"],
@@ -3537,7 +3728,9 @@ class RollingBacktester:
                     ens["per_horizon"],
                     extra=extra_ens,
                 )
-                ev_fn(
+                rows_to_save = ticker_rows if ticker_rows is not None else (ens.get("_ticker_rows") or [])
+                accepts_atomic_rows = self._fn_accepts_kwarg(ev_fn, "ticker_rows")
+                call_kwargs: Dict[str, Any] = dict(
                     config_id=ens["config_id"],
                     kind="ensemble",
                     window_start=ens["window_start"],
@@ -3560,8 +3753,197 @@ class RollingBacktester:
                     short_k=int(ens.get("short_k", 0)),
                     short_borrow_rate=float(ens.get("short_borrow_rate", DEFAULT_SHORT_BORROW_RATE)),
                 )
+                if accepts_atomic_rows and rows_to_save:
+                    call_kwargs["ticker_rows"] = rows_to_save
+                saved_eval = ev_fn(**call_kwargs)
+                if not accepts_atomic_rows:
+                    save_tm = getattr(db, "save_evaluation_ticker_metrics", None)
+                    if callable(save_tm) and isinstance(saved_eval, dict) and saved_eval.get("id") and rows_to_save:
+                        save_tm(
+                            evaluation_id=int(saved_eval["id"]),
+                            config_id=ens["config_id"],
+                            window_start=ens["window_start"],
+                            window_end=ens["window_end"],
+                            ticker_rows=rows_to_save,
+                        )
             except Exception as exc:
                 logger.warning("Failed saving ensemble evaluation %s: %s", ens["config_id"], exc)
+
+    def ensure_ticker_diagnostics_for_evaluation(
+        self,
+        db: Any,
+        eval_row: Dict[str, Any],
+    ) -> bool:
+        """Lazily backfills persisted per-ticker diagnostics from eval_cache/*.npz for an older
+        evaluation that ran before ticker-level persistence existed. Zero GPU inference.
+        """
+        if db is None or not isinstance(eval_row, dict) or not eval_row.get("id"):
+            return False
+        eval_id = int(eval_row["id"])
+        if hasattr(db, "has_evaluation_ticker_metrics") and db.has_evaluation_ticker_metrics(eval_id):
+            return True
+        if str(eval_row.get("kind") or "single") != "single":
+            return False
+
+        config_id = str(eval_row.get("config_id") or "").strip()
+        w_start = str(eval_row.get("window_start") or "").strip()
+        w_end = str(eval_row.get("window_end") or "").strip()
+        if not config_id or not w_start or not w_end:
+            return False
+
+        # Ensure full metrics are loaded before checking metadata or updating metrics_json
+        if "metrics" not in eval_row and hasattr(db, "get_model_evaluation_by_id"):
+            try:
+                full_ev = db.get_model_evaluation_by_id(eval_id)
+                if isinstance(full_ev, dict):
+                    eval_row["metrics"] = full_ev.get("metrics") or {}
+            except Exception:
+                pass
+
+        eval_metrics = eval_row.get("metrics") if isinstance(eval_row.get("metrics"), dict) else {}
+        safe_id = _sanitize_slug(config_id)
+        qpd = int(eval_row.get("queries_per_date") or 256)
+        num_passes = max(1, int(eval_row.get("num_passes") or 1))
+        cf_raw = eval_row.get("cohort_fraction")
+        cf_pct = int(round(max(0.05, min(1.0, float(cf_raw if cf_raw is not None else 1.0))) * 100))
+        eff_long_k = int(eval_row["long_k"]) if eval_row.get("long_k") is not None else int(eval_row.get("top_k") or 5)
+        eff_short_k = int(eval_row.get("short_k") or 0)
+        eff_top_k_hits = max(eff_long_k, eff_short_k, int(eval_row.get("top_k") or 5))
+
+        # Infer expected is_dual and full_universe when present in eval_row or metrics
+        expected_is_dual: Optional[bool] = None
+        if eval_row.get("is_dual") is not None:
+            expected_is_dual = bool(eval_row["is_dual"])
+        elif eval_metrics.get("is_dual") is not None:
+            expected_is_dual = bool(eval_metrics["is_dual"])
+        else:
+            per_h = eval_metrics.get("per_horizon")
+            if isinstance(per_h, dict) and per_h:
+                if "0d" in per_h:
+                    expected_is_dual = True
+                elif any(str(k).endswith("d") for k in per_h):
+                    expected_is_dual = False
+
+        expected_full_universe: Optional[bool] = None
+        if eval_row.get("full_universe") is not None:
+            expected_full_universe = bool(eval_row["full_universe"])
+        elif eval_metrics.get("full_universe") is not None:
+            expected_full_universe = bool(eval_metrics["full_universe"])
+
+        # Strict anchored regex matching _get_cache_path format exactly
+        cache_re = re.compile(
+            rf"^{re.escape(safe_id)}_(\d+)_{re.escape(w_start)}_{re.escape(w_end)}_{qpd}_([01])(_open1h)?(?:_mpv2_p(\d+)_c(\d+)(?:_k(\d+))?)?\.npz$"
+        )
+
+        # (path, u_flag, is_dual, cand_k, mtime)
+        compatible: List[Tuple[Path, int, bool, Optional[int], float]] = []
+        if self.eval_cache_dir.exists():
+            for cand in self.eval_cache_dir.glob(f"{safe_id}_*.npz"):
+                m = cache_re.match(cand.name)
+                if not m:
+                    continue
+                cand_u_flag = int(m.group(2))
+                cand_is_dual = bool(m.group(3))
+                cand_p = int(m.group(4)) if m.group(4) is not None else 1
+                cand_cf = int(m.group(5)) if m.group(5) is not None else 100
+                cand_k = int(m.group(6)) if m.group(6) is not None else None
+
+                # Never mix single vs multipass or different cohort_fraction
+                if cand_p != num_passes or cand_cf != cf_pct:
+                    continue
+                if num_passes == 1 and cand_k is not None:
+                    continue
+                if num_passes > 1 and cand_k is not None and cand_k != eff_top_k_hits:
+                    continue
+                if expected_is_dual is not None and cand_is_dual != expected_is_dual:
+                    continue
+                if expected_full_universe is not None and (cand_u_flag == 1) != expected_full_universe:
+                    continue
+                try:
+                    st_mtime = cand.stat().st_mtime
+                except OSError:
+                    continue
+                compatible.append((cand, cand_u_flag, cand_is_dual, cand_k, st_mtime))
+
+        if not compatible:
+            return False
+
+        # For multipass, prefer exact _k{top_k} matches over legacy pre-H23 files without _k
+        if num_passes > 1:
+            exact_k = [c for c in compatible if c[3] == eff_top_k_hits]
+            if exact_k:
+                compatible = exact_k
+
+        # Refuse ambiguous matches when is_dual or full_universe is unknown in eval_row
+        if expected_is_dual is None and len({c[2] for c in compatible}) > 1:
+            return False
+        if expected_full_universe is None and len({c[1] for c in compatible}) > 1:
+            return False
+
+        compatible.sort(key=lambda c: c[4], reverse=True)
+        chosen = compatible[0][0]
+
+        try:
+            with np.load(chosen, allow_pickle=False) as data:
+                raw_preds = data["preds"]
+                raw_targets = data["targets"]
+                sample_dates = data["dates"]
+                sample_tickers = data["tickers"] if "tickers" in data.files else None
+                hit_rates = data["hit_rates"] if "hit_rates" in data.files else None
+                sign_consistency = data["sign_consistency"] if "sign_consistency" in data.files else None
+                short_hit_rates = data["short_hit_rates"] if "short_hit_rates" in data.files else None
+                milestones = [int(x) for x in data["milestones"]]
+                quantiles = [float(x) for x in data["quantiles"]]
+        except Exception as exc:
+            logger.debug("Backfill failed reading cache %s: %s", chosen, exc)
+            return False
+
+        if sample_tickers is None or len(sample_tickers) != len(sample_dates):
+            return False
+
+        trad_preds, trad_targets, trad_dates, trad_tickers, trad_hits, trad_signs, trad_short_hits = (
+            self._filter_tradable_equities(
+                raw_preds, raw_targets, sample_dates, sample_tickers, hit_rates, sign_consistency, short_hit_rates
+            )
+        )
+        sbr_raw = eval_row.get("short_borrow_rate")
+        eff_borrow = float(sbr_raw) if sbr_raw is not None else DEFAULT_SHORT_BORROW_RATE
+        diag = compute_ticker_diagnostics(
+            y_pred=trad_preds,
+            y_true=trad_targets,
+            dates=trad_dates,
+            tickers=trad_tickers,
+            quantiles=quantiles,
+            milestones=milestones,
+            meta_lookup=self._get_meta_lookup(),
+            ranking_mode=str(eval_row.get("ranking_mode") or "q50"),
+            top_k=int(eval_row.get("top_k") or 5),
+            long_k=eff_long_k,
+            short_k=eff_short_k,
+            short_borrow_rate=eff_borrow,
+            hit_rates=trad_hits,
+            sign_consistency=trad_signs,
+            short_hit_rates=trad_short_hits,
+        )
+        rows = diag.get("rows") or []
+        if not rows:
+            return False
+
+        db.save_evaluation_ticker_metrics(
+            evaluation_id=eval_id,
+            config_id=config_id,
+            window_start=w_start,
+            window_end=w_end,
+            ticker_rows=rows,
+        )
+        metrics_copy = dict(eval_metrics)
+        metrics_copy["ticker_diagnostics_summary"] = diag["summary"]
+        sanitized_metrics = sanitize_for_json(metrics_copy)
+        if hasattr(db, "update_model_evaluation_metrics"):
+            db.update_model_evaluation_metrics(eval_id, sanitized_metrics)
+        # Refresh eval_row["metrics"] in memory so callers immediately observe updated default_min_obs
+        eval_row["metrics"] = sanitized_metrics
+        return True
 
     # =====================================================================
     # Batch Evaluation of Single Models & Saved Ensembles
@@ -3587,6 +3969,7 @@ class RollingBacktester:
         short_k: int = 0,
         short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
         compare_long_short: bool = False,
+        compute_diagnostics: bool = True,
     ) -> Dict[str, Any]:
         """Evaluates a mixed list of single checkpoint run_ids and saved ensemble config_ids."""
         clean_requested: List[str] = []
@@ -3791,6 +4174,7 @@ class RollingBacktester:
         short_k: int = 0,
         short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
         compare_long_short: bool = False,
+        compute_diagnostics: bool = True,
     ) -> Dict[str, Any]:
         """Re-evaluates every saved ensemble config + designated/available checkpoints."""
         def _update(pct: int, msg: str) -> None:

@@ -605,6 +605,9 @@
               <canvas id="ensembleEquityCanvas" height="320"></canvas>
             </div>
 
+            <!-- Ensemble Per-Ticker Accuracy & Constituent Sector Attribution -->
+            <div id="ensembleTickerDiagnosticsWrap" style="margin-top: 16px;"></div>
+
             <!-- Save Ensemble Form -->
             <div class="save-ensemble-form" style="margin-top: 20px; padding: 14px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px;">
               <h4 class="sub-heading">💾 Save Ensemble to Model Catalog</h4>
@@ -643,6 +646,7 @@
             <button class="tab-btn" data-modeltab="subtabHistory">4. Epoch History &amp; Extrapolation</button>
             <button class="tab-btn" data-modeltab="subtabHyperparams">5. Architecture &amp; Hyperparameters</button>
             <button class="tab-btn" data-modeltab="subtabReport">6. Terminal Test Report</button>
+            <button class="tab-btn" data-modeltab="subtabTickerAccuracy">7. Ticker Accuracy &amp; Attribution</button>
           </div>
           <div class="panel-controls">
             <span class="text-muted" id="modelInspectionHeaderTag">Inspect Run Details</span>
@@ -736,6 +740,13 @@
         <div id="subtabReport" class="tab-pane hidden" style="padding: 14px;">
           <pre class="report-terminal-pre" id="runReportPre">Loading report...</pre>
         </div>
+
+        <!-- Subtab 7: Per-Ticker Accuracy, Cohorts, Scatter & Model Attribution -->
+        <div id="subtabTickerAccuracy" class="tab-pane hidden" style="padding: 14px;">
+          <div id="runTickerAccuracyPane">
+            <div class="text-muted" style="padding: 16px; text-align: center;">Select a model run to inspect per-ticker accuracy diagnostics.</div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -757,6 +768,7 @@
               <h1 id="detailTickerTitle">NVDA</h1>
               <span class="badge badge-universe" id="detailUniverseBadge">sp500</span>
               <span class="badge badge-sector" id="detailSectorBadge">Information Technology</span>
+              <span id="detailReliabilityBadgeWrap" class="stock-reliability-wrap"></span>
             </div>
             <div class="stock-name-sub" id="detailCompanyName">NVIDIA Corporation</div>
           </div>
@@ -821,6 +833,8 @@
           </button>
         </div>
       </div>
+
+      <div id="detailReliabilityHistoryPanel" class="reliability-history-panel hidden"></div>
 
       <!-- Main Stock Detail Layout: Center/Left Charts + Right Side Menu of Previous Predictions -->
       <div class="stock-detail-layout">

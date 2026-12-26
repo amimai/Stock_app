@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -43,6 +44,52 @@ from stock_app.market_data import MarketDataService
 from stock_app.model_registry import ModelRegistry
 from stock_app.multi_pass_screener import MultiPassScreener
 from stock_app.screening import ScreeningService
+import stock_app.ticker_diagnostics as _ticker_diagnostics_mod
+from stock_app.ticker_diagnostics import (
+    build_horizon_summary_from_rows,
+    compare_model_ticker_diagnostics,
+)
+
+
+def _normalize_eval_run_id(run_id: Optional[str]) -> str:
+    clean = str(run_id or "").strip()
+    return "default" if clean == "root" else clean
+
+
+def _reclassify_rows_for_min_obs_safe(
+    rows: List[Dict[str, Any]],
+    min_obs: int,
+) -> List[Dict[str, Any]]:
+    """Reclassifies accuracy_tier dynamically for min_obs using ticker_diagnostics if available."""
+    fn = getattr(_ticker_diagnostics_mod, "reclassify_rows_for_min_obs", None)
+    if callable(fn):
+        return fn(rows, min_obs)
+    out: List[Dict[str, Any]] = []
+    eff_min = max(1, int(min_obs))
+    for r in rows:
+        rc = dict(r)
+        n_obs = int(rc.get("n_obs") or 0)
+        if n_obs < eff_min:
+            rc["accuracy_tier"] = "insufficient"
+        else:
+            raw_ic = rc.get("ts_ic_spearman")
+            ic_s = rc.get("ic_shrunk")
+            bal = rc.get("balanced_hit_rate")
+            lift = rc.get("hit_rate_lift")
+            if raw_ic is None or ic_s is None:
+                rc["accuracy_tier"] = "neutral"
+            else:
+                raw_ic_f = float(raw_ic)
+                ic_s_f = float(ic_s)
+                bal_ok = (bal is None or float(bal) > 0.50) or (lift is not None and float(lift) > 0.0)
+                if raw_ic_f > 0.0 and ic_s_f >= 0.04 and bal_ok:
+                    rc["accuracy_tier"] = "strong"
+                elif raw_ic_f < 0.0 and ic_s_f <= -0.04:
+                    rc["accuracy_tier"] = "weak"
+                else:
+                    rc["accuracy_tier"] = "neutral"
+        out.append(rc)
+    return out
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +138,9 @@ class MLStockBridge:
         self._db: StockAppDatabase = db
         self._lock = threading.RLock()
         self._switch_lock = threading.RLock()
+        self._backfill_locks_guard = threading.Lock()
+        self._backfill_locks: Dict[int, threading.Lock] = {}
+        self._backfill_negative_cache: set[int] = set()
 
         self.registry = ModelRegistry(
             checkpoints_dir=ML_STOCK_CHECKPOINTS_DIR,
@@ -388,6 +438,11 @@ class MLStockBridge:
         self.registry.invalidate_caches()
         if self._backtester is not None and hasattr(self._backtester, "invalidate_cache"):
             self._backtester.invalidate_cache()
+        guard = getattr(self, "_backfill_locks_guard", None)
+        neg = getattr(self, "_backfill_negative_cache", None)
+        if guard is not None and isinstance(neg, set):
+            with guard:
+                neg.clear()
 
     def list_available_models(self) -> List[Dict[str, Any]]:
         """Lists available models with db integration fallback."""
@@ -444,6 +499,370 @@ class MLStockBridge:
             "count": len(evals),
             "evaluations": evals,
         }
+
+    def _get_backfill_lock(self, eval_id: int) -> threading.Lock:
+        guard = self.__dict__.setdefault("_backfill_locks_guard", threading.Lock())
+        with guard:
+            locks = self.__dict__.setdefault("_backfill_locks", {})
+            lk = locks.get(eval_id)
+            if lk is None:
+                lk = threading.Lock()
+                locks[eval_id] = lk
+            return lk
+
+    def _run_lazy_backfill(self, eval_row: Dict[str, Any]) -> bool:
+        """Serialized per-eval_id lazy backfill with negative caching; skips ensembles."""
+        if not isinstance(eval_row, dict) or not eval_row.get("id"):
+            return False
+        if str(eval_row.get("kind") or "single") != "single":
+            return False
+        eval_id = int(eval_row["id"])
+        guard = self.__dict__.setdefault("_backfill_locks_guard", threading.Lock())
+        neg_cache = self.__dict__.setdefault("_backfill_negative_cache", set())
+        with guard:
+            if eval_id in neg_cache:
+                return False
+
+        bt = self.backtester
+        if bt is None or not hasattr(bt, "ensure_ticker_diagnostics_for_evaluation"):
+            return False
+
+        with self._get_backfill_lock(eval_id):
+            if hasattr(self._db, "has_evaluation_ticker_metrics") and self._db.has_evaluation_ticker_metrics(eval_id):
+                return True
+            with guard:
+                if eval_id in neg_cache:
+                    return False
+            try:
+                ok = bool(bt.ensure_ticker_diagnostics_for_evaluation(self._db, eval_row))
+            except Exception as exc:
+                logger.debug("Lazy ticker diagnostics backfill failed for eval #%s: %s", eval_id, exc)
+                ok = False
+            if not ok:
+                with guard:
+                    neg_cache.add(eval_id)
+            return ok
+
+    def _get_evals_metadata_list(self, clean_id: str, limit: int = 25) -> List[Dict[str, Any]]:
+        if hasattr(self._db, "get_model_evaluations_metadata"):
+            return list(self._db.get_model_evaluations_metadata(clean_id, limit=limit) or [])
+        if hasattr(self._db, "get_model_evaluations"):
+            out: List[Dict[str, Any]] = []
+            for e in self._db.get_model_evaluations(clean_id, limit=limit) or []:
+                ec = dict(e)
+                eid = int(ec["id"]) if ec.get("id") else 0
+                ec["has_ticker_metrics"] = bool(
+                    eid
+                    and hasattr(self._db, "has_evaluation_ticker_metrics")
+                    and self._db.has_evaluation_ticker_metrics(eid)
+                )
+                out.append(ec)
+            return out
+        return []
+
+    def _resolve_eval_with_ticker_metrics(
+        self,
+        run_id: str,
+        evaluation_id: Optional[int] = None,
+        evals_meta: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolves a persisted evaluation row for run_id and lazily backfills ticker rows if needed.
+
+        - If explicit `evaluation_id` is passed and not found or belongs to another model, returns None.
+        - Otherwise prefers the newest evaluation (evals[0]) and attempts backfill on it first
+          (skipping ensembles) before falling back to an older evaluation with ticker metrics.
+        """
+        clean_id = _normalize_eval_run_id(run_id)
+        if not clean_id or ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+            return None
+
+        if evaluation_id is not None:
+            ev: Optional[Dict[str, Any]] = None
+            if hasattr(self._db, "get_model_evaluation_by_id"):
+                ev = self._db.get_model_evaluation_by_id(int(evaluation_id))
+            if not ev or str(ev.get("config_id")) != clean_id:
+                return None
+            eval_id = int(ev["id"])
+            if hasattr(self._db, "has_evaluation_ticker_metrics") and not self._db.has_evaluation_ticker_metrics(eval_id):
+                self._run_lazy_backfill(ev)
+            return ev
+
+        evals = evals_meta if evals_meta is not None else self._get_evals_metadata_list(clean_id, limit=25)
+        if not evals:
+            return None
+
+        # Prefer newest evaluation first: check if it has rows or can be lazily backfilled (single only)
+        newest = evals[0]
+        if newest.get("has_ticker_metrics"):
+            return newest
+        if str(newest.get("kind") or "single") == "single":
+            if self._run_lazy_backfill(newest):
+                newest["has_ticker_metrics"] = True
+                return newest
+
+        # Fallback to the most recent older evaluation that already has ticker metrics
+        for ev in evals[1:]:
+            if ev.get("has_ticker_metrics"):
+                return ev
+
+        # Return newest even if unavailable so caller can report accurate window metadata
+        return newest
+
+    def get_model_ticker_diagnostics(
+        self,
+        run_id: str,
+        evaluation_id: Optional[int] = None,
+        horizon: Optional[str] = None,
+        min_obs: Optional[int] = None,
+        sector: Optional[str] = None,
+        region: Optional[str] = None,
+        tier: Optional[str] = None,
+        search: Optional[str] = None,
+        filter_by_min_obs: bool = False,
+    ) -> Dict[str, Any]:
+        """Returns persisted per-ticker accuracy diagnostics, cohorts, and filtered rows for an evaluation."""
+        clean_id = _normalize_eval_run_id(run_id)
+        if not clean_id or ".." in clean_id or clean_id.startswith("/") or clean_id.startswith("\\"):
+            return {"ok": False, "error": f"Model run '{run_id}' not found."}
+
+        evals_meta = self._get_evals_metadata_list(clean_id, limit=25)
+        eval_row = self._resolve_eval_with_ticker_metrics(
+            clean_id, evaluation_id=evaluation_id, evals_meta=evals_meta
+        )
+        if evaluation_id is not None and eval_row is None:
+            return {
+                "ok": False,
+                "error": f"Evaluation #{evaluation_id} not found for model '{clean_id}'.",
+            }
+
+        def _format_evals_hist() -> List[Dict[str, Any]]:
+            return [
+                {
+                    "id": int(e["id"]),
+                    "window_start": e.get("window_start"),
+                    "window_end": e.get("window_end"),
+                    "trading_days": e.get("trading_days"),
+                    "screen_mode": e.get("screen_mode"),
+                    "ranking_mode": e.get("ranking_mode"),
+                    "created_at": e.get("created_at"),
+                    "has_ticker_metrics": bool(e.get("has_ticker_metrics")),
+                }
+                for e in evals_meta
+                if e.get("id")
+            ]
+
+        if eval_row is None:
+            return {
+                "ok": True,
+                "available": False,
+                "run_id": clean_id,
+                "message": "No rolling backtest evaluation found for this model yet. Run a backtest to generate per-ticker accuracy diagnostics.",
+                "available_horizons": [],
+                "rows": [],
+                "summary": None,
+                "evaluations_history": _format_evals_hist(),
+            }
+
+        eval_id = int(eval_row["id"])
+        avail_h = (
+            self._db.get_evaluation_horizons_with_ticker_metrics(eval_id)
+            if hasattr(self._db, "get_evaluation_horizons_with_ticker_metrics")
+            else []
+        )
+        avail_h.sort(key=lambda h: int(h[:-1]) if h[:-1].isdigit() else 999)
+        if avail_h:
+            for e in evals_meta:
+                if e.get("id") and int(e["id"]) == eval_id:
+                    e["has_ticker_metrics"] = True
+                    break
+
+        evals_hist = _format_evals_hist()
+        if not avail_h:
+            return {
+                "ok": True,
+                "available": False,
+                "run_id": clean_id,
+                "evaluation_id": eval_id,
+                "window_start": eval_row.get("window_start"),
+                "window_end": eval_row.get("window_end"),
+                "message": "Per-ticker diagnostics are not persisted for this older evaluation (cache file unavailable). Re-run backtest to generate and persist full ticker history.",
+                "available_horizons": [],
+                "rows": [],
+                "summary": (eval_row.get("metrics") or {}).get("ticker_diagnostics_summary"),
+                "evaluations_history": evals_hist,
+            }
+
+        req_h = str(horizon or "").strip()
+        target_h = req_h if req_h in avail_h else ("2d" if "2d" in avail_h else avail_h[0])
+        stored_summary = (eval_row.get("metrics") or {}).get("ticker_diagnostics_summary") or {}
+        if stored_summary.get("min_obs"):
+            default_min_obs = int(stored_summary["min_obs"])
+        else:
+            td = int(eval_row.get("trading_days") or 63)
+            default_min_obs = 15 if td >= 40 else max(3, int(math.floor(0.35 * td)))
+        eff_min_obs = max(1, int(min_obs)) if min_obs is not None else default_min_obs
+
+        # Single SQL query per request; reclassify dynamically for eff_min_obs and filter in Python
+        raw_h_rows = self._db.get_evaluation_ticker_metrics(eval_id, horizon=target_h)
+        all_h_rows = _reclassify_rows_for_min_obs_safe(raw_h_rows, eff_min_obs)
+        horizon_summary = build_horizon_summary_from_rows(
+            all_h_rows, horizon=target_h, min_obs=eff_min_obs
+        )
+
+        sec_f = str(sector or "").strip().lower()
+        reg_f = str(region or "").strip().upper()
+        tier_f = str(tier or "").strip().lower()
+        search_f = str(search or "").strip().upper()
+
+        filtered_rows: List[Dict[str, Any]] = []
+        for r in all_h_rows:
+            if filter_by_min_obs and int(r.get("n_obs") or 0) < eff_min_obs:
+                continue
+            if sec_f and sec_f != "all" and str(r.get("sector") or "").strip().lower() != sec_f:
+                continue
+            if reg_f and reg_f != "ALL" and str(r.get("region") or "").strip().upper() != reg_f:
+                continue
+            if tier_f and tier_f != "all" and str(r.get("accuracy_tier") or "").strip().lower() != tier_f:
+                continue
+            if search_f:
+                if (
+                    search_f not in str(r.get("ticker") or "").upper()
+                    and search_f not in str(r.get("name") or "").upper()
+                    and search_f not in str(r.get("sector") or "").upper()
+                ):
+                    continue
+            filtered_rows.append(r)
+
+        return {
+            "ok": True,
+            "available": True,
+            "run_id": clean_id,
+            "evaluation_id": eval_id,
+            "window_start": eval_row.get("window_start"),
+            "window_end": eval_row.get("window_end"),
+            "trading_days": eval_row.get("trading_days"),
+            "queries_per_date": eval_row.get("queries_per_date"),
+            "screen_mode": eval_row.get("screen_mode"),
+            "ranking_mode": eval_row.get("ranking_mode"),
+            "position_mode": eval_row.get("position_mode"),
+            "available_horizons": avail_h,
+            "horizon": target_h,
+            "min_obs": eff_min_obs,
+            "summary": horizon_summary,
+            "rows": filtered_rows,
+            "total_rows": len(all_h_rows),
+            "filtered_count": len(filtered_rows),
+            "evaluations_history": evals_hist,
+        }
+
+    def compare_models_ticker_diagnostics(
+        self,
+        run_a: str,
+        run_b: str,
+        horizon: Optional[str] = None,
+        min_obs: int = 15,
+        eval_id_a: Optional[int] = None,
+        eval_id_b: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Compares per-ticker and cohort accuracy side-by-side between two evaluated models."""
+        clean_a = _normalize_eval_run_id(run_a)
+        clean_b = _normalize_eval_run_id(run_b)
+        if not clean_a or not clean_b:
+            return {"ok": False, "error": "Both 'run_a' and 'run_b' are required."}
+
+        ev_a = self._resolve_eval_with_ticker_metrics(clean_a, evaluation_id=eval_id_a)
+        ev_b = self._resolve_eval_with_ticker_metrics(clean_b, evaluation_id=eval_id_b)
+        if ev_a is None:
+            return {"ok": False, "error": f"No persisted ticker diagnostics found for '{clean_a}'."}
+        if ev_b is None:
+            return {"ok": False, "error": f"No persisted ticker diagnostics found for '{clean_b}'."}
+
+        ha = self._db.get_evaluation_horizons_with_ticker_metrics(int(ev_a["id"]))
+        hb = self._db.get_evaluation_horizons_with_ticker_metrics(int(ev_b["id"]))
+        shared_h = sorted(
+            set(ha) & set(hb),
+            key=lambda h: int(h[:-1]) if h[:-1].isdigit() else 999,
+        )
+        if not shared_h:
+            return {
+                "ok": False,
+                "error": f"No shared horizons with persisted ticker diagnostics between '{clean_a}' and '{clean_b}'.",
+            }
+
+        req_h = str(horizon or "").strip()
+        target_h = req_h if req_h in shared_h else ("2d" if "2d" in shared_h else shared_h[0])
+        rows_a = self._db.get_evaluation_ticker_metrics(int(ev_a["id"]), horizon=target_h)
+        rows_b = self._db.get_evaluation_ticker_metrics(int(ev_b["id"]), horizon=target_h)
+
+        comp = compare_model_ticker_diagnostics(
+            rows_a=rows_a,
+            rows_b=rows_b,
+            label_a=clean_a,
+            label_b=clean_b,
+            horizon=target_h,
+            min_obs=max(1, int(min_obs)),
+        )
+        window_mismatch = bool(
+            ev_a.get("window_start") != ev_b.get("window_start")
+            or ev_a.get("window_end") != ev_b.get("window_end")
+        )
+        return {
+            "ok": True,
+            "run_a": clean_a,
+            "run_b": clean_b,
+            "eval_a": {
+                "id": ev_a["id"],
+                "window_start": ev_a.get("window_start"),
+                "window_end": ev_a.get("window_end"),
+                "screen_mode": ev_a.get("screen_mode"),
+            },
+            "eval_b": {
+                "id": ev_b["id"],
+                "window_start": ev_b.get("window_start"),
+                "window_end": ev_b.get("window_end"),
+                "screen_mode": ev_b.get("screen_mode"),
+            },
+            "window_mismatch": window_mismatch,
+            "available_horizons": shared_h,
+            "horizon": target_h,
+            "comparison": comp,
+        }
+
+    def get_ticker_reliability(
+        self,
+        ticker: str,
+        config_id: Optional[str] = None,
+        horizon: Optional[str] = None,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """Returns persisted historical accuracy reliability summary for one ticker (fast SQL only)."""
+        if not hasattr(self._db, "get_ticker_reliability_history"):
+            return {"ticker": str(ticker).upper(), "available": False, "latest": None, "history": [], "windows_count": 0}
+        raw_cfg = config_id or self.active_run_id
+        target_cfg = None if (not raw_cfg or raw_cfg == "all") else _normalize_eval_run_id(raw_cfg)
+        return self._db.get_ticker_reliability_history(
+            ticker=ticker,
+            config_id=target_cfg,
+            horizon=horizon,
+            limit=limit,
+        )
+
+    def get_tickers_reliability_batch(
+        self,
+        tickers: List[str],
+        config_id: Optional[str] = None,
+        horizon: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fast batch lookup of persisted reliability stats for Screener rows (fast SQL only)."""
+        if not tickers or not hasattr(self._db, "get_tickers_reliability_batch"):
+            return {}
+        raw_cfg = config_id or self.active_run_id
+        target_cfg = None if (not raw_cfg or raw_cfg == "all") else _normalize_eval_run_id(raw_cfg)
+        return self._db.get_tickers_reliability_batch(
+            tickers=tickers,
+            config_id=target_cfg,
+            horizon=horizon,
+        )
 
     def set_active_model(
         self, run_id: str, promote_to_root: bool = False
@@ -737,6 +1156,8 @@ class MLStockBridge:
                 force_recompute=force_recompute,
                 job_ctx=job_ctx,
             )
+            if isinstance(eval_res, dict):
+                eval_res = {k: v for k, v in eval_res.items() if not str(k).startswith("_")}
             results[run_id] = eval_res
 
         if job_ctx and getattr(job_ctx, "update", None):
@@ -896,7 +1317,7 @@ class MLStockBridge:
         model_run: Optional[str] = None,
         interval: str = "1d",
     ) -> Dict[str, Any]:
-        return self.market_data.get_stock_detail(
+        detail = self.market_data.get_stock_detail(
             db=self._db,
             ticker=ticker,
             bars_limit=bars_limit,
@@ -904,6 +1325,16 @@ class MLStockBridge:
             model_run=model_run,
             interval=interval,
         )
+        try:
+            rel_cfg = (model_run if (model_run and model_run != "all") else None) or self.active_run_id
+            detail["reliability"] = self.get_ticker_reliability(
+                ticker=ticker,
+                config_id=rel_cfg,
+            )
+        except Exception as exc:
+            logger.debug("Could not attach ticker reliability for %s: %s", ticker, exc)
+            detail["reliability"] = {"ticker": str(ticker).upper(), "available": False, "latest": None, "history": [], "windows_count": 0}
+        return detail
 
     def run_stock_prediction(
         self,

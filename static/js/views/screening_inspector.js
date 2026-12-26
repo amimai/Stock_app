@@ -15,6 +15,8 @@ import {
   fmtWinProb,
   fmtConviction,
   fmtTermStructure,
+  renderTickerReliabilityBadge,
+  RELIABILITY_OVERFIT_CAVEAT,
 } from "../formatters.js";
 import { loadOverview, renderScreeningHistory } from "./dashboard.js";
 import { openStockDetail } from "./stock_detail.js";
@@ -313,6 +315,8 @@ export function renderScreenRunInspector() {
 
   const theadRow = document.getElementById("screenInspectorTheadRow");
   const tbody = document.getElementById("screenInspectorTbody");
+  const relMap = run.ticker_reliability || {};
+  const relThTitle = escapeHtml(`Historical rolling backtest reliability for this ticker. ${RELIABILITY_OVERFIT_CAVEAT}`);
 
   if (tab === "volatility") {
     if (theadRow) {
@@ -327,11 +331,12 @@ export function renderScreenRunInspector() {
         <th>Median (50%)</th>
         <th>Upside (90%)</th>
         <th>Conviction</th>
+        <th title="${relThTitle}">Reliability</th>
         <th>Action</th>
       `;
     }
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
       return;
     }
     tbody.innerHTML = rows
@@ -364,6 +369,7 @@ export function renderScreenRunInspector() {
           <td class="col-nowrap font-mono">${p50Str}</td>
           <td class="col-nowrap font-mono">${p90Str}</td>
           <td class="col-nowrap">${fmtConviction(r.conviction_score)}</td>
+          <td class="col-nowrap">${renderTickerReliabilityBadge(relMap[String(r.ticker || "").toUpperCase()], { compact: true })}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Cone</button>
@@ -392,12 +398,13 @@ export function renderScreenRunInspector() {
         <th>Term</th>
         <th>Sector Alpha</th>
         <th>80% Range</th>
+        <th title="${relThTitle}">Reliability</th>
         <th>Action</th>
       `;
     }
 
     if (!rows.length) {
-      const totalColSpan = 9 + milestones.length + (isMultiPass ? 1 : 0);
+      const totalColSpan = 10 + milestones.length + (isMultiPass ? 1 : 0);
       tbody.innerHTML = `<tr><td colspan="${totalColSpan}" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
       return;
     }
@@ -464,6 +471,7 @@ export function renderScreenRunInspector() {
           <td class="col-nowrap">${fmtTermStructure(r.term_aligned ?? r.is_term_aligned ?? r.aligned)}</td>
           <td class="col-nowrap">${sectorAlphaHtml}</td>
           <td class="text-muted col-nowrap range-span font-mono">${p10Str}–${p90Str}</td>
+          <td class="col-nowrap">${renderTickerReliabilityBadge(relMap[String(r.ticker || "").toUpperCase()], { compact: true })}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Cone</button>

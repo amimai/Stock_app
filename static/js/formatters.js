@@ -528,3 +528,85 @@ export function fmtTermStructure(termAligned) {
   }
   return '<span class="text-muted">--</span>';
 }
+
+export const RELIABILITY_OVERFIT_CAVEAT =
+  "Historical 63-day sample — treat as diagnostic context, not a hard exclusion rule, to avoid overfitting.";
+
+export function renderAccuracyTierBadge(tier) {
+  const t = String(tier || "neutral").toLowerCase();
+  const label =
+    t === "strong"
+      ? "Accurate"
+      : t === "weak"
+      ? "Inaccurate"
+      : t === "insufficient"
+      ? "Low n"
+      : "Neutral";
+  const cls =
+    t === "strong"
+      ? "tier-strong"
+      : t === "weak"
+      ? "tier-weak"
+      : t === "insufficient"
+      ? "tier-insufficient"
+      : "tier-neutral";
+  return `<span class="tier-badge ${cls}">${label}</span>`;
+}
+
+export function renderTickerReliabilityBadge(rel, { clickable = false, compact = false } = {}) {
+  if (!rel || (rel.available === false && !rel.latest)) {
+    return '<span class="text-muted" title="No persisted rolling backtest history for this ticker yet.">--</span>';
+  }
+  const rec = rel.latest || rel;
+  const tier = String(rec.accuracy_tier || "neutral").toLowerCase();
+  const tierCls =
+    tier === "strong"
+      ? "tier-strong"
+      : tier === "weak"
+      ? "tier-weak"
+      : tier === "insufficient"
+      ? "tier-insufficient"
+      : "tier-neutral";
+
+  const ic = isFiniteNumeric(rec.ts_ic_spearman) ? Number(rec.ts_ic_spearman) : null;
+  const icShrunk = isFiniteNumeric(rec.ic_shrunk) ? Number(rec.ic_shrunk) : null;
+  const hr = isFiniteNumeric(rec.dir_hit_rate) ? Number(rec.dir_hit_rate) : null;
+  const bhr = isFiniteNumeric(rec.balanced_hit_rate) ? Number(rec.balanced_hit_rate) : null;
+  const cov = isFiniteNumeric(rec.cov_80) ? Number(rec.cov_80) : null;
+  const nObs = Number(rec.n_obs || 0);
+  const wins = Number(rel.windows_count ?? rec.windows_count ?? 1);
+  const hLabel = rec.horizon || "2d";
+
+  let text = "";
+  if (tier === "insufficient") {
+    text = `Low n (${nObs})`;
+  } else {
+    const icStr = ic !== null ? `${ic >= 0 ? "+" : ""}${ic.toFixed(2)}` : "--";
+    const hrStr = hr !== null ? `${(hr * 100).toFixed(0)}%` : "--";
+    text = compact ? `IC ${icStr} · ${hrStr}` : `${hLabel} IC ${icStr} · ${hrStr} HR`;
+  }
+
+  const modelId = rec.config_id || rel.matched_config_id || rel.config_id || "";
+  const isFallbackModel = rel.is_active_model_match === false || rec.is_active_model_match === false;
+  const modelLine = modelId
+    ? `Model: ${modelId}${isFallbackModel ? " (fallback — no persisted eval for active model)" : ""}`
+    : isFallbackModel
+    ? "Model: fallback evaluated model (active model has no persisted eval)"
+    : null;
+
+  const tipParts = [
+    `Historical Backtest Reliability (${hLabel}, ${rec.window_start || "?"} to ${rec.window_end || "?"})`,
+    ...(modelLine ? [modelLine] : []),
+    `Obs: ${nObs}${isFiniteNumeric(rec.n_eff) ? ` (eff ${Number(rec.n_eff).toFixed(1)})` : ""} • Persisted Windows: ${wins}`,
+    `Spearman IC: ${ic !== null ? (ic >= 0 ? "+" : "") + ic.toFixed(3) : "--"}${icShrunk !== null ? ` (Shrunk: ${icShrunk >= 0 ? "+" : ""}${icShrunk.toFixed(3)})` : ""}`,
+    `Dir Hit Rate: ${hr !== null ? (hr * 100).toFixed(1) + "%" : "--"}${bhr !== null ? ` • Balanced HR: ${(bhr * 100).toFixed(1)}%` : ""}`,
+    `80% Cone Cov: ${cov !== null ? (cov * 100).toFixed(1) + "%" : "--"} • Top-K Picks: ${Number(rec.topk_picks || 0)}`,
+    `⚠ ${RELIABILITY_OVERFIT_CAVEAT}`,
+  ];
+  const safeTip = escapeHtml(tipParts.join("\n"));
+  if (clickable) {
+    return `<button type="button" class="reliability-badge ${tierCls} reliability-badge-btn" data-action="toggle-reliability-history" aria-expanded="false" title="${safeTip}">${escapeHtml(text)}</button>`;
+  }
+  return `<span class="reliability-badge ${tierCls}" title="${safeTip}">${escapeHtml(text)}</span>`;
+}
+

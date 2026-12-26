@@ -14,6 +14,9 @@ import {
   renderModelBadge,
   renderCategoryBadges,
   renderShortlistStar,
+  renderTickerReliabilityBadge,
+  renderAccuracyTierBadge,
+  RELIABILITY_OVERFIT_CAVEAT,
 } from "../formatters.js";
 import { loadOverview } from "./dashboard.js";
 
@@ -234,6 +237,8 @@ export function renderStockDetailView() {
   const companyEl = document.getElementById("detailCompanyName");
   if (companyEl) companyEl.textContent = st.name || st.ticker;
 
+  renderDetailReliabilityBadge(st.reliability);
+
   // Update shortlist toggle button state
   syncShortlistButtonStates(st.ticker);
 
@@ -287,6 +292,87 @@ export function renderStockDetailView() {
 
   renderStockPredictionsSideMenu();
   renderStockChartsAndMilestones();
+}
+
+export function renderDetailReliabilityBadge(rel) {
+  const wrap = document.getElementById("detailReliabilityBadgeWrap");
+  const histPanel = document.getElementById("detailReliabilityHistoryPanel");
+  if (!wrap) return;
+
+  if (!rel || !rel.available || !rel.latest) {
+    wrap.innerHTML = "";
+    if (histPanel) {
+      histPanel.innerHTML = "";
+      histPanel.classList.add("hidden");
+    }
+    return;
+  }
+
+  wrap.innerHTML = renderTickerReliabilityBadge(rel, { clickable: true });
+  if (histPanel) {
+    histPanel.classList.add("hidden");
+    const hist = Array.isArray(rel.history) ? rel.history : [];
+    const avgIc = isFiniteNumeric(rel.avg_ic_across_history)
+      ? `${Number(rel.avg_ic_across_history) >= 0 ? "+" : ""}${Number(rel.avg_ic_across_history).toFixed(3)}`
+      : "--";
+    const avgHr = isFiniteNumeric(rel.avg_hit_rate_across_history)
+      ? `${(Number(rel.avg_hit_rate_across_history) * 100).toFixed(1)}%`
+      : "--";
+    const rowsHtml = hist
+      .slice(0, 10)
+      .map((h) => {
+        const icS = isFiniteNumeric(h.ts_ic_spearman)
+          ? `${Number(h.ts_ic_spearman) >= 0 ? "+" : ""}${Number(h.ts_ic_spearman).toFixed(3)}`
+          : "--";
+        const hrS = isFiniteNumeric(h.dir_hit_rate) ? `${(Number(h.dir_hit_rate) * 100).toFixed(1)}%` : "--";
+        const bhrS = isFiniteNumeric(h.balanced_hit_rate) ? `${(Number(h.balanced_hit_rate) * 100).toFixed(1)}%` : "--";
+        const covS = isFiniteNumeric(h.cov_80) ? `${(Number(h.cov_80) * 100).toFixed(0)}%` : "--";
+        return `
+          <tr>
+            <td class="col-nowrap font-mono">${escapeHtml(h.window_start || "")}→${escapeHtml(h.window_end || "")}</td>
+            <td class="col-nowrap" style="max-width:130px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(h.config_id || "")}">${escapeHtml(h.config_id || "")}</td>
+            <td class="col-nowrap font-mono">${escapeHtml(h.horizon || "")}</td>
+            <td class="col-nowrap font-mono">${h.n_obs ?? 0}</td>
+            <td class="col-nowrap font-mono">${icS}</td>
+            <td class="col-nowrap font-mono">${hrS} (${bhrS})</td>
+            <td class="col-nowrap font-mono">${covS}</td>
+            <td class="col-nowrap">${renderAccuracyTierBadge(h.accuracy_tier)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    histPanel.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+        <strong>Persisted Backtest Reliability History (${rel.windows_count || 1} window${(rel.windows_count || 1) === 1 ? "" : "s"} • Avg IC ${avgIc} • Avg HR ${avgHr})</strong>
+        <button type="button" class="btn btn-xs btn-secondary" data-action="close-reliability-history">Close</button>
+      </div>
+      <div class="diag-caveat-bar" style="margin-bottom:8px;">⚠ ${escapeHtml(rel.caveat || RELIABILITY_OVERFIT_CAVEAT)}</div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr><th>Window</th><th>Model</th><th>Hor</th><th>Obs</th><th>Spearman IC</th><th>Dir HR (Bal)</th><th>80% Cov</th><th>Tier</th></tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  const toggleBtn = wrap.querySelector('[data-action="toggle-reliability-history"]');
+  if (histPanel) {
+    histPanel.querySelector('[data-action="close-reliability-history"]')?.addEventListener("click", () => {
+      histPanel.classList.add("hidden");
+      toggleBtn?.setAttribute?.("aria-expanded", "false");
+    });
+  }
+
+  toggleBtn?.addEventListener("click", () => {
+    if (!histPanel) return;
+    histPanel.classList.toggle("hidden");
+    const isExpanded = !histPanel.classList.contains("hidden");
+    toggleBtn.setAttribute?.("aria-expanded", isExpanded ? "true" : "false");
+  });
 }
 
 export function renderStockPredictionsSideMenu() {

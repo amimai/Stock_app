@@ -28,6 +28,7 @@ from stock_app.market_data import (
     validate_universe_name,
 )
 from stock_app.serialization import safe_json_bytes, sanitize_for_json
+from stock_app.ticker_diagnostics import ticker_rows_to_csv
 
 if TYPE_CHECKING:
     from stock_app.bridge import MLStockBridge
@@ -43,9 +44,57 @@ ALLOWED_ENSEMBLE_RESOLUTIONS = frozenset({"1d", "1h", "dual_1d_1h"})
 ALLOWED_HORIZON_UNITS = frozenset({"d", "h"})
 ENSEMBLE_CONFIG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 OPTIMIZER_MODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+RELIABILITY_TICKER_RE = re.compile(r"^(?:\^[A-Z0-9][A-Z0-9._\-=]{0,30}|[A-Z0-9][A-Z0-9._\-=]{0,31})$")
+MAX_RELIABILITY_TICKERS = 500
 MAX_ENSEMBLE_NAME_LEN = 120
 MAX_ENSEMBLE_NOTES_LEN = 2000
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
+def _validate_reliability_ticker(raw_ticker: str) -> str:
+    sym = str(raw_ticker or "").strip().upper()
+    if (
+        not sym
+        or ".." in sym
+        or "/" in sym
+        or "\\" in sym
+        or "\x00" in sym
+        or sym.endswith(".")
+        or not RELIABILITY_TICKER_RE.fullmatch(sym)
+    ):
+        raise ValueError(f"Invalid ticker symbol: '{raw_ticker}'")
+    return sym
+
+
+def _attach_screening_reliability(bridge: Any, run_data: Any) -> Any:
+    """Attaches persisted ticker_reliability map onto a screening run dict (sync, async, or GET)."""
+    if not isinstance(run_data, dict):
+        return run_data
+    try:
+        res_obj = run_data.get("results") or {}
+        all_syms: set[str] = set()
+        for bucket_k in ("top_bullish", "top_bearish", "top_volatility", "indexes", "macro_assets", "macro"):
+            for row_item in (res_obj.get(bucket_k) or []):
+                sym = str((row_item or {}).get("ticker") or "").strip().upper()
+                if sym:
+                    all_syms.add(sym)
+        screen_res = str(run_data.get("resolution") or run_data.get("interval") or "1d").strip().lower()
+        screen_hunit = str(run_data.get("horizon_unit") or "d").strip().lower()
+        if screen_res == "1h" or screen_hunit == "h":
+            # Do not silently attach daily 2d backtest badges onto hourly (1h) screens
+            run_data["ticker_reliability"] = {}
+            return run_data
+        if all_syms and hasattr(bridge, "get_tickers_reliability_batch"):
+            run_data["ticker_reliability"] = bridge.get_tickers_reliability_batch(
+                list(all_syms),
+                config_id=run_data.get("run_id") or getattr(bridge, "active_run_id", None),
+            )
+        else:
+            run_data["ticker_reliability"] = {}
+    except Exception as rel_exc:
+        logger.debug("Could not attach screening reliability map: %s", rel_exc)
+        run_data["ticker_reliability"] = {}
+    return run_data
 
 
 class PayloadTooLargeError(Exception):
@@ -465,8 +514,103 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     }
                 )
 
+            if path == "/api/models/compare-tickers":
+                run_a = qs.get("run_a", [""])[0].strip()
+                run_b = qs.get("run_b", [""])[0].strip()
+                horizon = qs.get("horizon", [""])[0].strip() or None
+                min_obs = int(qs.get("min_obs", ["15"])[0])
+                eval_id_a_raw = qs.get("eval_id_a", [""])[0].strip()
+                eval_id_b_raw = qs.get("eval_id_b", [""])[0].strip()
+                eval_id_a = int(eval_id_a_raw) if eval_id_a_raw else None
+                eval_id_b = int(eval_id_b_raw) if eval_id_b_raw else None
+                comp_res = self.bridge.compare_models_ticker_diagnostics(
+                    run_a=run_a,
+                    run_b=run_b,
+                    horizon=horizon,
+                    min_obs=min_obs,
+                    eval_id_a=eval_id_a,
+                    eval_id_b=eval_id_b,
+                )
+                if not comp_res.get("ok", True):
+                    return self._send_json(comp_res, status=HTTPStatus.BAD_REQUEST)
+                return self._send_json(comp_res)
+
+            if path == "/api/tickers/reliability":
+                raw_tickers = qs.get("tickers", [""])[0]
+                raw_parts = [t.strip() for t in raw_tickers.split(",") if t.strip()]
+                if len(raw_parts) > MAX_RELIABILITY_TICKERS:
+                    return self._send_error_json(
+                        f"Too many tickers requested (max {MAX_RELIABILITY_TICKERS}).",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                t_list = [_validate_reliability_ticker(t) for t in raw_parts]
+                config_id = qs.get("config_id", [""])[0].strip() or None
+                horizon = qs.get("horizon", [""])[0].strip() or None
+                history_flag = qs.get("history", ["0"])[0].strip().lower() in ("1", "true", "yes")
+                limit_raw = qs.get("limit", ["20"])[0].strip()
+                limit_val = max(1, min(200, int(limit_raw))) if limit_raw else 20
+                if len(t_list) == 1 and history_flag:
+                    rel = self.bridge.get_ticker_reliability(
+                        t_list[0], config_id=config_id, horizon=horizon, limit=limit_val
+                    )
+                    return self._send_json({"ok": True, "reliability": rel})
+                rel_map = self.bridge.get_tickers_reliability_batch(
+                    t_list, config_id=config_id, horizon=horizon
+                )
+                return self._send_json({"ok": True, "reliability": rel_map, "count": len(rel_map)})
+
             if path.startswith("/api/models/"):
                 sub_path = unquote(path[len("/api/models/") :]).strip()
+                if sub_path.endswith("/ticker-diagnostics"):
+                    diag_run_id = sub_path[: -len("/ticker-diagnostics")].strip("/")
+                    eval_id_raw = qs.get("evaluation_id", [""])[0].strip()
+                    eval_id = int(eval_id_raw) if eval_id_raw else None
+                    horizon = qs.get("horizon", [""])[0].strip() or None
+                    min_obs_raw = qs.get("min_obs", [""])[0].strip()
+                    min_obs = int(min_obs_raw) if min_obs_raw else None
+                    sector = qs.get("sector", [""])[0].strip() or None
+                    region = qs.get("region", [""])[0].strip() or None
+                    tier = qs.get("tier", [""])[0].strip() or None
+                    search = qs.get("search", [""])[0].strip() or None
+                    fmt = qs.get("format", ["json"])[0].strip().lower()
+                    diag_fn = self.bridge.get_model_ticker_diagnostics
+                    diag_kwargs = _filter_supported_kwargs(
+                        diag_fn,
+                        {
+                            "run_id": diag_run_id,
+                            "evaluation_id": eval_id,
+                            "horizon": horizon,
+                            "min_obs": min_obs,
+                            "sector": sector,
+                            "region": region,
+                            "tier": tier,
+                            "search": search,
+                            "filter_by_min_obs": bool(fmt == "csv" and min_obs is not None),
+                        },
+                    )
+                    diag_res = diag_fn(**diag_kwargs)
+                    if not diag_res.get("ok", True):
+                        return self._send_json(diag_res, status=HTTPStatus.NOT_FOUND)
+                    if fmt == "csv":
+                        if not diag_res.get("available"):
+                            return self._send_error_json(
+                                diag_res.get("message") or "Per-ticker diagnostics are not available for this model.",
+                                status=HTTPStatus.NOT_FOUND,
+                            )
+                        csv_text = ticker_rows_to_csv(diag_res.get("rows") or [])
+                        csv_bytes = csv_text.encode("utf-8")
+                        safe_fname = re.sub(r"[^a-zA-Z0-9_.\-]", "_", f"{diag_run_id}_{diag_res.get('horizon') or 'all'}_tickers.csv")
+                        self.send_response(int(HTTPStatus.OK))
+                        self.send_header("Content-Type", "text/csv; charset=utf-8")
+                        self.send_header("Content-Disposition", f'attachment; filename="{safe_fname}"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Length", str(len(csv_bytes)))
+                        self.end_headers()
+                        self.wfile.write(csv_bytes)
+                        return
+                    return self._send_json(diag_res)
+
                 if sub_path.endswith("/evaluations"):
                     eval_run_id = sub_path[: -len("/evaluations")].strip("/")
                     limit = int(qs.get("limit", ["25"])[0])
@@ -530,6 +674,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     return self._send_error_json(
                         f"Screening run #{run_id} not found.", status=HTTPStatus.NOT_FOUND
                     )
+                _attach_screening_reliability(self.bridge, run_data)
                 return self._send_json({"ok": True, "screening_run": run_data})
 
             if path.startswith("/api/prediction/"):
@@ -827,6 +972,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             "mode_comparison": eval_res.get("mode_comparison"),
                             "oos_metrics": eval_res.get("oos_metrics"),
                             "weights": eval_res.get("weights"),
+                            "ticker_diagnostics_summary": eval_res.get("ticker_diagnostics_summary"),
                         }
                         raw_top_k = eval_res.get("top_k")
                         if raw_top_k is None:
@@ -834,7 +980,17 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         eval_top_k = int(raw_top_k) if raw_top_k is not None else 5
                         raw_long_k = eval_res.get("long_k")
                         eval_long_k = int(raw_long_k) if raw_long_k is not None else eval_top_k
-                        self.db.save_model_evaluation(
+                        preview_tok = eval_res.get("preview_ticker_token")
+                        cached_rows: Optional[List[Dict[str, Any]]] = None
+                        if (
+                            preview_tok
+                            and getattr(self.bridge, "backtester", None) is not None
+                            and hasattr(self.bridge.backtester, "pop_or_get_preview_ticker_rows")
+                        ):
+                            cached_rows = self.bridge.backtester.pop_or_get_preview_ticker_rows(str(preview_tok))
+
+                        save_ev_fn = self.db.save_model_evaluation
+                        save_ev_kwargs: Dict[str, Any] = dict(
                             config_id=cfg["config_id"],
                             kind="ensemble",
                             window_start=str(eval_res["window_start"]),
@@ -857,6 +1013,24 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             short_k=int(eval_res.get("short_k", 0)),
                             short_borrow_rate=float(eval_res.get("short_borrow_rate", 0.005)),
                         )
+                        if cached_rows:
+                            save_ev_kwargs["ticker_rows"] = cached_rows
+                        filtered_ev_kwargs = _filter_supported_kwargs(save_ev_fn, save_ev_kwargs)
+                        saved_ev = save_ev_fn(**filtered_ev_kwargs)
+                        if (
+                            cached_rows
+                            and "ticker_rows" not in filtered_ev_kwargs
+                            and isinstance(saved_ev, dict)
+                            and saved_ev.get("id")
+                            and hasattr(self.db, "save_evaluation_ticker_metrics")
+                        ):
+                            self.db.save_evaluation_ticker_metrics(
+                                evaluation_id=int(saved_ev["id"]),
+                                config_id=cfg["config_id"],
+                                window_start=str(eval_res["window_start"]),
+                                window_end=str(eval_res.get("window_end", eval_res["window_start"])),
+                                ticker_rows=cached_rows,
+                            )
                     except Exception as eval_exc:
                         logger.warning("Failed persisting preview evaluation on ensemble save: %s", eval_exc)
 
@@ -1137,31 +1311,35 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     title_univ = (
                         universes if isinstance(universes, str) else ",".join(universes)
                     )
+                    bridge_ref = self.bridge
                     job = self.bridge.jobs.submit_job(
                         job_type="screening",
                         title=f"Market screen: {title_univ} ({ranking_mode})",
                         fn=lambda job_ctx: {
-                            "screening_run": self.bridge.run_market_screening(
-                                universe=str(universes)
-                                if isinstance(universes, str)
-                                else "all",
-                                universes=universes,
-                                top_n=top_n,
-                                min_price=min_price,
-                                min_adv_usd=min_adv_usd,
-                                interval=interval,
-                                refresh_data=refresh_data,
-                                save_all_screened=save_all,
-                                model_run=model_run,
-                                ensemble_members=ensemble_members,
-                                num_passes=num_passes,
-                                cohort_fraction=cohort_fraction,
-                                ranking_mode=ranking_mode,
-                                target_horizon=target_horizon,
-                                require_term_alignment=require_term_alignment,
-                                max_per_sector=max_per_sector,
-                                allow_partial_daily=allow_partial_daily,
-                                job_ctx=job_ctx,
+                            "screening_run": _attach_screening_reliability(
+                                bridge_ref,
+                                bridge_ref.run_market_screening(
+                                    universe=str(universes)
+                                    if isinstance(universes, str)
+                                    else "all",
+                                    universes=universes,
+                                    top_n=top_n,
+                                    min_price=min_price,
+                                    min_adv_usd=min_adv_usd,
+                                    interval=interval,
+                                    refresh_data=refresh_data,
+                                    save_all_screened=save_all,
+                                    model_run=model_run,
+                                    ensemble_members=ensemble_members,
+                                    num_passes=num_passes,
+                                    cohort_fraction=cohort_fraction,
+                                    ranking_mode=ranking_mode,
+                                    target_horizon=target_horizon,
+                                    require_term_alignment=require_term_alignment,
+                                    max_per_sector=max_per_sector,
+                                    allow_partial_daily=allow_partial_daily,
+                                    job_ctx=job_ctx,
+                                ),
                             )
                         },
                     )
@@ -1186,6 +1364,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         max_per_sector=max_per_sector,
                         allow_partial_daily=allow_partial_daily,
                     )
+                    _attach_screening_reliability(self.bridge, run_data)
                     return self._send_json({"ok": True, "screening_run": run_data})
 
             if path == "/api/cache/refresh":

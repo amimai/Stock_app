@@ -9,14 +9,51 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from stock_app.config import DB_PATH
 from stock_app.cones import to_yyyy_mm_dd
 from stock_app.serialization import safe_json_dumps, sanitize_for_json
+
+
+def _finite_float_or_none(val: Any) -> Optional[float]:
+    """Converts numeric/numpy scalars to native Python float or None if NaN/Inf/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Converts numeric/numpy scalars to native Python int safely."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        return int(f) if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _pick_preferred_horizon(horizons: List[str]) -> Optional[str]:
+    """Deterministically chooses a default horizon: 2d -> 1d -> 5d -> lowest numeric."""
+    cleaned = [str(h).strip() for h in horizons if str(h or "").strip()]
+    if not cleaned:
+        return None
+    for pref in ("2d", "1d", "5d"):
+        if pref in cleaned:
+            return pref
+    cleaned.sort(
+        key=lambda h: (int(h[:-1]) if len(h) >= 2 and h[:-1].isdigit() else 999999, h)
+    )
+    return cleaned[0]
 
 
 class StockAppDatabase:
@@ -165,6 +202,47 @@ class StockAppDatabase:
                     short_borrow_rate REAL NOT NULL DEFAULT 0.005
                 );
 
+                CREATE TABLE IF NOT EXISTS model_evaluation_ticker_metrics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    evaluation_id INTEGER NOT NULL,
+                    config_id TEXT NOT NULL,
+                    window_start TEXT NOT NULL,
+                    window_end TEXT NOT NULL,
+                    horizon TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    name TEXT,
+                    sector TEXT,
+                    universe TEXT,
+                    region TEXT,
+                    vol_bucket TEXT,
+                    n_obs INTEGER NOT NULL DEFAULT 0,
+                    n_eff REAL,
+                    ts_ic_spearman REAL,
+                    ts_ic_pearson REAL,
+                    ic_shrunk REAL,
+                    ic_t_stat REAL,
+                    dir_hit_rate REAL,
+                    balanced_hit_rate REAL,
+                    hit_rate_lift REAL,
+                    pred_pos_rate REAL,
+                    actual_pos_rate REAL,
+                    sign_bias REAL,
+                    mae REAL,
+                    mean_bias REAL,
+                    cov_80 REAL,
+                    mean_width_80 REAL,
+                    realized_vol REAL,
+                    topk_long_picks INTEGER NOT NULL DEFAULT 0,
+                    topk_short_picks INTEGER NOT NULL DEFAULT 0,
+                    topk_picks INTEGER NOT NULL DEFAULT 0,
+                    topk_win_rate REAL,
+                    topk_avg_ret REAL,
+                    topk_pnl_contrib REAL,
+                    accuracy_tier TEXT NOT NULL DEFAULT 'neutral',
+                    UNIQUE(evaluation_id, horizon, ticker),
+                    FOREIGN KEY (evaluation_id) REFERENCES model_evaluations(id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS shortlist (
                     ticker TEXT PRIMARY KEY,
                     name TEXT,
@@ -253,6 +331,18 @@ class StockAppDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_run_id ON predictions(run_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_screening_runs_run_id ON screening_runs(run_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_resolution ON predictions(resolution, ticker);")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_eval_ticker_eval_h "
+                "ON model_evaluation_ticker_metrics(evaluation_id, horizon);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_eval_ticker_sym "
+                "ON model_evaluation_ticker_metrics(ticker, config_id, horizon, evaluation_id DESC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_eval_ticker_cfg_h "
+                "ON model_evaluation_ticker_metrics(config_id, horizon, evaluation_id DESC);"
+            )
             conn.commit()
 
     def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -1133,6 +1223,7 @@ class StockAppDatabase:
         long_k: Optional[int] = None,
         short_k: int = 0,
         short_borrow_rate: float = 0.005,
+        ticker_rows: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         members_snap_json = (
@@ -1186,7 +1277,16 @@ class StockAppDatabase:
                     float(short_borrow_rate if short_borrow_rate is not None else 0.005),
                 ),
             )
-            eval_id = cur.lastrowid
+            eval_id = int(cur.lastrowid)
+            if ticker_rows:
+                self._insert_ticker_metrics_on_conn(
+                    conn=conn,
+                    evaluation_id=eval_id,
+                    config_id=str(config_id),
+                    window_start=str(window_start),
+                    window_end=str(window_end),
+                    ticker_rows=ticker_rows,
+                )
             conn.commit()
             row = conn.execute(
                 "SELECT * FROM model_evaluations WHERE id = ?", (eval_id,)
@@ -1225,6 +1325,693 @@ class StockAppDatabase:
                 (config_id, int(limit)),
             ).fetchall()
             return [self._row_to_model_evaluation(r) for r in rows]
+
+    def get_model_evaluations_metadata(
+        self, config_id: str, limit: int = 25
+    ) -> List[Dict[str, Any]]:
+        """Lightweight metadata-only query for evaluations (skips metrics_json & equity_curves_json)."""
+        with self._lock, self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    me.id,
+                    me.config_id,
+                    me.kind,
+                    me.created_at,
+                    me.window_start,
+                    me.window_end,
+                    me.trading_days,
+                    me.queries_per_date,
+                    me.top_k,
+                    me.is_strictly_oos,
+                    me.screen_mode,
+                    me.num_passes,
+                    me.cohort_fraction,
+                    me.ranking_mode,
+                    me.risk_free_rate,
+                    me.eval_source,
+                    me.position_mode,
+                    me.long_k,
+                    me.short_k,
+                    me.short_borrow_rate,
+                    EXISTS (
+                        SELECT 1 FROM model_evaluation_ticker_metrics tm
+                        WHERE tm.evaluation_id = me.id
+                    ) AS has_ticker_metrics
+                FROM model_evaluations me
+                WHERE me.config_id = ?
+                ORDER BY me.created_at DESC, me.id DESC
+                LIMIT ?
+                """,
+                (str(config_id), max(1, int(limit))),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                out.append(
+                    {
+                        "id": int(d["id"]),
+                        "config_id": d["config_id"],
+                        "kind": d.get("kind") or "single",
+                        "created_at": d["created_at"],
+                        "window_start": d["window_start"],
+                        "window_end": d["window_end"],
+                        "trading_days": int(d.get("trading_days", 63)),
+                        "queries_per_date": int(d.get("queries_per_date", 256)),
+                        "top_k": int(d.get("top_k", 5)),
+                        "is_strictly_oos": bool(d.get("is_strictly_oos", 1)),
+                        "screen_mode": d.get("screen_mode")
+                        or ("multi_pass" if int(d.get("num_passes") or 1) > 1 else "single"),
+                        "num_passes": int(d.get("num_passes") or 1),
+                        "cohort_fraction": float(d["cohort_fraction"])
+                        if d.get("cohort_fraction") is not None
+                        else 1.0,
+                        "ranking_mode": d.get("ranking_mode") or "q50",
+                        "risk_free_rate": float(d["risk_free_rate"])
+                        if d.get("risk_free_rate") is not None
+                        else 0.04,
+                        "eval_source": d.get("eval_source") or "rolling_backtest",
+                        "position_mode": d.get("position_mode") or "long_only",
+                        "long_k": int(d["long_k"])
+                        if d.get("long_k") is not None
+                        else int(d.get("top_k", 5)),
+                        "short_k": int(d.get("short_k") or 0),
+                        "short_borrow_rate": float(d["short_borrow_rate"])
+                        if d.get("short_borrow_rate") is not None
+                        else 0.005,
+                        "has_ticker_metrics": bool(d.get("has_ticker_metrics", 0)),
+                    }
+                )
+            return out
+
+    def get_model_evaluation_by_id(
+        self, evaluation_id: int
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM model_evaluations WHERE id = ?",
+                (int(evaluation_id),),
+            ).fetchone()
+            return self._row_to_model_evaluation(row) if row is not None else None
+
+    def update_model_evaluation_metrics(
+        self, evaluation_id: int, metrics: Dict[str, Any]
+    ) -> bool:
+        """Updates metrics_json for an existing evaluation (e.g., after lazy backfill)."""
+        with self._lock, self._connection() as conn:
+            cur = conn.execute(
+                "UPDATE model_evaluations SET metrics_json = ? WHERE id = ?",
+                (safe_json_dumps(metrics), int(evaluation_id)),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_ticker_metric(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "evaluation_id": row["evaluation_id"],
+            "config_id": row["config_id"],
+            "window_start": row["window_start"],
+            "window_end": row["window_end"],
+            "horizon": row["horizon"],
+            "ticker": row["ticker"],
+            "name": row["name"] or row["ticker"],
+            "sector": row["sector"] or "Unknown",
+            "universe": row["universe"] or "custom",
+            "region": row["region"] or "AMER",
+            "vol_bucket": row["vol_bucket"] or "mid",
+            "n_obs": int(row["n_obs"] or 0),
+            "n_eff": row["n_eff"],
+            "ts_ic_spearman": row["ts_ic_spearman"],
+            "ts_ic_pearson": row["ts_ic_pearson"],
+            "ic_shrunk": row["ic_shrunk"],
+            "ic_t_stat": row["ic_t_stat"],
+            "dir_hit_rate": row["dir_hit_rate"],
+            "balanced_hit_rate": row["balanced_hit_rate"],
+            "hit_rate_lift": row["hit_rate_lift"],
+            "pred_pos_rate": row["pred_pos_rate"],
+            "actual_pos_rate": row["actual_pos_rate"],
+            "sign_bias": row["sign_bias"],
+            "mae": row["mae"],
+            "mean_bias": row["mean_bias"],
+            "cov_80": row["cov_80"],
+            "mean_width_80": row["mean_width_80"],
+            "realized_vol": row["realized_vol"],
+            "topk_long_picks": int(row["topk_long_picks"] or 0),
+            "topk_short_picks": int(row["topk_short_picks"] or 0),
+            "topk_picks": int(row["topk_picks"] or 0),
+            "topk_win_rate": row["topk_win_rate"],
+            "topk_avg_ret": row["topk_avg_ret"],
+            "topk_pnl_contrib": row["topk_pnl_contrib"],
+            "accuracy_tier": row["accuracy_tier"] or "neutral",
+        }
+
+    @staticmethod
+    def _insert_ticker_metrics_on_conn(
+        conn: sqlite3.Connection,
+        evaluation_id: int,
+        config_id: str,
+        window_start: str,
+        window_end: str,
+        ticker_rows: List[Dict[str, Any]],
+    ) -> int:
+        """Sanitizes and inserts per-ticker rows onto an active SQLite connection/transaction."""
+        if not ticker_rows:
+            return 0
+        eval_id_int = int(evaluation_id)
+        params = []
+        for r in ticker_rows:
+            sym = str(r.get("ticker") or "").strip().upper()
+            h_key = str(r.get("horizon") or "").strip()
+            if not sym or not h_key:
+                continue
+            params.append(
+                (
+                    eval_id_int,
+                    str(config_id),
+                    str(window_start),
+                    str(window_end),
+                    h_key,
+                    sym,
+                    str(r.get("name") or sym),
+                    str(r.get("sector") or "Unknown"),
+                    str(r.get("universe") or "custom"),
+                    str(r.get("region") or "AMER"),
+                    str(r.get("vol_bucket") or "mid"),
+                    _safe_int(r.get("n_obs"), 0),
+                    _finite_float_or_none(r.get("n_eff")),
+                    _finite_float_or_none(r.get("ts_ic_spearman")),
+                    _finite_float_or_none(r.get("ts_ic_pearson")),
+                    _finite_float_or_none(r.get("ic_shrunk")),
+                    _finite_float_or_none(r.get("ic_t_stat")),
+                    _finite_float_or_none(r.get("dir_hit_rate")),
+                    _finite_float_or_none(r.get("balanced_hit_rate")),
+                    _finite_float_or_none(r.get("hit_rate_lift")),
+                    _finite_float_or_none(r.get("pred_pos_rate")),
+                    _finite_float_or_none(r.get("actual_pos_rate")),
+                    _finite_float_or_none(r.get("sign_bias")),
+                    _finite_float_or_none(r.get("mae")),
+                    _finite_float_or_none(r.get("mean_bias")),
+                    _finite_float_or_none(r.get("cov_80")),
+                    _finite_float_or_none(r.get("mean_width_80")),
+                    _finite_float_or_none(r.get("realized_vol")),
+                    _safe_int(r.get("topk_long_picks"), 0),
+                    _safe_int(r.get("topk_short_picks"), 0),
+                    _safe_int(r.get("topk_picks"), 0),
+                    _finite_float_or_none(r.get("topk_win_rate")),
+                    _finite_float_or_none(r.get("topk_avg_ret")),
+                    _finite_float_or_none(r.get("topk_pnl_contrib")),
+                    str(r.get("accuracy_tier") or "neutral"),
+                )
+            )
+        if not params:
+            return 0
+
+        conn.execute(
+            "DELETE FROM model_evaluation_ticker_metrics WHERE evaluation_id = ?",
+            (eval_id_int,),
+        )
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO model_evaluation_ticker_metrics (
+                evaluation_id, config_id, window_start, window_end, horizon,
+                ticker, name, sector, universe, region, vol_bucket,
+                n_obs, n_eff, ts_ic_spearman, ts_ic_pearson, ic_shrunk, ic_t_stat,
+                dir_hit_rate, balanced_hit_rate, hit_rate_lift, pred_pos_rate,
+                actual_pos_rate, sign_bias, mae, mean_bias, cov_80, mean_width_80,
+                realized_vol, topk_long_picks, topk_short_picks, topk_picks,
+                topk_win_rate, topk_avg_ret, topk_pnl_contrib, accuracy_tier
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?
+            )
+            """,
+            params,
+        )
+        return len(params)
+
+    def save_evaluation_ticker_metrics(
+        self,
+        evaluation_id: int,
+        config_id: str,
+        window_start: str,
+        window_end: str,
+        ticker_rows: List[Dict[str, Any]],
+    ) -> int:
+        """Persists full per-ticker accuracy rows for an evaluation inside one transaction."""
+        if not ticker_rows:
+            return 0
+        with self._lock, self._connection() as conn:
+            inserted = self._insert_ticker_metrics_on_conn(
+                conn=conn,
+                evaluation_id=int(evaluation_id),
+                config_id=str(config_id),
+                window_start=str(window_start),
+                window_end=str(window_end),
+                ticker_rows=ticker_rows,
+            )
+            conn.commit()
+            return inserted
+
+    def has_evaluation_ticker_metrics(self, evaluation_id: int) -> bool:
+        with self._lock, self._connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM model_evaluation_ticker_metrics WHERE evaluation_id = ? LIMIT 1",
+                (int(evaluation_id),),
+            ).fetchone()
+            return row is not None
+
+    def get_evaluation_ticker_metrics(
+        self,
+        evaluation_id: int,
+        horizon: Optional[str] = None,
+        min_obs: int = 0,
+        sector: Optional[str] = None,
+        region: Optional[str] = None,
+        tier: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = ["evaluation_id = ?"]
+        params: List[Any] = [int(evaluation_id)]
+        if horizon:
+            clauses.append("horizon = ?")
+            params.append(str(horizon).strip())
+        if min_obs and int(min_obs) > 0:
+            clauses.append("n_obs >= ?")
+            params.append(int(min_obs))
+        if sector and str(sector).strip().lower() not in ("all", ""):
+            clauses.append("LOWER(sector) = LOWER(?)")
+            params.append(str(sector).strip())
+        if region and str(region).strip().lower() not in ("all", ""):
+            clauses.append("UPPER(region) = UPPER(?)")
+            params.append(str(region).strip())
+        if tier and str(tier).strip().lower() not in ("all", ""):
+            clauses.append("LOWER(accuracy_tier) = LOWER(?)")
+            params.append(str(tier).strip())
+        if search and str(search).strip():
+            escaped = (
+                str(search)
+                .strip()
+                .upper()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
+            clauses.append(
+                "(UPPER(ticker) LIKE ? ESCAPE '\\' OR UPPER(name) LIKE ? ESCAPE '\\' OR UPPER(sector) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like, like])
+
+        where_sql = " AND ".join(clauses)
+        with self._lock, self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM model_evaluation_ticker_metrics
+                WHERE {where_sql}
+                ORDER BY
+                    CASE WHEN ic_shrunk IS NULL THEN 1 ELSE 0 END ASC,
+                    ic_shrunk DESC,
+                    n_obs DESC,
+                    ticker ASC
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_ticker_metric(r) for r in rows]
+
+    def get_evaluation_horizons_with_ticker_metrics(self, evaluation_id: int) -> List[str]:
+        with self._lock, self._connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT horizon FROM model_evaluation_ticker_metrics WHERE evaluation_id = ?",
+                (int(evaluation_id),),
+            ).fetchall()
+            return [str(r["horizon"]) for r in rows]
+
+    def get_latest_evaluation_with_ticker_metrics(
+        self, config_id: str
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT me.*
+                FROM model_evaluations me
+                WHERE me.config_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM model_evaluation_ticker_metrics tm
+                      WHERE tm.evaluation_id = me.id
+                  )
+                ORDER BY me.created_at DESC, me.id DESC
+                LIMIT 1
+                """,
+                (str(config_id),),
+            ).fetchone()
+            return self._row_to_model_evaluation(row) if row is not None else None
+
+    def get_ticker_reliability_history(
+        self,
+        ticker: str,
+        config_id: Optional[str] = None,
+        horizon: Optional[str] = None,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """Returns latest + historical persisted backtest accuracy for a single ticker."""
+        sym = str(ticker or "").strip().upper()
+        if not sym:
+            return {"ticker": "", "available": False, "latest": None, "history": [], "windows_count": 0}
+
+        eff_limit = max(1, min(200, int(limit) if limit is not None else 20))
+        req_cfg = str(config_id).strip() if config_id else None
+        req_h = str(horizon).strip() if horizon else None
+
+        with self._lock, self._connection() as conn:
+            # 1. Resolve target config_id (prefer requested_config_id, else latest evaluated model for this ticker)
+            matched_cfg: Optional[str] = None
+            if req_cfg:
+                if req_h:
+                    probe = conn.execute(
+                        """
+                        SELECT tm.config_id
+                        FROM model_evaluation_ticker_metrics tm
+                        JOIN model_evaluations me ON me.id = tm.evaluation_id
+                        WHERE tm.ticker = ? AND tm.config_id = ? AND tm.horizon = ?
+                        ORDER BY me.created_at DESC, tm.evaluation_id DESC
+                        LIMIT 1
+                        """,
+                        (sym, req_cfg, req_h),
+                    ).fetchone()
+                else:
+                    probe = conn.execute(
+                        """
+                        SELECT tm.config_id
+                        FROM model_evaluation_ticker_metrics tm
+                        JOIN model_evaluations me ON me.id = tm.evaluation_id
+                        WHERE tm.ticker = ? AND tm.config_id = ?
+                        ORDER BY me.created_at DESC, tm.evaluation_id DESC
+                        LIMIT 1
+                        """,
+                        (sym, req_cfg),
+                    ).fetchone()
+                if probe is not None:
+                    matched_cfg = str(probe["config_id"])
+
+            if matched_cfg is None:
+                if req_h:
+                    probe = conn.execute(
+                        """
+                        SELECT tm.config_id
+                        FROM model_evaluation_ticker_metrics tm
+                        JOIN model_evaluations me ON me.id = tm.evaluation_id
+                        WHERE tm.ticker = ? AND tm.horizon = ?
+                        ORDER BY me.created_at DESC, tm.evaluation_id DESC
+                        LIMIT 1
+                        """,
+                        (sym, req_h),
+                    ).fetchone()
+                else:
+                    probe = conn.execute(
+                        """
+                        SELECT tm.config_id
+                        FROM model_evaluation_ticker_metrics tm
+                        JOIN model_evaluations me ON me.id = tm.evaluation_id
+                        WHERE tm.ticker = ?
+                        ORDER BY me.created_at DESC, tm.evaluation_id DESC
+                        LIMIT 1
+                        """,
+                        (sym,),
+                    ).fetchone()
+                if probe is None:
+                    return {
+                        "ticker": sym,
+                        "available": False,
+                        "requested_config_id": req_cfg,
+                        "latest": None,
+                        "history": [],
+                        "windows_count": 0,
+                    }
+                matched_cfg = str(probe["config_id"])
+
+            # 2. Resolve target horizon BEFORE applying LIMIT (prefer 2d -> 1d -> 5d -> lowest numeric)
+            target_h = req_h
+            if not target_h:
+                latest_eval_row = conn.execute(
+                    """
+                    SELECT tm.evaluation_id
+                    FROM model_evaluation_ticker_metrics tm
+                    JOIN model_evaluations me ON me.id = tm.evaluation_id
+                    WHERE tm.ticker = ? AND tm.config_id = ?
+                    ORDER BY me.created_at DESC, tm.evaluation_id DESC
+                    LIMIT 1
+                    """,
+                    (sym, matched_cfg),
+                ).fetchone()
+                h_avail: List[str] = []
+                if latest_eval_row is not None:
+                    h_rows = conn.execute(
+                        """
+                        SELECT DISTINCT horizon FROM model_evaluation_ticker_metrics
+                        WHERE evaluation_id = ? AND ticker = ?
+                        """,
+                        (int(latest_eval_row["evaluation_id"]), sym),
+                    ).fetchall()
+                    h_avail = [str(r["horizon"]) for r in h_rows]
+                if not h_avail:
+                    h_rows = conn.execute(
+                        """
+                        SELECT DISTINCT horizon FROM model_evaluation_ticker_metrics
+                        WHERE ticker = ? AND config_id = ?
+                        """,
+                        (sym, matched_cfg),
+                    ).fetchall()
+                    h_avail = [str(r["horizon"]) for r in h_rows]
+                target_h = _pick_preferred_horizon(h_avail)
+
+            if not target_h:
+                return {
+                    "ticker": sym,
+                    "available": False,
+                    "requested_config_id": req_cfg,
+                    "latest": None,
+                    "history": [],
+                    "windows_count": 0,
+                }
+
+            # 3. Query locked to (ticker, matched_cfg, target_h) BEFORE LIMIT
+            rows = conn.execute(
+                """
+                SELECT tm.*, me.created_at AS evaluated_at, me.trading_days, me.screen_mode
+                FROM model_evaluation_ticker_metrics tm
+                JOIN model_evaluations me ON me.id = tm.evaluation_id
+                WHERE tm.ticker = ? AND tm.config_id = ? AND tm.horizon = ?
+                ORDER BY me.created_at DESC, tm.evaluation_id DESC
+                LIMIT ?
+                """,
+                (sym, matched_cfg, target_h, eff_limit),
+            ).fetchall()
+
+        if not rows:
+            return {
+                "ticker": sym,
+                "available": False,
+                "requested_config_id": req_cfg,
+                "latest": None,
+                "history": [],
+                "windows_count": 0,
+            }
+
+        history: List[Dict[str, Any]] = []
+        for r in rows:
+            d = self._row_to_ticker_metric(r)
+            d["evaluated_at"] = r["evaluated_at"]
+            d["trading_days"] = int(r["trading_days"] or 63)
+            d["screen_mode"] = r["screen_mode"] or "single"
+            history.append(d)
+
+        latest = history[0]
+        # Deduplicate (window_start, window_end) keeping latest evaluation_id per window
+        deduped_windows: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for h_item in history:
+            w_key = (str(h_item["window_start"]), str(h_item["window_end"]))
+            if w_key not in deduped_windows:
+                deduped_windows[w_key] = h_item
+        unique_window_rows = list(deduped_windows.values())
+        ics = [float(h["ts_ic_spearman"]) for h in unique_window_rows if h.get("ts_ic_spearman") is not None]
+        hrs = [float(h["dir_hit_rate"]) for h in unique_window_rows if h.get("dir_hit_rate") is not None]
+        latest_trading_days = int(latest.get("trading_days") or 63)
+
+        return {
+            "ticker": sym,
+            "available": True,
+            "matched_config_id": matched_cfg,
+            "requested_config_id": req_cfg,
+            "is_active_model_match": bool(req_cfg and matched_cfg == req_cfg),
+            "horizon": target_h,
+            "latest": latest,
+            "windows_count": len(unique_window_rows),
+            "avg_ic_across_history": round(sum(ics) / len(ics), 4) if ics else None,
+            "avg_hit_rate_across_history": round(sum(hrs) / len(hrs), 4) if hrs else None,
+            "history": history,
+            "caveat": (
+                f"Based on rolling {latest_trading_days}-day historical backtest samples — use as diagnostic context "
+                "rather than a hard exclusion filter to avoid overfitting."
+            ),
+        }
+
+    def get_tickers_reliability_batch(
+        self,
+        tickers: List[str],
+        config_id: Optional[str] = None,
+        horizon: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fast batch lookup of latest persisted reliability stats for a list of tickers."""
+        clean = sorted({str(t or "").strip().upper() for t in (tickers or []) if str(t or "").strip()})
+        if not clean:
+            return {}
+
+        req_h = str(horizon).strip() if horizon else None
+        BATCH_CHUNK = 500
+
+        with self._lock, self._connection() as conn:
+            # Resolve target evaluation_id first (fast index lookup, filtered by horizon if specified)
+            eval_id: Optional[int] = None
+            matched_cfg: Optional[str] = None
+            if config_id:
+                if req_h:
+                    row = conn.execute(
+                        """
+                        SELECT me.id, me.config_id
+                        FROM model_evaluations me
+                        WHERE me.config_id = ?
+                          AND EXISTS (
+                              SELECT 1 FROM model_evaluation_ticker_metrics tm
+                              WHERE tm.evaluation_id = me.id AND tm.horizon = ?
+                          )
+                        ORDER BY me.created_at DESC, me.id DESC
+                        LIMIT 1
+                        """,
+                        (str(config_id), req_h),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT me.id, me.config_id
+                        FROM model_evaluations me
+                        WHERE me.config_id = ?
+                          AND EXISTS (
+                              SELECT 1 FROM model_evaluation_ticker_metrics tm
+                              WHERE tm.evaluation_id = me.id
+                          )
+                        ORDER BY me.created_at DESC, me.id DESC
+                        LIMIT 1
+                        """,
+                        (str(config_id),),
+                    ).fetchone()
+                if row is not None:
+                    eval_id = int(row["id"])
+                    matched_cfg = str(row["config_id"])
+
+            if eval_id is None:
+                if req_h:
+                    row = conn.execute(
+                        """
+                        SELECT me.id, me.config_id
+                        FROM model_evaluations me
+                        WHERE EXISTS (
+                            SELECT 1 FROM model_evaluation_ticker_metrics tm
+                            WHERE tm.evaluation_id = me.id AND tm.horizon = ?
+                        )
+                        ORDER BY me.created_at DESC, me.id DESC
+                        LIMIT 1
+                        """,
+                        (req_h,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT me.id, me.config_id
+                        FROM model_evaluations me
+                        WHERE EXISTS (
+                            SELECT 1 FROM model_evaluation_ticker_metrics tm
+                            WHERE tm.evaluation_id = me.id
+                        )
+                        ORDER BY me.created_at DESC, me.id DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                if row is None:
+                    return {}
+                eval_id = int(row["id"])
+                matched_cfg = str(row["config_id"])
+
+            # Determine horizon if not specified (deterministically sorted: 2d -> 1d -> 5d -> numeric)
+            target_h = req_h
+            if not target_h:
+                h_rows = conn.execute(
+                    "SELECT DISTINCT horizon FROM model_evaluation_ticker_metrics WHERE evaluation_id = ?",
+                    (eval_id,),
+                ).fetchall()
+                h_avail = [str(r["horizon"]) for r in h_rows]
+                target_h = _pick_preferred_horizon(h_avail)
+            if not target_h:
+                return {}
+
+            rows: List[sqlite3.Row] = []
+            hist_counts: Dict[str, int] = {}
+            for start_idx in range(0, len(clean), BATCH_CHUNK):
+                chunk = clean[start_idx : start_idx + BATCH_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT * FROM model_evaluation_ticker_metrics
+                        WHERE evaluation_id = ? AND horizon = ? AND ticker IN ({placeholders})
+                        """,
+                        [eval_id, target_h, *chunk],
+                    ).fetchall()
+                )
+                c_rows = conn.execute(
+                    f"""
+                    SELECT ticker, COUNT(DISTINCT window_start || ':' || window_end) AS wc
+                    FROM model_evaluation_ticker_metrics
+                    WHERE config_id = ? AND horizon = ? AND ticker IN ({placeholders})
+                    GROUP BY ticker
+                    """,
+                    [matched_cfg, target_h, *chunk],
+                ).fetchall()
+                for cr in c_rows:
+                    hist_counts[str(cr["ticker"])] = int(cr["wc"] or 1)
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            d = self._row_to_ticker_metric(r)
+            sym = d["ticker"]
+            out[sym] = {
+                "ticker": sym,
+                "config_id": matched_cfg,
+                "is_active_model_match": bool(config_id and matched_cfg == config_id),
+                "horizon": d["horizon"],
+                "window_start": d["window_start"],
+                "window_end": d["window_end"],
+                "n_obs": d["n_obs"],
+                "n_eff": d["n_eff"],
+                "ts_ic_spearman": d["ts_ic_spearman"],
+                "ic_shrunk": d["ic_shrunk"],
+                "ic_t_stat": d["ic_t_stat"],
+                "dir_hit_rate": d["dir_hit_rate"],
+                "balanced_hit_rate": d["balanced_hit_rate"],
+                "cov_80": d["cov_80"],
+                "topk_picks": d["topk_picks"],
+                "topk_win_rate": d["topk_win_rate"],
+                "topk_pnl_contrib": d["topk_pnl_contrib"],
+                "accuracy_tier": d["accuracy_tier"],
+                "windows_count": hist_counts.get(sym, 1),
+            }
+        return out
 
     def upsert_shortlist_item(
         self,

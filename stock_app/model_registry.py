@@ -1297,7 +1297,11 @@ class ModelRegistry:
         eval_map: Dict[str, Any] = {}
         if db is not None and hasattr(db, "get_latest_evaluations_map"):
             try:
-                eval_map = db.get_latest_evaluations_map() or {}
+                raw_eval_map = db.get_latest_evaluations_map() or {}
+                eval_map = {
+                    k: self._strip_heavy_eval_fields(v)
+                    for k, v in raw_eval_map.items()
+                }
             except Exception as exc:
                 logger.debug("Failed loading evaluations map: %s", exc)
 
@@ -1367,11 +1371,12 @@ class ModelRegistry:
                         if evaluations_limit is None
                         else max(0, int(evaluations_limit))
                     )
-                    evals = (
+                    raw_evals = (
                         db.get_model_evaluations(clean_id, limit=db_limit)
                         if hasattr(db, "get_model_evaluations")
                         else []
                     )
+                    evals = [self._strip_heavy_eval_fields(e) for e in (raw_evals or [])]
                     latest_eval = evals[0] if evals else None
                     metrics = (
                         (latest_eval.get("metrics") or {})
@@ -1531,14 +1536,15 @@ class ModelRegistry:
                         else max(0, int(evaluations_limit))
                     )
                     s_evals = db.get_model_evaluations(clean_id, limit=db_limit) or []
-                    evals_history = list(s_evals)
-                    if s_evals:
-                        r_3m = s_evals[0]
+                    evals_history = [self._strip_heavy_eval_fields(e) for e in s_evals]
+                    if evals_history:
+                        r_3m = evals_history[0]
                 except Exception:
                     pass
             if r_3m is None and hasattr(db, "get_latest_evaluations_map"):
                 try:
-                    r_3m = db.get_latest_evaluations_map().get(clean_id)
+                    raw_r3m = db.get_latest_evaluations_map().get(clean_id)
+                    r_3m = self._strip_heavy_eval_fields(raw_r3m)
                     if r_3m is not None and not evals_history:
                         evals_history = [r_3m]
                 except Exception:
@@ -1589,6 +1595,21 @@ class ModelRegistry:
                 active_eval.get("equity_curves") if isinstance(active_eval, dict) else None
             ),
         }
+
+    @staticmethod
+    def _strip_heavy_eval_fields(ev: Any) -> Any:
+        """Strips large ticker_diagnostics_summary blobs from catalog/detail evaluation payloads."""
+        if not isinstance(ev, dict):
+            return ev
+        metrics = ev.get("metrics")
+        if isinstance(metrics, dict) and "ticker_diagnostics_summary" in metrics:
+            ev_copy = dict(ev)
+            has_summary = bool(metrics.get("ticker_diagnostics_summary"))
+            m_copy = {k: v for k, v in metrics.items() if k != "ticker_diagnostics_summary"}
+            m_copy["has_ticker_diagnostics_summary"] = has_summary
+            ev_copy["metrics"] = m_copy
+            return ev_copy
+        return ev
 
     def get_model_evaluations_history(
         self,
