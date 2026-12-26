@@ -8,8 +8,18 @@
 import { apiFetch, showToast } from "./state.js";
 import { escapeHtml } from "./formatters.js";
 
-let activePollingInterval = null;
-let currentTrackingJobId = null;
+const POLL_INTERVAL_MS = 750;
+const MAX_CONSECUTIVE_POLL_ERRORS = 5;
+
+let activeSession = null;
+let nextSessionId = 1;
+
+function makeJobError(message, code, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  Object.assign(err, extra);
+  return err;
+}
 
 function ensureJobBannerEl() {
   let banner = document.getElementById("globalJobBanner");
@@ -17,17 +27,24 @@ function ensureJobBannerEl() {
     banner = document.createElement("div");
     banner.id = "globalJobBanner";
     banner.className = "job-banner hidden";
-    document.body.prepend(banner);
+    const topbar = typeof document.querySelector === "function"
+      ? document.querySelector(".topbar")
+      : null;
+    if (topbar && typeof topbar.insertAdjacentElement === "function") {
+      topbar.insertAdjacentElement("afterend", banner);
+    } else {
+      document.body.prepend(banner);
+    }
   }
   return banner;
 }
 
 export function hideJobBanner() {
-  if (activePollingInterval) {
-    clearInterval(activePollingInterval);
-    activePollingInterval = null;
+  if (activeSession) {
+    const prev = activeSession;
+    activeSession = null;
+    prev.dismiss();
   }
-  currentTrackingJobId = null;
   const banner = document.getElementById("globalJobBanner");
   if (banner) {
     banner.classList.add("hidden");
@@ -38,7 +55,7 @@ export function hideJobBanner() {
 /**
  * Renders or updates the live job progress banner.
  */
-export function updateJobBannerUI(job, onCancel) {
+export function updateJobBannerUI(job, onCancel, uiOpts = {}) {
   const banner = ensureJobBannerEl();
   if (!job) {
     banner.classList.add("hidden");
@@ -46,17 +63,30 @@ export function updateJobBannerUI(job, onCancel) {
   }
 
   banner.classList.remove("hidden");
+  const topbar = typeof document.querySelector === "function"
+    ? document.querySelector(".topbar")
+    : null;
+  if (topbar && typeof topbar.getBoundingClientRect === "function" && document.documentElement?.style) {
+    const h = Math.ceil(topbar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty("--topbar-height", `${h}px`);
+  }
   const rawProg = Number(job.progress || 0);
   const normProg = rawProg > 1.0 ? rawProg / 100.0 : rawProg;
   const progressPct = Math.max(0, Math.min(100, Math.round(normProg * 100)));
   const stepMsg = escapeHtml(job.message || job.step || job.status || "Processing background task...");
-  const durVal = job.elapsed_sec ?? job.duration_sec;
-  const elapsed = durVal !== undefined && durVal !== null && Number(durVal) > 0
-    ? `${Number(durVal).toFixed(1)}s`
-    : "--";
+  const isTerminal = job.status === "completed" || job.status === "failed" || job.status === "cancelled";
+  const durNum = Number(job.duration_sec);
+  const elapNum = Number(job.elapsed_sec);
+  const hasPosDur = Number.isFinite(durNum) && durNum > 0;
+  const hasPosElap = Number.isFinite(elapNum) && elapNum > 0;
+  const durVal = isTerminal
+    ? (hasPosDur ? durNum : (hasPosElap ? elapNum : null))
+    : (hasPosElap ? elapNum : (hasPosDur ? durNum : null));
+  const elapsed = durVal !== null ? `${durVal.toFixed(1)}s` : "--";
   const jobId = escapeHtml(job.job_id || job.id || "");
   const jobType = job.job_type || job.type || job.title || "TASK";
   const isActiveStatus = job.status === "running" || job.status === "pending" || job.status === "queued";
+  const cancelling = Boolean(uiOpts?.cancelling);
   const statusCls = job.status === "failed" ? "banner-failed" : job.status === "completed" ? "banner-completed" : "banner-running";
 
   banner.className = `job-banner ${statusCls}`;
@@ -82,7 +112,7 @@ export function updateJobBannerUI(job, onCancel) {
       <div class="job-banner-right">
         ${
           isActiveStatus
-            ? `<button type="button" class="btn btn-xs btn-cancel-job" id="btnCancelActiveJob">Cancel</button>`
+            ? `<button type="button" class="btn btn-xs btn-cancel-job" id="btnCancelActiveJob"${cancelling ? " disabled" : ""}>${cancelling ? "Cancelling..." : "Cancel"}</button>`
             : `<button type="button" class="btn btn-xs btn-secondary" id="btnDismissJobBanner">Dismiss</button>`
         }
       </div>
@@ -106,7 +136,7 @@ export function updateJobBannerUI(job, onCancel) {
  * Gracefully handles immediate synchronous responses as well.
  */
 export async function runTrackedJob(startPromiseOrJob, options = {}) {
-  const { onComplete, onError } = options;
+  const { onComplete, onError, suppressErrorToast = false } = options;
 
   let initialData = null;
   try {
@@ -118,7 +148,7 @@ export async function runTrackedJob(startPromiseOrJob, options = {}) {
     }
   } catch (err) {
     if (typeof onError === "function") onError(err);
-    else showToast(`Task failed: ${err.message}`, true);
+    else if (!suppressErrorToast) showToast(`Task failed: ${err.message}`, true);
     throw err;
   }
 
@@ -139,97 +169,228 @@ export async function runTrackedJob(startPromiseOrJob, options = {}) {
   }
 
   const jobId = resolvedJobId;
-  currentTrackingJobId = jobId;
 
-  async function handleCancel(idToCancel) {
-    const targetId = idToCancel || jobId;
-    const cancelBtn = document.getElementById("btnCancelActiveJob");
-    if (cancelBtn) {
-      cancelBtn.disabled = true;
-      cancelBtn.textContent = "Cancelling...";
-    }
-    try {
-      await apiFetch(`/api/jobs/${encodeURIComponent(targetId)}/cancel`, { method: "POST" });
-      showToast(`Cancellation requested for job #${targetId}`);
-    } catch (err) {
-      showToast(`Could not cancel job: ${err.message}`, true);
-      if (cancelBtn) {
-        cancelBtn.disabled = false;
-        cancelBtn.textContent = "Cancel";
-      }
-    }
+  // Supersede any previously active polling session before starting a new one
+  if (activeSession) {
+    const prev = activeSession;
+    activeSession = null;
+    prev.supersede(jobId);
   }
-
-  // Render initial banner state
-  updateJobBannerUI(job, handleCancel);
 
   return new Promise((resolve, reject) => {
     const startTime = Date.now();
+    const session = {
+      id: nextSessionId++,
+      jobId,
+      pollTimer: null,
+      hideTimer: null,
+      abortController: new AbortController(),
+      settled: false,
+      cancelling: false,
+      consecutiveErrors: 0,
+      clearTimers() {
+        if (this.pollTimer !== null) {
+          clearTimeout(this.pollTimer);
+          this.pollTimer = null;
+        }
+        if (this.hideTimer !== null) {
+          clearTimeout(this.hideTimer);
+          this.hideTimer = null;
+        }
+      },
+      supersede(newJobId) {
+        this.clearTimers();
+        this.abortController.abort();
+        if (!this.settled) {
+          this.settled = true;
+          reject(
+            makeJobError(
+              `Job #${this.jobId} tracking superseded by job #${newJobId}`,
+              "JOB_SUPERSEDED",
+              { superseded: true, jobId: this.jobId, supersededBy: newJobId }
+            )
+          );
+        }
+      },
+      dismiss() {
+        this.clearTimers();
+        this.abortController.abort();
+        if (!this.settled) {
+          this.settled = true;
+          reject(
+            makeJobError(`Job #${this.jobId} banner dismissed`, "JOB_DISMISSED", {
+              jobId: this.jobId,
+            })
+          );
+        }
+      },
+    };
+    activeSession = session;
 
-    async function poll() {
-      if (currentTrackingJobId !== jobId) {
-        // A newer job superseded this one
-        return;
+    const isCurrent = () => !session.settled && activeSession === session;
+
+    async function handleCancel(idToCancel) {
+      if (!isCurrent() || session.cancelling) return;
+      const targetId = idToCancel || jobId;
+      session.cancelling = true;
+      const cancelBtn = document.getElementById("btnCancelActiveJob");
+      if (cancelBtn) {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelling...";
       }
       try {
-        const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-        const latestJob = res.job;
-        if (!latestJob) {
-          throw new Error("Job details not found");
+        await apiFetch(`/api/jobs/${encodeURIComponent(targetId)}/cancel`, { method: "POST" });
+        if (isCurrent()) {
+          showToast(`Cancellation requested for job #${targetId}`);
         }
-
-        // Live client-side elapsed clock while job is queued/running
-        if (!Number(latestJob.elapsed_sec) && !Number(latestJob.duration_sec)) {
-          latestJob.elapsed_sec = (Date.now() - startTime) / 1000;
-        }
-
-        updateJobBannerUI(latestJob, handleCancel);
-
-        if (latestJob.status === "completed") {
-          clearInterval(activePollingInterval);
-          activePollingInterval = null;
-          showToast(`✓ Job #${jobId} completed successfully!`);
-          setTimeout(() => {
-            if (currentTrackingJobId === jobId) {
-              hideJobBanner();
-            }
-          }, 3500);
-
-          const finalResult = latestJob.result || latestJob;
-          if (typeof onComplete === "function") {
-            onComplete(finalResult);
+      } catch (err) {
+        if (isCurrent()) {
+          session.cancelling = false;
+          showToast(`Could not cancel job: ${err.message}`, true);
+          const btnNow = document.getElementById("btnCancelActiveJob");
+          if (btnNow) {
+            btnNow.disabled = false;
+            btnNow.textContent = "Cancel";
           }
-          resolve(finalResult);
-        } else if (latestJob.status === "failed") {
-          clearInterval(activePollingInterval);
-          activePollingInterval = null;
-          const errMsg = latestJob.error || "Job failed on server";
-          showToast(`Job #${jobId} failed: ${errMsg}`, true);
-          if (typeof onError === "function") {
-            onError(new Error(errMsg));
-          }
-          reject(new Error(errMsg));
-        } else if (latestJob.status === "cancelled") {
-          clearInterval(activePollingInterval);
-          activePollingInterval = null;
-          showToast(`Job #${jobId} was cancelled.`);
-          setTimeout(() => {
-            if (currentTrackingJobId === jobId) {
-              hideJobBanner();
-            }
-          }, 2500);
-          const cancelErr = new Error("Job cancelled");
-          if (typeof onError === "function") onError(cancelErr);
-          reject(cancelErr);
         }
-      } catch (pollErr) {
-        console.warn(`Polling error for job #${jobId}:`, pollErr);
       }
     }
 
-    if (activePollingInterval) clearInterval(activePollingInterval);
-    activePollingInterval = setInterval(poll, 750);
-    // Immediate first poll
+    function finishSuccess(latestJob) {
+      if (session.settled) return;
+      session.settled = true;
+      session.clearTimers();
+      showToast(`✓ Job #${jobId} completed successfully!`);
+      session.hideTimer = setTimeout(() => {
+        if (activeSession === session) {
+          hideJobBanner();
+        }
+      }, 3500);
+      const finalResult = latestJob.result || latestJob;
+      try {
+        if (typeof onComplete === "function") {
+          onComplete(finalResult);
+        }
+      } catch (cbErr) {
+        console.error(`onComplete callback failed for job #${jobId}:`, cbErr);
+      } finally {
+        resolve(finalResult);
+      }
+    }
+
+    function finishError(err, { toastMsg = null, autoHideMs = 0, callOnError = true } = {}) {
+      if (session.settled) return;
+      session.settled = true;
+      session.clearTimers();
+      if (toastMsg && (!suppressErrorToast || err.code === "JOB_CANCELLED")) {
+        showToast(toastMsg, err.code !== "JOB_CANCELLED");
+      }
+      if (autoHideMs > 0) {
+        session.hideTimer = setTimeout(() => {
+          if (activeSession === session) {
+            hideJobBanner();
+          }
+        }, autoHideMs);
+      }
+      try {
+        if (callOnError && typeof onError === "function") {
+          onError(err);
+        }
+      } catch (cbErr) {
+        console.error(`onError callback failed for job #${jobId}:`, cbErr);
+      } finally {
+        reject(err);
+      }
+    }
+
+    function scheduleNext(delayMs = POLL_INTERVAL_MS) {
+      if (!isCurrent()) return;
+      session.pollTimer = setTimeout(poll, delayMs);
+    }
+
+    // Render initial banner state
+    updateJobBannerUI(job, handleCancel, { cancelling: session.cancelling });
+
+    async function poll() {
+      session.pollTimer = null;
+      if (!isCurrent()) return;
+
+      try {
+        const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+          signal: session.abortController.signal,
+        });
+        if (!isCurrent()) return; // Post-await generation check
+
+        const latestJob = res?.job;
+        if (!latestJob) {
+          const err = makeJobError(
+            `Job #${jobId} details not found on server`,
+            "JOB_NOT_FOUND",
+            { status: 404, jobId }
+          );
+          updateJobBannerUI({ ...job, status: "failed", message: err.message }, handleCancel);
+          finishError(err, { toastMsg: `Job #${jobId} lost: ${err.message}` });
+          return;
+        }
+
+        session.consecutiveErrors = 0;
+
+        // Live client-side elapsed clock while job is queued/running
+        const isActiveJob =
+          latestJob.status === "queued" ||
+          latestJob.status === "pending" ||
+          latestJob.status === "running";
+        if (isActiveJob && !Number(latestJob.elapsed_sec)) {
+          latestJob.elapsed_sec = (Date.now() - startTime) / 1000;
+        }
+
+        updateJobBannerUI(latestJob, handleCancel, { cancelling: session.cancelling });
+
+        if (latestJob.status === "completed") {
+          finishSuccess(latestJob);
+        } else if (latestJob.status === "failed") {
+          const errMsg = latestJob.error || "Job failed on server";
+          finishError(makeJobError(errMsg, "JOB_FAILED", { jobId }), {
+            toastMsg: `Job #${jobId} failed: ${errMsg}`,
+          });
+        } else if (latestJob.status === "cancelled") {
+          finishError(makeJobError("Job cancelled", "JOB_CANCELLED", { jobId }), {
+            toastMsg: `Job #${jobId} was cancelled.`,
+            autoHideMs: 2500,
+          });
+        } else {
+          scheduleNext(POLL_INTERVAL_MS);
+        }
+      } catch (pollErr) {
+        if (pollErr?.name === "AbortError" || !isCurrent()) return;
+
+        const status = Number(pollErr?.status || 0);
+        const isFatalHttp = status === 404 || status === 400 || status === 410;
+        session.consecutiveErrors += 1;
+
+        if (isFatalHttp || session.consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          const reason = isFatalHttp
+            ? `Job #${jobId} no longer exists on server (HTTP ${status})`
+            : `Lost connection polling job #${jobId} after ${session.consecutiveErrors} errors: ${pollErr.message}`;
+          const err = makeJobError(
+            reason,
+            isFatalHttp ? "JOB_NOT_FOUND" : "JOB_POLL_FAILED",
+            { status, jobId, cause: pollErr }
+          );
+          updateJobBannerUI({ ...job, status: "failed", message: reason }, handleCancel);
+          finishError(err, { toastMsg: reason });
+          return;
+        }
+
+        console.warn(
+          `Polling error (${session.consecutiveErrors}/${MAX_CONSECUTIVE_POLL_ERRORS}) for job #${jobId}:`,
+          pollErr
+        );
+        scheduleNext(Math.min(POLL_INTERVAL_MS * session.consecutiveErrors, 3000));
+      }
+    }
+
+    // Immediate first poll; subsequent polls chained via setTimeout
     poll();
   });
 }

@@ -11,10 +11,12 @@ from datetime import datetime, timezone
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,6 +48,58 @@ except Exception:
     compute_backtest_metrics = None  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    """Best-effort fsync of a parent directory after os.replace on POSIX."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> bool:
+    """Atomically copies `src` to `dst` via same-dir temp file + fsync + os.replace.
+
+    Returns False without modifying disk if `src` and `dst` already refer to the same inode.
+    """
+    if dst.exists() and os.path.samefile(src, dst):
+        return False
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dst.parent,
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_path = Path(tmp_f.name)
+            with open(src, "rb") as src_f:
+                shutil.copyfileobj(src_f, tmp_f, length=1024 * 1024)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        try:
+            shutil.copystat(src, tmp_path)
+        except OSError:
+            pass
+        os.replace(tmp_path, dst)
+        tmp_path = None
+        _fsync_dir_best_effort(dst.parent)
+        return True
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def compute_badge_variant(
@@ -107,6 +161,7 @@ class ModelRegistry:
         ).resolve()
 
         self._lock = threading.RLock()
+        self._promote_lock = threading.Lock()
         self._ckpt_meta_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._npz_summary_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._spy_series_cache: Optional[Tuple[float, List[str], np.ndarray]] = None
@@ -117,6 +172,19 @@ class ModelRegistry:
             self._ckpt_meta_cache.clear()
             self._npz_summary_cache.clear()
             self._spy_series_cache = None
+
+    def _is_contained_path(self, path: Path, *, allow_default: bool = False) -> bool:
+        """Returns True if resolved path stays inside checkpoints_dir (or equals default_checkpoint when allowed)."""
+        try:
+            resolved = path.resolve()
+            root = self.checkpoints_dir.resolve()
+            if resolved.is_relative_to(root):
+                return True
+            if allow_default and resolved == self.default_checkpoint.resolve():
+                return True
+            return False
+        except (OSError, ValueError):
+            return False
 
     def _get_spy_series(self) -> Tuple[List[str], np.ndarray]:
         """Loads and caches (dates, closes) from ML_STOCK_DATA_DIR/1d/SPY.parquet for NPZ CAPM attribution."""
@@ -167,8 +235,17 @@ class ModelRegistry:
 
     def get_cached_ckpt_meta(self, ckpt_path: Path) -> Dict[str, Any]:
         """Reads and caches lightweight metadata from a .pt checkpoint without retaining weights."""
-        resolved = ckpt_path.resolve()
-        if not resolved.exists():
+        try:
+            resolved = ckpt_path.resolve()
+        except OSError:
+            return {}
+        if not self._is_contained_path(resolved, allow_default=True):
+            logger.warning(
+                "Refusing to read checkpoint metadata outside checkpoints_dir: %s",
+                resolved,
+            )
+            return {}
+        if not resolved.exists() or not resolved.is_file():
             return {}
         mtime = resolved.stat().st_mtime
         key = str(resolved)
@@ -179,7 +256,14 @@ class ModelRegistry:
                 return cached[1]
 
         try:
-            ckpt = torch.load(resolved, map_location="cpu", weights_only=False)
+            ckpt = torch.load(resolved, map_location="cpu", weights_only=True)
+            if not isinstance(ckpt, dict):
+                logger.warning(
+                    "Ignoring non-dict checkpoint metadata payload at %s (%s)",
+                    resolved,
+                    type(ckpt).__name__,
+                )
+                return {}
             hp_raw = ckpt.get("hyperparameters", {}) or {}
             hp_clean = {k: v for k, v in hp_raw.items() if k != "ticker_vocab"}
             if "ticker_vocab" in hp_raw and hp_raw["ticker_vocab"]:
@@ -214,7 +298,11 @@ class ModelRegistry:
                 self._ckpt_meta_cache[key] = (mtime, meta)
             return meta
         except Exception as exc:
-            logger.debug("Could not read checkpoint metadata from %s: %s", resolved, exc)
+            logger.warning(
+                "Could not safely load checkpoint metadata from %s (weights_only=True): %s",
+                resolved,
+                exc,
+            )
             return {}
 
     def resolve_run_folder(self, run_id: str) -> Path:
@@ -239,18 +327,24 @@ class ModelRegistry:
             for sub in sorted(self.checkpoints_dir.iterdir(), reverse=True):
                 if not sub.is_dir():
                     continue
+                try:
+                    sub_resolved = sub.resolve()
+                except OSError:
+                    continue
+                if not sub_resolved.is_relative_to(checkpoints_dir_resolved):
+                    continue
                 if sub.name.startswith(clean_id + "_") or sub.name.startswith(ts_prefix + "_"):
-                    if (sub / "patchtst_best.pt").exists() or (sub / "patchtst_checkpoint.pt").exists():
-                        summary_file = sub / "run_summary.json"
+                    if (sub_resolved / "patchtst_best.pt").exists() or (sub_resolved / "patchtst_checkpoint.pt").exists():
+                        summary_file = sub_resolved / "run_summary.json"
                         if summary_file.exists():
                             try:
                                 s_data = json.loads(summary_file.read_text(encoding="utf-8"))
                                 if s_data.get("run_id") == clean_id or sub.name.startswith(clean_id + "_"):
-                                    return sub.resolve()
+                                    return sub_resolved
                             except Exception:
                                 pass
                         elif sub.name.startswith(clean_id + "_"):
-                            return sub.resolve()
+                            return sub_resolved
 
         raise FileNotFoundError(f"Model checkpoint '{run_id}' not found")
 
@@ -266,6 +360,8 @@ class ModelRegistry:
         folder = self.resolve_run_folder(clean_id)
         for fname in ("patchtst_best.pt", "patchtst_checkpoint.pt"):
             cand = (folder / fname).resolve()
+            if not self._is_contained_path(cand):
+                raise ValueError(f"Path traversal detected in checkpoint symlink for run_id: '{run_id}'")
             if cand.exists() and cand.is_file():
                 return cand
 
@@ -311,17 +407,41 @@ class ModelRegistry:
                 n_total = int(preds.shape[0])
                 n_horizons = int(preds.shape[1]) if preds.ndim >= 2 else len(ms)
                 n_quantiles = int(preds.shape[2]) if preds.ndim >= 3 else len(qs)
-                q_per_date = int(hp.get("queries_per_date") or 128)
-                if n_total > 0 and n_total % q_per_date == 0:
-                    num_dates = n_total // q_per_date
-                elif n_total > 0 and n_total % 128 == 0:
-                    q_per_date = 128
-                    num_dates = n_total // 128
-                elif n_total > 0 and n_total % 63 == 0:
-                    num_dates = 63
-                    q_per_date = n_total // 63
+                has_explicit_dates = (
+                    "dates" in data.files and len(data["dates"]) == n_total and n_total > 0
+                )
+                sample_dates_arr: Optional[np.ndarray] = None
+                date_list: List[str] = []
+                if has_explicit_dates:
+                    sample_dates_arr = np.array(
+                        [str(x)[:10] for x in data["dates"]], dtype=object
+                    )
+                    date_list = sorted(set(sample_dates_arr.tolist()))
+                    num_dates = len(date_list) if date_list else None
+                    _, counts = np.unique(sample_dates_arr, return_counts=True)
+                    can_reshape_uniform = bool(
+                        num_dates
+                        and len(counts) == num_dates
+                        and np.all(counts == counts[0])
+                    )
+                    q_per_date = (
+                        int(counts[0])
+                        if can_reshape_uniform
+                        else (max(1, int(round(n_total / num_dates))) if num_dates else 0)
+                    )
                 else:
-                    num_dates = None
+                    q_per_date = int(hp.get("queries_per_date") or 128)
+                    if n_total > 0 and n_total % q_per_date == 0:
+                        num_dates = n_total // q_per_date
+                    elif n_total > 0 and n_total % 128 == 0:
+                        q_per_date = 128
+                        num_dates = n_total // 128
+                    elif n_total > 0 and n_total % 63 == 0:
+                        num_dates = 63
+                        q_per_date = n_total // 63
+                    else:
+                        num_dates = None
+                    can_reshape_uniform = num_dates is not None
 
                 computed_bt: Optional[Dict[str, float]] = None
                 synthesized_eval: Optional[Dict[str, Any]] = None
@@ -331,7 +451,7 @@ class ModelRegistry:
                     and preds.ndim == 3
                     and targets.ndim == 2
                 ):
-                    if compute_backtest_metrics is not None:
+                    if compute_backtest_metrics is not None and can_reshape_uniform:
                         try:
                             p_4d = preds.astype(np.float32).reshape(
                                 num_dates, q_per_date, n_horizons, n_quantiles
@@ -347,13 +467,9 @@ class ModelRegistry:
 
                     try:
                         spy_dates, spy_closes = self._get_spy_series()
-                        sample_dates_arr: Optional[np.ndarray] = None
-                        date_list: List[str] = []
                         use_spy = False
 
-                        if "dates" in data.files and len(data["dates"]) == n_total:
-                            sample_dates_arr = np.array([str(x)[:10] for x in data["dates"]], dtype=object)
-                            date_list = sorted(set(sample_dates_arr.tolist()))
+                        if sample_dates_arr is not None:
                             use_spy = bool(spy_dates and any(d in set(spy_dates) for d in date_list))
                         else:
                             max_m = max(ms) if ms else 5
@@ -802,19 +918,31 @@ class ModelRegistry:
             src_path.relative_to(self.checkpoints_dir.resolve())
         except ValueError:
             raise ValueError(f"Cannot promote checkpoint outside checkpoints dir: {src_path}")
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {src_path}")
 
-        logger.info("Promoting checkpoint %s to %s...", src_path, self.default_checkpoint)
-        if self.default_checkpoint.exists():
-            backup_path = self.default_checkpoint.with_suffix(".pt.bak")
-            shutil.copy2(self.default_checkpoint, backup_path)
+        with self._promote_lock:
+            if self.default_checkpoint.exists() and os.path.samefile(src_path, self.default_checkpoint):
+                logger.info(
+                    "Checkpoint %s is already root checkpoint %s; skipping promotion.",
+                    src_path,
+                    self.default_checkpoint,
+                )
+                return
 
-        shutil.copy2(src_path, self.default_checkpoint)
-        src_hist = src_path.parent / "history.csv"
-        dst_hist = self.checkpoints_dir / "history.csv"
-        if src_hist.exists():
-            if dst_hist.exists():
-                shutil.copy2(dst_hist, dst_hist.with_suffix(".csv.bak"))
-            shutil.copy2(src_hist, dst_hist)
+            logger.info("Promoting checkpoint %s to %s...", src_path, self.default_checkpoint)
+            if self.default_checkpoint.exists():
+                backup_path = self.default_checkpoint.with_suffix(".pt.bak")
+                _atomic_copy_file(self.default_checkpoint, backup_path)
+
+            _atomic_copy_file(src_path, self.default_checkpoint)
+
+            src_hist = src_path.parent / "history.csv"
+            dst_hist = self.checkpoints_dir / "history.csv"
+            if src_hist.is_file() and not (dst_hist.exists() and os.path.samefile(src_hist, dst_hist)):
+                if dst_hist.exists():
+                    _atomic_copy_file(dst_hist, dst_hist.with_suffix(".csv.bak"))
+                _atomic_copy_file(src_hist, dst_hist)
 
         with self._lock:
             root_resolved = str(self.default_checkpoint.resolve())
@@ -1059,28 +1187,65 @@ class ModelRegistry:
             for sub in sorted(self.checkpoints_dir.iterdir()):
                 if not sub.is_dir():
                     continue
+                try:
+                    sub_resolved = sub.resolve()
+                except OSError:
+                    continue
+                if not self._is_contained_path(sub_resolved):
+                    logger.warning(
+                        "Skipping checkpoint directory symlink outside checkpoints_dir: %s -> %s",
+                        sub,
+                        sub_resolved,
+                    )
+                    continue
                 best_pt = sub / "patchtst_best.pt"
                 ckpt_pt = sub / "patchtst_checkpoint.pt"
                 pt = best_pt if best_pt.exists() else (ckpt_pt if ckpt_pt.exists() else None)
                 if pt is None:
                     continue
+                try:
+                    pt_resolved = pt.resolve()
+                except OSError:
+                    continue
+                if not self._is_contained_path(pt_resolved):
+                    logger.warning(
+                        "Skipping checkpoint file symlink outside checkpoints_dir: %s -> %s",
+                        pt,
+                        pt_resolved,
+                    )
+                    continue
 
-                seen_folders.add(sub.resolve())
+                seen_folders.add(sub_resolved)
                 seen_ids.add(sub.name)
                 idx_match = index_by_id.get(sub.name) or (
                     index_by_ts.get(sub.name[:19]) if len(sub.name) >= 19 else None
                 )
-                models.append(_build_model_item(sub.name, sub, pt, idx_match))
+                models.append(_build_model_item(sub.name, sub_resolved, pt_resolved, idx_match))
 
         for r_id, r in index_by_id.items():
             if r_id in seen_ids:
                 continue
-            ckpt_p = Path(
-                r.get("checkpoint_path", str(self.checkpoints_dir / r_id / "patchtst_best.pt"))
-            )
-            if ckpt_p.exists() and ckpt_p.parent.resolve() not in seen_folders:
+            if r_id in (".", "..") or ".." in r_id or "/" in r_id or "\\" in r_id:
+                logger.warning("Skipping runs_index.csv entry with invalid run_id: %r", r_id)
+                continue
+            raw_ckpt = (r.get("checkpoint_path") or "").strip()
+            ckpt_p = Path(raw_ckpt) if raw_ckpt else (self.checkpoints_dir / r_id / "patchtst_best.pt")
+            try:
+                ckpt_resolved = ckpt_p.resolve()
+            except OSError:
+                continue
+            parent_resolved = ckpt_resolved.parent
+            if not self._is_contained_path(ckpt_resolved) or not self._is_contained_path(parent_resolved):
+                logger.warning(
+                    "Skipping runs_index.csv entry '%s' with uncontained checkpoint_path: %s",
+                    r_id,
+                    ckpt_p,
+                )
+                continue
+            if ckpt_resolved.is_file() and parent_resolved not in seen_folders:
+                seen_folders.add(parent_resolved)
                 seen_ids.add(r_id)
-                models.append(_build_model_item(r_id, ckpt_p.parent, ckpt_p, r))
+                models.append(_build_model_item(r_id, parent_resolved, ckpt_resolved, r))
 
         if self.default_checkpoint.exists():
             root_meta = self.get_cached_ckpt_meta(self.default_checkpoint)
@@ -1186,6 +1351,7 @@ class ModelRegistry:
         run_id: str,
         active_run_id: Optional[str] = None,
         db: Any = None,
+        evaluations_limit: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Returns full summary, history, backtest/npz metadata, and report for a model run."""
         clean_id = (run_id or "").strip()
@@ -1196,8 +1362,13 @@ class ModelRegistry:
             try:
                 cfg = db.get_model_config(clean_id)
                 if cfg is not None:
+                    db_limit = (
+                        20
+                        if evaluations_limit is None
+                        else max(0, int(evaluations_limit))
+                    )
                     evals = (
-                        db.get_model_evaluations(clean_id, limit=20)
+                        db.get_model_evaluations(clean_id, limit=db_limit)
                         if hasattr(db, "get_model_evaluations")
                         else []
                     )
@@ -1311,7 +1482,9 @@ class ModelRegistry:
             except Exception:
                 pass
 
-        has_checkpoint = ckpt_path.exists()
+        has_checkpoint = ckpt_path.exists() and self._is_contained_path(
+            ckpt_path, allow_default=(clean_id in ("", "root_default"))
+        )
         summary_data, npz_info, extrap_data = self.enrich_and_normalize_summary(
             clean_id, folder, ckpt_path, raw_summary
         )
@@ -1352,7 +1525,12 @@ class ModelRegistry:
         if db is not None:
             if hasattr(db, "get_model_evaluations"):
                 try:
-                    s_evals = db.get_model_evaluations(clean_id, limit=25) or []
+                    db_limit = (
+                        25
+                        if evaluations_limit is None
+                        else max(0, int(evaluations_limit))
+                    )
+                    s_evals = db.get_model_evaluations(clean_id, limit=db_limit) or []
                     evals_history = list(s_evals)
                     if s_evals:
                         r_3m = s_evals[0]
@@ -1417,15 +1595,21 @@ class ModelRegistry:
         run_id: str,
         active_run_id: Optional[str] = None,
         db: Any = None,
-        limit: int = 25,
+        limit: Optional[int] = 25,
     ) -> Dict[str, Any]:
         """Returns stored SQLite evaluations plus any synthesized checkpoint NPZ evaluation."""
-        detail = self.get_model_detail(run_id=run_id, active_run_id=active_run_id, db=db)
+        effective_limit: Optional[int] = None if limit is None else max(0, int(limit))
+        detail = self.get_model_detail(
+            run_id=run_id,
+            active_run_id=active_run_id,
+            db=db,
+            evaluations_limit=effective_limit,
+        )
         if not detail.get("ok"):
             return detail
         evals = list(detail.get("evaluations_history") or [])
-        if limit and len(evals) > limit:
-            evals = evals[:limit]
+        if effective_limit is not None:
+            evals = evals[:effective_limit]
         return {
             "ok": True,
             "run_id": detail.get("run_id"),

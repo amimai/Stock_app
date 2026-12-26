@@ -12,6 +12,7 @@ Verifies:
 
 from __future__ import annotations
 
+import gc
 import json
 from pathlib import Path
 import sqlite3
@@ -20,6 +21,8 @@ import tempfile
 import time
 from typing import Any, Dict, List
 import unittest
+from unittest import mock
+import warnings
 
 # Ensure Stock_app root is in sys.path
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -274,7 +277,7 @@ class TestDatabaseMigration(unittest.TestCase):
 
         db = StockAppDatabase(db_path)
 
-        with db._connect() as conn:
+        with db._connection() as conn:
             pred_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(predictions)").fetchall()}
             self.assertIn("run_id", pred_cols)
 
@@ -299,7 +302,7 @@ class TestDatabaseMigration(unittest.TestCase):
 
         db = StockAppDatabase(db_path)
 
-        with db._connect() as conn:
+        with db._connection() as conn:
             msft_row = conn.execute("SELECT run_id FROM predictions WHERE ticker = 'MSFT'").fetchone()
             self.assertEqual(msft_row["run_id"], "default")
 
@@ -314,7 +317,7 @@ class TestDatabaseMigration(unittest.TestCase):
         db_path = self.db_dir / "fresh.db"
         db = StockAppDatabase(db_path)
 
-        with db._connect() as conn:
+        with db._connection() as conn:
             pred_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(predictions)").fetchall()}
             self.assertIn("run_id", pred_cols)
             self.assertIn("resolution", pred_cols)
@@ -335,7 +338,7 @@ class TestDatabaseMigration(unittest.TestCase):
         # Opening via StockAppDatabase triggers schema upgrade
         db = StockAppDatabase(db_path)
 
-        with db._connect() as conn:
+        with db._connection() as conn:
             pred_cols = {c[1]: c for c in conn.execute("PRAGMA table_info(predictions)").fetchall()}
             self.assertIn("resolution", pred_cols)
             self.assertIn("horizon_unit", pred_cols)
@@ -711,6 +714,142 @@ class TestPerformanceAndSingleQueryExecution(unittest.TestCase):
             self.assertEqual(item["latest_anchor_date"], "2026-03-05")
             self.assertEqual(item["latest_screen_category"], "volatility")
             self.assertEqual(item["latest_summary"]["score"], 0.9)
+
+
+class TestConnectionLifecycle(unittest.TestCase):
+    """Tests that SQLite connections are deterministically closed, rolled back on error, and emit no ResourceWarnings."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db = StockAppDatabase(Path(self.tmp_dir.name) / "test_conn_lifecycle.db")
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def test_connections_closed_after_normal_operations(self) -> None:
+        captured: List[sqlite3.Connection] = []
+        orig_connect = self.db._connect
+
+        def tracking_connect() -> sqlite3.Connection:
+            conn = orig_connect()
+            captured.append(conn)
+            return conn
+
+        self.db._connect = tracking_connect  # type: ignore[assignment]
+        try:
+            self.db.set_setting("theme", "dark")
+            self.assertEqual(self.db.get_setting("theme"), "dark")
+
+            pred = self.db.save_prediction(
+                ticker="AAPL",
+                anchor_date="2026-03-01",
+                anchor_close=180.0,
+                milestones=[1, 2],
+                quantiles=[0.1, 0.5, 0.9],
+                cone={"milestones": []},
+                summary={"score": 0.8},
+            )
+            self.db.save_screening_run(
+                universe="sp500",
+                top_n=5,
+                min_price=10.0,
+                interval="1d",
+                total_candidates=10,
+                total_screened=10,
+                checkpoint_path="",
+                duration_sec=0.5,
+                results_payload={"milestones": [1, 2], "top_bullish": []},
+                hit_predictions=[],
+            )
+            self.assertEqual(len(self.db.get_tracked_stocks()), 1)
+            self.assertEqual(self.db.get_counts()["total_predictions"], 1)
+            self.db.upsert_shortlist_item(ticker="AAPL", note="watch")
+            self.assertTrue(self.db.delete_prediction(pred["id"]))
+        finally:
+            self.db._connect = orig_connect  # type: ignore[assignment]
+
+        self.assertGreaterEqual(len(captured), 8)
+        for conn in captured:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
+    def test_connection_rolled_back_and_closed_on_exception(self) -> None:
+        captured_conn: List[sqlite3.Connection] = []
+
+        with self.assertRaises(RuntimeError):
+            with self.db._connection() as conn:
+                captured_conn.append(conn)
+                conn.execute(
+                    "INSERT INTO app_settings (key, value) VALUES (?, ?)",
+                    ("rollback_key", "should_not_persist"),
+                )
+                raise RuntimeError("forced failure")
+
+        self.assertEqual(len(captured_conn), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            captured_conn[0].execute("SELECT 1")
+        self.assertIsNone(self.db.get_setting("rollback_key"))
+
+    def test_connect_closes_connection_on_pragma_failure(self) -> None:
+        real_conn = sqlite3.connect(str(self.db.db_path), timeout=30.0)
+
+        class _FailingPragmaConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+                self.closed = False
+
+            @property
+            def row_factory(self) -> Any:
+                return self._inner.row_factory
+
+            @row_factory.setter
+            def row_factory(self, value: Any) -> None:
+                self._inner.row_factory = value
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                if "journal_mode" in sql:
+                    raise sqlite3.OperationalError("simulated pragma failure")
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def close(self) -> None:
+                self.closed = True
+                self._inner.close()
+
+        proxy = _FailingPragmaConn(real_conn)
+        with mock.patch("stock_app.db.sqlite3.connect", return_value=proxy):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.db._connect()
+
+        self.assertTrue(proxy.closed)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            real_conn.execute("SELECT 1")
+
+    def test_no_resource_warnings_emitted(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            for i in range(10):
+                self.db.set_setting(f"k_{i}", str(i))
+                self.db.get_setting(f"k_{i}")
+                pred = self.db.save_prediction(
+                    ticker=f"T{i}",
+                    anchor_date="2026-03-01",
+                    anchor_close=100.0 + i,
+                    milestones=[1],
+                    quantiles=[0.5],
+                    cone={},
+                    summary={"score": 0.5},
+                )
+                self.db.get_prediction_by_id(pred["id"])
+            self.db.get_tracked_stocks()
+            self.db.get_counts()
+            gc.collect()
+
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(
+            resource_warnings,
+            [],
+            f"Unexpected ResourceWarnings: {[str(w.message) for w in resource_warnings]}",
+        )
 
 
 if __name__ == "__main__":

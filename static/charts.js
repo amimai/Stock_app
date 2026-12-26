@@ -7,6 +7,30 @@
  */
 
 (function () {
+  function toFiniteNumber(v) {
+    if (
+      v === null ||
+      v === undefined ||
+      v === "" ||
+      typeof v === "boolean" ||
+      (typeof v === "string" && v.trim() === "")
+    ) {
+      return NaN;
+    }
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  }
+
+  function escapeHtml(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   function setupHiDPICanvas(canvas, logicalHeight) {
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.parentElement.getBoundingClientRect();
@@ -36,11 +60,21 @@
     return (b && (b.timestamp || b.date)) || "";
   }
 
+  function getDateKey(b) {
+    if (!b) return "";
+    if (b.date) return String(b.date).slice(0, 10);
+    if (b.timestamp) return String(b.timestamp).slice(0, 10);
+    return "";
+  }
+
   function formatTimelineLabel(key) {
     if (!key) return "";
     const s = String(key);
-    // Intraday timestamp: show MM-DD HH:mm
+    // Intraday timestamp: show MM-DD HH:mm (treat midnight timestamps as daily YYYY-MM-DD)
     if (s.includes("T") || (s.includes(" ") && s.includes(":"))) {
+      if (/^\d{4}-\d{2}-\d{2}[T ]00:00(?::00(?:\.0+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(s)) {
+        return s.slice(0, 10);
+      }
       const match = s.match(/(?:^\d{4}-)?(\d{2}-\d{2})[T ](\d{2}:\d{2})/);
       if (match) {
         return `${match[1]} ${match[2]}`;
@@ -117,14 +151,22 @@
       ctx.font = "13px sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("No historical market bars loaded for this ticker.", width / 2, height / 2);
+      clearHoverState(canvas, "_chartMeta");
       return;
     }
 
-    // Slice visible bars, ensuring active prediction's anchor date/timestamp is included if reasonable
+    const isIntradayChart = state.interval
+      ? state.interval !== "1d"
+      : allBars.some((b) => Boolean(b && b.timestamp));
+    const barKeyOf = (b) => (isIntradayChart ? getBarKey(b) : getDateKey(b));
+
+    // Slice visible bars, normalizing anchorKey to the chart's key space
     let startIdx = Math.max(0, allBars.length - rangeLimit);
     if (activePred && (activePred.anchor_timestamp || activePred.anchor_date)) {
-      const anchorKey = activePred.anchor_timestamp || activePred.anchor_date;
-      const aIdx = allBars.findIndex((b) => getBarKey(b) >= anchorKey);
+      const anchorKey = isIntradayChart
+        ? activePred.anchor_timestamp || activePred.anchor_date
+        : String(activePred.anchor_date || activePred.anchor_timestamp || "").slice(0, 10);
+      const aIdx = allBars.findIndex((b) => barKeyOf(b) >= anchorKey);
       if (aIdx !== -1 && aIdx < startIdx) {
         startIdx = Math.max(0, aIdx - 25);
       }
@@ -138,21 +180,58 @@
       ? [activePred]
       : [];
 
-    // Timeline keys: keyed by timestamp || date so intraday bars on same date don't collide
-    const timelineKeys = visBars.map(getBarKey);
+    // Timeline keys: normalized to YYYY-MM-DD for daily charts, full ISO timestamp for intraday charts
+    const timelineKeys = visBars.map(barKeyOf);
     const keyToIndex = new Map();
     timelineKeys.forEach((k, idx) => keyToIndex.set(k, idx));
 
+    const dateToLastBarKey = new Map();
+    if (isIntradayChart) {
+      visBars.forEach((b) => {
+        const dk = getDateKey(b);
+        if (dk) dateToLastBarKey.set(dk, barKeyOf(b));
+      });
+    }
+
+    const resolveConePointKey = (pt, pred) => {
+      if (!pt) return "";
+      const predUnit = pred?.horizon_unit || pred?.cone?.horizon_unit || "d";
+      if (!isIntradayChart) {
+        return getDateKey(pt);
+      }
+      if (predUnit === "h") {
+        return getBarKey(pt);
+      }
+      // Daily or dual_1d_1h cone viewed on 1h chart
+      if (pt.step === 0 && pred?.anchor_timestamp && keyToIndex.has(pred.anchor_timestamp)) {
+        return pred.anchor_timestamp;
+      }
+      const dk = getDateKey(pt);
+      return dateToLastBarKey.get(dk) || dk;
+    };
+
+    const lastBarKey = timelineKeys[timelineKeys.length - 1] || "";
+    const lastBarDate = getDateKey(visBars[visBars.length - 1]);
+    const futureKeySet = new Set();
     conesToDraw.forEach((pred) => {
+      const predUnit = pred?.horizon_unit || pred?.cone?.horizon_unit || "d";
       const dCone = (pred.cone && pred.cone.daily_cone) || [];
       dCone.forEach((pt) => {
-        const ptKey = getBarKey(pt);
-        if (ptKey && ptKey > timelineKeys[timelineKeys.length - 1] && !keyToIndex.has(ptKey)) {
-          keyToIndex.set(ptKey, timelineKeys.length);
-          timelineKeys.push(ptKey);
-        }
+        const ptKey = resolveConePointKey(pt, pred);
+        if (!ptKey || keyToIndex.has(ptKey)) return;
+        const isFuture =
+          isIntradayChart && predUnit === "d"
+            ? ptKey > lastBarDate
+            : ptKey > lastBarKey;
+        if (isFuture) futureKeySet.add(ptKey);
       });
     });
+    Array.from(futureKeySet)
+      .sort()
+      .forEach((k) => {
+        keyToIndex.set(k, timelineKeys.length);
+        timelineKeys.push(k);
+      });
 
     const totalSlots = Math.max(1, timelineKeys.length);
     const pad = { top: 20, right: 68, bottom: 32, left: 14 };
@@ -167,15 +246,18 @@
     let maxVol = 1;
 
     visBars.forEach((b) => {
-      if (b.low < minP) minP = b.low;
-      if (b.high > maxP) maxP = b.high;
-      if ((b.volume || 0) > maxVol) maxVol = b.volume;
+      const low = toFiniteNumber(b.low);
+      const high = toFiniteNumber(b.high);
+      const vol = toFiniteNumber(b.volume);
+      if (Number.isFinite(low) && low < minP) minP = low;
+      if (Number.isFinite(high) && high > maxP) maxP = high;
+      if (Number.isFinite(vol) && vol > maxVol) maxVol = vol;
     });
 
     conesToDraw.forEach((pred) => {
       const dCone = (pred.cone && pred.cone.daily_cone) || [];
       dCone.forEach((pt) => {
-        const ptKey = getBarKey(pt);
+        const ptKey = resolveConePointKey(pt, pred);
         if (!keyToIndex.has(ptKey)) return;
         const p = pt.prices || {};
         const lo = p.q05 || p.q10 || p.q50;
@@ -196,8 +278,9 @@
     const xForSlot = (slot) =>
       pad.left + ((slot + 0.5) / totalSlots) * plotW;
     const yForPrice = (p) => {
-      if (p === null || p === undefined || isNaN(p) || !Number.isFinite(Number(p))) return NaN;
-      return pad.top + (1 - (Number(p) - minP) / (maxP - minP)) * priceH;
+      const n = toFiniteNumber(p);
+      if (!Number.isFinite(n)) return NaN;
+      return pad.top + (1 - (n - minP) / (maxP - minP)) * priceH;
     };
 
     // Draw horizontal price gridlines
@@ -231,12 +314,23 @@
     // Draw probability cones (background layer before/around candles)
     conesToDraw.forEach((pred) => {
       const isSelected = activePred && pred.id === activePred.id;
-      const dCone = ((pred.cone && pred.cone.daily_cone) || []).filter((pt) =>
-        keyToIndex.has(getBarKey(pt))
-      );
+      const rawCone = (pred.cone && pred.cone.daily_cone) || [];
+      const dCone = [];
+      const dConeKeys = [];
+      for (let i = 0; i < rawCone.length; i++) {
+        const pt = rawCone[i];
+        const ptKey = resolveConePointKey(pt, pred);
+        if (!keyToIndex.has(ptKey)) continue;
+        if (dConeKeys.length > 0 && dConeKeys[dConeKeys.length - 1] === ptKey) {
+          dCone[dCone.length - 1] = pt;
+        } else {
+          dCone.push(pt);
+          dConeKeys.push(ptKey);
+        }
+      }
       if (dCone.length < 2) return;
 
-      const xFn = (pt) => xForSlot(keyToIndex.get(getBarKey(pt)));
+      const xFn = (pt) => xForSlot(keyToIndex.get(resolveConePointKey(pt, pred)));
 
       // 90% Tail Band [5%-95%]
       const has90 = dCone.some((pt) => pt.prices && Number.isFinite(Number(pt.prices.q05)) && Number.isFinite(Number(pt.prices.q95)));
@@ -279,7 +373,7 @@
       }
 
       // Anchor vertical marker
-      const anchorKey = getBarKey(dCone[0]);
+      const anchorKey = resolveConePointKey(dCone[0], pred);
       const anchorSlot = keyToIndex.get(anchorKey);
       if (anchorSlot !== undefined) {
         const ax = xForSlot(anchorSlot);
@@ -343,55 +437,81 @@
       ctx.strokeStyle = "#e2e8f0";
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      visBars.forEach((b, i) => {
-        const slot = keyToIndex.get(getBarKey(b));
+      let started = false;
+      let hasPath = false;
+      visBars.forEach((b) => {
+        const slot = keyToIndex.get(barKeyOf(b));
         const x = xForSlot(slot);
-        const y = yForPrice(b.close);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        const y = yForPrice(toFiniteNumber(b.close));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          started = false;
+          return;
+        }
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+          hasPath = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       });
-      ctx.stroke();
+      if (hasPath) ctx.stroke();
       ctx.restore();
     } else {
       visBars.forEach((b) => {
-        const slot = keyToIndex.get(getBarKey(b));
+        const slot = keyToIndex.get(barKeyOf(b));
         const x = xForSlot(slot);
-        const isUp = b.close >= b.open;
+        if (!Number.isFinite(x)) return;
+        const o = toFiniteNumber(b.open);
+        const h = toFiniteNumber(b.high);
+        const l = toFiniteNumber(b.low);
+        const c = toFiniteNumber(b.close);
+        const isUp = Number.isFinite(c) && Number.isFinite(o) ? c >= o : true;
         const color = isUp ? "#10b981" : "#f43f5e";
 
         // High-low wick
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(x, yForPrice(b.high));
-        ctx.lineTo(x, yForPrice(b.low));
-        ctx.stroke();
+        const yHigh = yForPrice(h);
+        const yLow = yForPrice(l);
+        if (Number.isFinite(yHigh) && Number.isFinite(yLow)) {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, yHigh);
+          ctx.lineTo(x, yLow);
+          ctx.stroke();
+        }
 
         // Open-close body
-        const yOpen = yForPrice(b.open);
-        const yClose = yForPrice(b.close);
-        const topY = Math.min(yOpen, yClose);
-        const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
-        ctx.fillStyle = color;
-        ctx.fillRect(x - candleW / 2, topY, candleW, bodyH);
+        const yOpen = yForPrice(o);
+        const yClose = yForPrice(c);
+        if (Number.isFinite(yOpen) && Number.isFinite(yClose)) {
+          const topY = Math.min(yOpen, yClose);
+          const bodyH = Math.max(1.5, Math.abs(yClose - yOpen));
+          ctx.fillStyle = color;
+          ctx.fillRect(x - candleW / 2, topY, candleW, bodyH);
+        }
       });
     }
 
     // Volume subplot
     visBars.forEach((b) => {
-      const slot = keyToIndex.get(getBarKey(b));
+      const slot = keyToIndex.get(barKeyOf(b));
       const x = xForSlot(slot);
-      const isUp = b.close >= b.open;
-      const vh = ((b.volume || 0) / maxVol) * volH;
+      const vol = toFiniteNumber(b.volume);
+      if (!Number.isFinite(x) || !Number.isFinite(vol) || vol < 0) return;
+      const o = toFiniteNumber(b.open);
+      const c = toFiniteNumber(b.close);
+      const isUp = Number.isFinite(c) && Number.isFinite(o) ? c >= o : true;
+      const vh = (vol / maxVol) * volH;
       ctx.fillStyle = isUp ? "rgba(16, 185, 129, 0.32)" : "rgba(244, 63, 94, 0.32)";
       ctx.fillRect(x - candleW / 2, volTop + volH - vh, candleW, vh);
     });
 
     // Save layout metadata for interactive hover crosshair
-    const visBarsByKey = new Map(visBars.map((b) => [getBarKey(b), b]));
+    const visBarsByKey = new Map(visBars.map((b) => [barKeyOf(b), b]));
     const activeConeByKey = new Map(
       ((activePred && activePred.cone && activePred.cone.daily_cone) || []).map((pt) => [
-        getBarKey(pt),
+        resolveConePointKey(pt, activePred),
         pt,
       ])
     );
@@ -427,6 +547,7 @@
         width / 2,
         height / 2
       );
+      clearHoverState(canvas, "_coneMeta");
       return;
     }
 
@@ -441,16 +562,33 @@
     const slots = [];
 
     preBars.forEach((b) => {
-      const logRet = anchorClose > 0 && b.close > 0 ? Math.log(b.close / anchorClose) : 0;
+      const c = toFiniteNumber(b.close);
+      const h = toFiniteNumber(b.high);
+      const l = toFiniteNumber(b.low);
+      const actualVal = Number.isFinite(c)
+        ? useReturn
+          ? (anchorClose > 0 && c > 0 ? (Math.exp(Math.log(c / anchorClose)) - 1) * 100 : null)
+          : c
+        : null;
+      const actualHigh = Number.isFinite(h)
+        ? useReturn
+          ? (anchorClose > 0 ? (h / anchorClose - 1) * 100 : null)
+          : h
+        : null;
+      const actualLow = Number.isFinite(l)
+        ? useReturn
+          ? (anchorClose > 0 ? (l / anchorClose - 1) * 100 : null)
+          : l
+        : null;
       slots.push({
         step: b.rel_step,
         date: b.date,
         timestamp: b.timestamp || null,
         key: getBarKey(b),
         isCone: false,
-        actualVal: useReturn ? (Math.exp(logRet) - 1) * 100 : b.close,
-        actualHigh: useReturn ? (b.high / anchorClose - 1) * 100 : b.high,
-        actualLow: useReturn ? (b.low / anchorClose - 1) * 100 : b.low,
+        actualVal,
+        actualHigh,
+        actualLow,
       });
     });
 
@@ -740,13 +878,23 @@
     return tip;
   }
 
+  function clearHoverState(canvas, metaProp) {
+    if (!canvas) return;
+    canvas[metaProp] = null;
+    const tip = canvas.parentElement && canvas.parentElement.querySelector(".chart-hover-tooltip");
+    if (tip) tip.classList.add("hidden");
+  }
+
   function bindEquityCanvasHover(eqCanvas) {
     if (!eqCanvas || eqCanvas._hoverBound) return;
     eqCanvas._hoverBound = true;
     eqCanvas.addEventListener("mousemove", (e) => {
       const meta = eqCanvas._equityMeta;
       const tip = ensureTooltipEl(eqCanvas);
-      if (!meta || !meta.maxPoints || !meta.seriesList.length) return;
+      if (!meta || !meta.maxPoints || !meta.seriesList.length) {
+        tip.classList.add("hidden");
+        return;
+      }
       const rect = eqCanvas.getBoundingClientRect();
       const relX = e.clientX - rect.left - meta.pad.left;
       const idx = Math.round((relX / meta.plotW) * Math.max(1, meta.maxPoints - 1));
@@ -755,13 +903,13 @@
         return;
       }
       const dStr = formatTimelineLabel(meta.dates[idx] || `Day ${idx}`);
-      const parts = [`<strong>${dStr}</strong>`];
+      const parts = [`<strong>${escapeHtml(dStr)}</strong>`];
       meta.seriesList.forEach((s) => {
         const val = s.navs[idx];
         if (val !== undefined && Number.isFinite(val)) {
           const pct = (val - 1.0) * 100;
           const sign = pct >= 0 ? "+" : "";
-          parts.push(`<span style="color:${s.color}">${s.name}: ${val.toFixed(3)} (${sign}${pct.toFixed(2)}%)</span>`);
+          parts.push(`<span style="color:${escapeHtml(s.color)}">${escapeHtml(s.name)}: ${val.toFixed(3)} (${sign}${pct.toFixed(2)}%)</span>`);
         }
       });
       if (meta.drawdownPct && meta.drawdownPct[idx] !== undefined && Number.isFinite(meta.drawdownPct[idx])) {
@@ -782,7 +930,10 @@
       mCanvas.addEventListener("mousemove", (e) => {
         const meta = mCanvas._chartMeta;
         const tip = ensureTooltipEl(mCanvas);
-        if (!meta || !meta.timelineKeys || !meta.timelineKeys.length) return;
+        if (!meta || !meta.timelineKeys || !meta.timelineKeys.length) {
+          tip.classList.add("hidden");
+          return;
+        }
         const rect = mCanvas.getBoundingClientRect();
         const relX = e.clientX - rect.left - meta.pad.left;
         const idx = Math.floor((relX / meta.plotW) * meta.totalSlots);
@@ -793,7 +944,7 @@
         const key = meta.timelineKeys[idx];
         const b = (meta.visBarsByKey || meta.visBarsByDate)?.get(key);
         const c = (meta.activeConeByKey || meta.activeConeByDate)?.get(key);
-        const parts = [`<strong>${formatTimelineLabel(key)}</strong>`];
+        const parts = [`<strong>${escapeHtml(formatTimelineLabel(key))}</strong>`];
         if (b) {
           parts.push(
             `O: ${fmtPrice(b.open)} H: ${fmtPrice(b.high)} L: ${fmtPrice(b.low)} <strong>C: ${fmtPrice(b.close)}</strong>`
@@ -802,7 +953,7 @@
         if (c && c.prices) {
           const unit = meta.activePrediction?.horizon_unit || meta.activePrediction?.cone?.horizon_unit || "d";
           parts.push(
-            `<span style="color:#38bdf8">Cone T+${c.step}${unit} Med: ${fmtPrice(c.prices.q50)}</span> | 50%: [${fmtPrice(c.prices.q25)}–${fmtPrice(c.prices.q75)}] | 80%: [${fmtPrice(c.prices.q10)}–${fmtPrice(c.prices.q90)}]`
+            `<span style="color:#38bdf8">Cone T+${escapeHtml(c.step)}${escapeHtml(unit)} Med: ${fmtPrice(c.prices.q50)}</span> | 50%: [${fmtPrice(c.prices.q25)}–${fmtPrice(c.prices.q75)}] | 80%: [${fmtPrice(c.prices.q10)}–${fmtPrice(c.prices.q90)}]`
           );
         }
         tip.innerHTML = parts.join(" &nbsp;•&nbsp; ");
@@ -819,7 +970,10 @@
       cCanvas.addEventListener("mousemove", (e) => {
         const meta = cCanvas._coneMeta;
         const tip = ensureTooltipEl(cCanvas);
-        if (!meta || !meta.slots.length) return;
+        if (!meta || !meta.slots || !meta.slots.length) {
+          tip.classList.add("hidden");
+          return;
+        }
         const rect = cCanvas.getBoundingClientRect();
         const relX = e.clientX - rect.left - meta.pad.left;
         const idx = Math.floor((relX / meta.plotW) * meta.totalSlots);
@@ -828,12 +982,13 @@
           return;
         }
         const s = meta.slots[idx];
-        const fmtV = (v) =>
-          v === null || v === undefined
-            ? "--"
-            : meta.useReturn
-            ? (v >= 0 ? "+" : "") + Number(v).toFixed(2) + "%"
-            : fmtPrice(v);
+        const fmtV = (v) => {
+          const n = toFiniteNumber(v);
+          if (!Number.isFinite(n)) return "--";
+          return meta.useReturn
+            ? (n >= 0 ? "+" : "") + n.toFixed(2) + "%"
+            : fmtPrice(n);
+        };
         const unit = meta.unit || "d";
         let stepLbl = "";
         if (s.step === 0) {
@@ -844,7 +999,7 @@
           stepLbl = `T${s.step}${unit}`;
         }
         const timeLbl = formatTimelineLabel(s.key || s.date);
-        const parts = [`<strong>${timeLbl} (${stepLbl})</strong>`];
+        const parts = [`<strong>${escapeHtml(timeLbl)} (${escapeHtml(stepLbl)})</strong>`];
         if (s.actualVal !== null && s.actualVal !== undefined) {
           parts.push(`<span style="color:#10b981">Actual: ${fmtV(s.actualVal)}</span>`);
         }
@@ -885,6 +1040,7 @@
         width / 2,
         height / 2
       );
+      clearHoverState(canvas, "_equityMeta");
       return;
     }
 
@@ -916,7 +1072,7 @@
         id,
         name,
         color,
-        navs: navs.map(Number),
+        navs: navs.map(toFiniteNumber),
         isDashed,
         dashPattern: dashPattern || (isDashed ? [5, 4] : null),
         lineWidth,
@@ -1010,10 +1166,14 @@
     // Secondary Reference: Sampled Universe Equal-Weight (if distinct from SPY)
     const univNavArr = (tranche && tranche.universe_nav) || rootCurves.universe_nav;
     if (options.showUniverse !== false && Array.isArray(univNavArr) && univNavArr.length) {
+      const lastUniv = toFiniteNumber(univNavArr[univNavArr.length - 1]);
+      const lastSpy = spyNavArr ? toFiniteNumber(spyNavArr[spyNavArr.length - 1]) : NaN;
       const differsFromSpy =
         !spyNavArr ||
         univNavArr.length !== spyNavArr.length ||
-        Math.abs(Number(univNavArr[univNavArr.length - 1]) - Number(spyNavArr[spyNavArr.length - 1])) > 1e-4;
+        !Number.isFinite(lastUniv) ||
+        !Number.isFinite(lastSpy) ||
+        Math.abs(lastUniv - lastSpy) > 1e-4;
       if (differsFromSpy) {
         addSeries("universe_ew", "Universe EW", "#64748b", { portfolio_nav: univNavArr, dates }, true, 1.15, [2, 3]);
       }
@@ -1049,6 +1209,7 @@
       ctx.font = "13px sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("Cumulative equity series is empty or pending evaluation.", width / 2, height / 2);
+      clearHoverState(canvas, "_equityMeta");
       return;
     }
 
@@ -1062,13 +1223,16 @@
     let drawdownPct = [];
     const rawDd = (tranche && tranche.drawdown_curve) || (!reqH ? rootCurves.drawdown_curve : null);
     if (Array.isArray(rawDd) && rawDd.length === prim.navs.length && !hasModeComparison) {
-      drawdownPct = rawDd.map((v) => -Math.abs(Number(v) || 0) * 100);
+      drawdownPct = rawDd.map((v) => {
+        const n = toFiniteNumber(v);
+        return Number.isFinite(n) ? -Math.abs(n) * 100 : NaN;
+      });
     } else {
       let peak = -Infinity;
       drawdownPct = prim.navs.map((v) => {
-        const val = Number.isFinite(v) ? v : 1.0;
-        if (val > peak) peak = val;
-        return peak > 0 ? ((val - peak) / peak) * 100 : 0;
+        if (!Number.isFinite(v)) return NaN;
+        if (v > peak) peak = v;
+        return peak > 0 ? ((v - peak) / peak) * 100 : 0;
       });
     }
 
@@ -1097,7 +1261,10 @@
     const ddTop = navTop + navH + ddGap;
 
     const xFn = (idx) => pad.left + (idx / Math.max(1, maxPoints - 1)) * plotW;
-    const yFn = (nav) => navTop + navH - ((nav - minNav) / (maxNav - minNav)) * navH;
+    const yFn = (nav) => {
+      if (!Number.isFinite(nav)) return NaN;
+      return navTop + navH - ((nav - minNav) / (maxNav - minNav)) * navH;
+    };
 
     // NAV horizontal gridlines & right-axis labels
     ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
@@ -1140,14 +1307,23 @@
       grad.addColorStop(0, "rgba(16, 185, 129, 0.18)");
       grad.addColorStop(1, "rgba(16, 185, 129, 0.01)");
       ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.moveTo(xFn(0), baselineY);
-      for (let i = 0; i < prim.navs.length; i++) {
-        ctx.lineTo(xFn(i), yFn(prim.navs[i]));
+      let i = 0;
+      while (i < prim.navs.length) {
+        while (i < prim.navs.length && !Number.isFinite(yFn(prim.navs[i]))) i++;
+        const segStart = i;
+        while (i < prim.navs.length && Number.isFinite(yFn(prim.navs[i]))) i++;
+        const segEnd = i - 1;
+        if (segEnd - segStart >= 1) {
+          ctx.beginPath();
+          ctx.moveTo(xFn(segStart), baselineY);
+          for (let j = segStart; j <= segEnd; j++) {
+            ctx.lineTo(xFn(j), yFn(prim.navs[j]));
+          }
+          ctx.lineTo(xFn(segEnd), baselineY);
+          ctx.closePath();
+          ctx.fill();
+        }
       }
-      ctx.lineTo(xFn(prim.navs.length - 1), baselineY);
-      ctx.closePath();
-      ctx.fill();
       ctx.restore();
     }
 
@@ -1160,20 +1336,34 @@
         ctx.setLineDash(s.dashPattern);
       }
       ctx.beginPath();
+      let started = false;
+      let hasPath = false;
       for (let i = 0; i < s.navs.length; i++) {
         const x = xFn(i);
         const y = yFn(s.navs[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          started = false;
+          continue;
+        }
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+          hasPath = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       }
-      ctx.stroke();
+      if (hasPath) ctx.stroke();
       ctx.restore();
     });
 
     // Underwater Drawdown Sub-Pane
     if (showDrawdown && drawdownPct.length > 1) {
       const minDd = Math.min(-3.0, ...drawdownPct.filter(Number.isFinite)) * 1.12;
-      const yDdFn = (ddVal) => ddTop + (Math.abs(ddVal) / Math.abs(minDd)) * ddH;
+      const yDdFn = (ddVal) => {
+        if (!Number.isFinite(ddVal)) return NaN;
+        return ddTop + (Math.abs(ddVal) / Math.abs(minDd)) * ddH;
+      };
 
       // Sub-pane frame & 0% ceiling
       ctx.strokeStyle = "rgba(244, 63, 94, 0.25)";
@@ -1205,25 +1395,45 @@
       ddGrad.addColorStop(0, "rgba(244, 63, 94, 0.10)");
       ddGrad.addColorStop(1, "rgba(244, 63, 94, 0.32)");
       ctx.fillStyle = ddGrad;
-      ctx.beginPath();
-      ctx.moveTo(xFn(0), ddTop);
-      for (let i = 0; i < drawdownPct.length; i++) {
-        ctx.lineTo(xFn(i), yDdFn(drawdownPct[i]));
+      let i = 0;
+      while (i < drawdownPct.length) {
+        while (i < drawdownPct.length && !Number.isFinite(yDdFn(drawdownPct[i]))) i++;
+        const segStart = i;
+        while (i < drawdownPct.length && Number.isFinite(yDdFn(drawdownPct[i]))) i++;
+        const segEnd = i - 1;
+        if (segEnd - segStart >= 1) {
+          ctx.beginPath();
+          ctx.moveTo(xFn(segStart), ddTop);
+          for (let j = segStart; j <= segEnd; j++) {
+            ctx.lineTo(xFn(j), yDdFn(drawdownPct[j]));
+          }
+          ctx.lineTo(xFn(segEnd), ddTop);
+          ctx.closePath();
+          ctx.fill();
+        }
       }
-      ctx.lineTo(xFn(drawdownPct.length - 1), ddTop);
-      ctx.closePath();
-      ctx.fill();
 
       ctx.strokeStyle = "#f43f5e";
       ctx.lineWidth = 1.35;
       ctx.beginPath();
-      for (let i = 0; i < drawdownPct.length; i++) {
-        const x = xFn(i);
-        const y = yDdFn(drawdownPct[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      let ddStarted = false;
+      let ddHasPath = false;
+      for (let j = 0; j < drawdownPct.length; j++) {
+        const x = xFn(j);
+        const y = yDdFn(drawdownPct[j]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          ddStarted = false;
+          continue;
+        }
+        if (!ddStarted) {
+          ctx.moveTo(x, y);
+          ddStarted = true;
+          ddHasPath = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       }
-      ctx.stroke();
+      if (ddHasPath) ctx.stroke();
       ctx.restore();
     }
 
@@ -1244,7 +1454,13 @@
     let legendY = 16;
     ctx.font = "11px sans-serif";
     seriesList.forEach((s) => {
-      const endNav = s.navs[s.navs.length - 1];
+      let endNav = NaN;
+      for (let i = s.navs.length - 1; i >= 0; i--) {
+        if (Number.isFinite(s.navs[i])) {
+          endNav = s.navs[i];
+          break;
+        }
+      }
       const pct = (endNav - 1.0) * 100;
       const retStr = Number.isFinite(pct) ? `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%` : "";
       const text = `${s.name} (${retStr})`;

@@ -3,14 +3,16 @@
  * Screening Call History, and Specific Prediction Call History.
  */
 
-import { AppState, apiFetch, showToast, isShortlisted, toggleShortlist, updateShortlistBadges } from "../state.js";
+import { AppState, apiFetch, showToast, isShortlisted, toggleShortlist, updateShortlistBadges, syncShortlistButtonStates } from "../state.js";
 import {
   escapeHtml,
   formatDate,
+  isFiniteNumeric,
   fmtPct,
   fmtRetBadge,
   get2dMedianPct,
   getHorizonMetrics,
+  computeHorizonWinProbPct,
   renderModelBadge,
   renderCategoryBadges,
   renderShortlistStar,
@@ -20,13 +22,27 @@ import {
 import { openStockDetail, quickRunPrediction } from "./stock_detail.js";
 import { inspectScreeningRun } from "./screening_inspector.js";
 
+let overviewReqId = 0;
+let overviewAbortController = null;
+let parquetSearchReqId = 0;
+let parquetSearchAbortController = null;
+
 export async function loadOverview() {
+  const reqId = ++overviewReqId;
+  if (overviewAbortController) {
+    overviewAbortController.abort();
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  overviewAbortController = controller;
+
   try {
     const sourceFilter = document.getElementById("predHistorySourceSelect")?.value || "all";
     const modelFilter = document.getElementById("trackedModelFilterSelect")?.value || "all";
     const data = await apiFetch(
-      `/api/overview?source=${encodeURIComponent(sourceFilter)}&model_run=${encodeURIComponent(modelFilter)}`
+      `/api/overview?source=${encodeURIComponent(sourceFilter)}&model_run=${encodeURIComponent(modelFilter)}`,
+      controller ? { signal: controller.signal } : {}
     );
+    if (reqId !== overviewReqId) return;
     AppState.overview = data;
 
     // Sync shortlist from overview or fallback
@@ -35,6 +51,7 @@ export async function loadOverview() {
       AppState.shortlistTickers = new Set(data.shortlist.map((x) => (x.ticker || "").toUpperCase()));
     }
     updateShortlistBadges();
+    syncShortlistButtonStates();
 
     // Sync active jobs if present
     if (Array.isArray(data.active_jobs)) {
@@ -43,7 +60,12 @@ export async function loadOverview() {
 
     renderDashboardOverview();
   } catch (err) {
+    if (err?.name === "AbortError" || reqId !== overviewReqId) return;
     showToast("Failed loading overview: " + err.message, true);
+  } finally {
+    if (overviewAbortController === controller) {
+      overviewAbortController = null;
+    }
   }
 }
 
@@ -290,7 +312,6 @@ export function setTrackedViewMode(mode) {
         <option value="sharpe_gt_35">&gt; 0.35 (Strong Conviction)</option>
         <option value="sharpe_0_35">0.00 to 0.35 (Modest)</option>
         <option value="sharpe_neg">&lt; 0.00 (Negative Drift)</option>
-        <option value="0.5_1.0">0.50% to 1.00%</option>
         <option value="custom">Custom Sharpe...</option>
       `;
     }
@@ -318,7 +339,6 @@ export function setTrackedViewMode(mode) {
         <option value="prob_gt_60">&ge; 60% (Favorable Alpha)</option>
         <option value="prob_50_60">50% to 60% (Slight Edge)</option>
         <option value="prob_lt_50">&lt; 50% (Bearish Tilt)</option>
-        <option value="0.5_1.0">0.50% to 1.00%</option>
         <option value="custom">Custom Prob...</option>
       `;
     }
@@ -404,6 +424,9 @@ export function clearTrackedTableFilters() {
   const topF = document.getElementById("trackedFilterSelect");
   const topS = document.getElementById("trackedSearchInput");
 
+  const prevModel = tm?.value || m?.value || "all";
+  const needsOverviewReload = prevModel !== "all";
+
   if (t) t.value = "";
   if (n) n.value = "";
   if (sec) sec.value = "all";
@@ -419,6 +442,12 @@ export function clearTrackedTableFilters() {
   if (topF) topF.value = "all";
   if (topS) topS.value = "";
 
+  AppState.shortlistFilterActive = false;
+  document.getElementById("btnFilterShortlist")?.classList.remove("active");
+
+  if (needsOverviewReload) {
+    return loadOverview();
+  }
   renderTrackedStocksTable();
 }
 
@@ -490,9 +519,6 @@ export function renderTrackedStocksTable() {
       maxBound = 0.35;
     } else if (range2d === "sharpe_neg") {
       maxBound = 0.00;
-    } else if (range2d === "0.5_1.0") {
-      minBound = 0.50;
-      maxBound = 1.00;
     } else if (range2d === "custom") {
       if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
         minBound = Number(minInputVal);
@@ -511,9 +537,6 @@ export function renderTrackedStocksTable() {
       maxBound = 60.0;
     } else if (range2d === "prob_lt_50") {
       maxBound = 50.0;
-    } else if (range2d === "0.5_1.0") {
-      minBound = 50.0;
-      maxBound = 60.0;
     } else if (range2d === "custom") {
       if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
         minBound = Number(minInputVal);
@@ -565,19 +588,13 @@ export function renderTrackedStocksTable() {
     if (mode === "volatility") {
       return hMetrics.spreadPct;
     } else if (mode === "cone_sharpe") {
-      if (hMetrics.ret_50 === null || hMetrics.ret_50 === undefined) return null;
-      const sp = (hMetrics.ret_90 !== undefined && hMetrics.ret_10 !== undefined)
+      if (!isFiniteNumeric(hMetrics.ret_50)) return null;
+      const sp = (isFiniteNumeric(hMetrics.ret_90) && isFiniteNumeric(hMetrics.ret_10))
         ? Math.max(0.001, Number(hMetrics.ret_90) - Number(hMetrics.ret_10))
         : 0.04;
       return Math.round((Number(hMetrics.ret_50) / sp) * 100) / 100;
     } else if (mode === "win_prob") {
-      if (hMetrics.ret_50 === null || hMetrics.ret_50 === undefined) return null;
-      const r50 = Number(hMetrics.ret_50);
-      const sp = (hMetrics.ret_90 !== undefined && hMetrics.ret_10 !== undefined)
-        ? Math.max(0.001, Number(hMetrics.ret_90) - Number(hMetrics.ret_10))
-        : 0.04;
-      const prob = Math.min(0.99, Math.max(0.01, 0.50 + (r50 / sp) * 0.40)) * 100;
-      return Math.round(prob * 10) / 10;
+      return computeHorizonWinProbPct(hMetrics);
     } else {
       return hMetrics.medPct;
     }
@@ -791,7 +808,7 @@ export function renderTrackedStocksTable() {
         <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}" data-pred-id="${predId}">
           <td>
             <div class="ticker-cell" style="display:flex; align-items:center; gap:6px;">
-              ${renderShortlistStar(safeTicker, isPinned)}
+              ${renderShortlistStar(item.ticker, isPinned)}
               <span class="ticker-symbol"><strong>${safeTicker}</strong></span>
               <span class="badge badge-universe ticker-sub-badge">${safeUniverse}</span>
             </div>
@@ -816,16 +833,30 @@ export function renderTrackedStocksTable() {
 }
 
 export async function searchParquetMemory() {
+  const reqId = ++parquetSearchReqId;
+  if (parquetSearchAbortController) {
+    parquetSearchAbortController.abort();
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  parquetSearchAbortController = controller;
+
   const q = document.getElementById("parquetSearchInput")?.value || "";
   const universe = document.getElementById("parquetUniverseSelect")?.value || "all";
   try {
     const data = await apiFetch(
-      `/api/parquet/search?q=${encodeURIComponent(q)}&universe=${encodeURIComponent(universe)}&limit=120`
+      `/api/parquet/search?q=${encodeURIComponent(q)}&universe=${encodeURIComponent(universe)}&limit=120`,
+      controller ? { signal: controller.signal } : {}
     );
+    if (reqId !== parquetSearchReqId) return;
     AppState.parquetTickers = data.tickers || [];
     renderParquetTable();
   } catch (err) {
+    if (err?.name === "AbortError" || reqId !== parquetSearchReqId) return;
     showToast("Parquet search error: " + err.message, true);
+  } finally {
+    if (parquetSearchAbortController === controller) {
+      parquetSearchAbortController = null;
+    }
   }
 }
 
@@ -886,12 +917,13 @@ export function renderScreeningHistory() {
         .map((x) => `${escapeHtml(x.ticker)} (${fmtRetBadge(x.cum2d_ret_50)})`)
         .join(", ");
       const isAct = AppState.activeScreenRun && AppState.activeScreenRun.id === run.id;
+      const safeUniverse = escapeHtml(String(run.universe || "--").toUpperCase());
       return `
         <div class="screen-history-card ${isAct ? "active" : ""}" data-action="inspect-screen" data-screen-id="${run.id}">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
             <div>
               <strong>Screen #${run.id}</strong>
-              <span class="badge badge-universe">${escapeHtml(run.universe.toUpperCase())}</span>
+              <span class="badge badge-universe">${safeUniverse}</span>
               ${renderModelBadge(run.run_id)}
               <span class="text-muted" style="font-size:11.5px;">Top ${run.top_n} • Min $${Number(run.min_price).toFixed(2)} • ${run.total_screened} screened (${run.duration_sec}s)</span>
             </div>

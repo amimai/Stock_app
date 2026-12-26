@@ -15,6 +15,8 @@ import io
 import json
 import math
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -34,6 +36,7 @@ import pandas as pd
 from stock_app.cones import build_cone_and_summary, enrich_prediction_with_realized
 from stock_app.db import StockAppDatabase
 from stock_app.bridge import MLStockBridge
+from stock_app.multi_pass_screener import MultiPassScreener
 from stock_app.serialization import (
     safe_json_dumps,
     safe_json_dumps as _safe_json_dumps,
@@ -361,7 +364,7 @@ class TestStockBridgeDetail(unittest.TestCase):
 
         self.bridge.loader = MockDataLoader(df)  # type: ignore
 
-        detail = self.bridge.get_stock_detail("TEST_NAN", bars_limit=50)
+        detail = self.bridge.get_stock_detail("TEST-NAN", bars_limit=50)
 
         # 2 rows with NaN close should have been dropped, leaving 8 bars
         self.assertEqual(len(detail["bars"]), 8)
@@ -375,7 +378,7 @@ class TestStockBridgeDetail(unittest.TestCase):
         # Check serialization with allow_nan=False
         dumped = json.dumps(detail, ensure_ascii=False, allow_nan=False)
         self.assertNotIn("NaN", dumped)
-        self.assertNotIn("null", [b["close"] for b in detail["bars"]])
+        self.assertNotIn(None, [b["close"] for b in detail["bars"]])
 
     def test_get_stock_detail_with_partial_nan_rows(self) -> None:
         dates = pd.date_range("2026-02-01", periods=5, freq="D")
@@ -393,7 +396,7 @@ class TestStockBridgeDetail(unittest.TestCase):
 
         self.bridge.loader = MockDataLoader(df)  # type: ignore
 
-        detail = self.bridge.get_stock_detail("TEST_PARTIAL", bars_limit=50)
+        detail = self.bridge.get_stock_detail("TEST-PARTIAL", bars_limit=50)
         self.assertEqual(len(detail["bars"]), 5)
 
         # Row 1 (index 1) should fall back to close for open, high, low, and 0 for volume
@@ -409,6 +412,8 @@ class TestStockBridgeDetail(unittest.TestCase):
 
     def test_real_data_000660_ks(self) -> None:
         """Test on actual cached 000660.KS Parquet file which contains the 2025-09-19 holiday NaN row."""
+        if "000660.KS" not in self.bridge.loader.list_stored_tickers(interval="1d"):
+            self.skipTest("000660.KS Parquet file not cached locally")
         try:
             detail = self.bridge.get_stock_detail("000660.KS", bars_limit=320)
         except Exception as e:
@@ -454,6 +459,8 @@ class TestRealDataHttpEndpoint(unittest.TestCase):
         cls.temp_dir.cleanup()
 
     def test_get_stock_000660_ks_http(self) -> None:
+        if "000660.KS" not in self.bridge.loader.list_stored_tickers(interval="1d"):
+            self.skipTest("000660.KS Parquet file not cached locally")
         url = f"http://127.0.0.1:{self.port}/api/stock/000660.KS"
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -726,39 +733,131 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
             self.assertIn("clearTrackedTableFilters", content)
 
     def test_median_2d_return_math_and_filtering(self) -> None:
-        def calc_pct(log_ret: float | None) -> float | None:
-            if log_ret is None or math.isnan(log_ret):
-                return None
-            return round((math.exp(log_ret) - 1.0) * 100.0, 4)
-
-        sample_stocks = [
-            {"ticker": "STOCK_A", "cum2d_ret_50": math.log(1.0 + 0.0075)},  # +0.75%
-            {"ticker": "STOCK_B", "cum2d_ret_50": math.log(1.0 + 0.0150)},  # +1.50%
-            {"ticker": "STOCK_C", "cum2d_ret_50": math.log(1.0 + 0.0050)},  # +0.50%
-            {"ticker": "STOCK_D", "cum2d_ret_50": math.log(1.0 + 0.0100)},  # +1.00%
-            {"ticker": "STOCK_E", "cum2d_ret_50": math.log(1.0 - 0.0050)},  # -0.50%
-            {"ticker": "STOCK_F", "cum2d_ret_50": None},
+        """Verifies real build_cone_and_summary -> DB round-trip and static/js/formatters.js 2d metrics."""
+        anchor_close = 100.0
+        quantiles = [0.10, 0.50, 0.90]
+        cases = [
+            ("STOCK_A", math.log(1.0 + 0.0075), 0.75),
+            ("STOCK_B", math.log(1.0 + 0.0150), 1.50),
+            ("STOCK_C", math.log(1.0 + 0.0050), 0.50),
+            ("STOCK_D", math.log(1.0 + 0.0100), 1.00),
+            ("STOCK_E", math.log(1.0 - 0.0050), -0.50),
         ]
 
-        # Filter for range 0.50% to 1.00%
-        hits = [
-            s
-            for s in sample_stocks
-            if (p := calc_pct(s["cum2d_ret_50"])) is not None and 0.50 <= p <= 1.00
-        ]
-        hit_tickers = {s["ticker"] for s in hits}
-        self.assertEqual(hit_tickers, {"STOCK_A", "STOCK_C", "STOCK_D"})
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = StockAppDatabase(Path(tmp_dir) / "tracked_2d.db")
 
-        # Sort descending
-        hits_desc = sorted(hits, key=lambda s: calc_pct(s["cum2d_ret_50"]) or -999, reverse=True)
-        self.assertEqual([s["ticker"] for s in hits_desc], ["STOCK_D", "STOCK_A", "STOCK_C"])
+            for ticker, log_ret_2d, _ in cases:
+                pred_rets = np.array(
+                    [
+                        [log_ret_2d * 0.5 - 0.01, log_ret_2d * 0.5, log_ret_2d * 0.5 + 0.01],
+                        [log_ret_2d - 0.02, log_ret_2d, log_ret_2d + 0.02],
+                    ],
+                    dtype=np.float64,
+                )
+                cone, summary = build_cone_and_summary(
+                    anchor_date="2026-10-16",
+                    anchor_close=anchor_close,
+                    milestones=[1, 2],
+                    quantiles=quantiles,
+                    pred_cum_returns=pred_rets,
+                )
+                db.save_prediction(
+                    ticker=ticker,
+                    anchor_date="2026-10-16",
+                    anchor_close=anchor_close,
+                    milestones=[1, 2],
+                    quantiles=quantiles,
+                    cone=cone,
+                    summary=summary,
+                    source="manual",
+                )
 
-        # Sort ascending
-        hits_asc = sorted(hits, key=lambda s: calc_pct(s["cum2d_ret_50"]) or 999)
-        self.assertEqual([s["ticker"] for s in hits_asc], ["STOCK_C", "STOCK_A", "STOCK_D"])
+            # STOCK_F has no 2d milestone -> cum2d_ret_50 and price_2d_50 must be None
+            cone_f, summary_f = build_cone_and_summary(
+                anchor_date="2026-10-16",
+                anchor_close=anchor_close,
+                milestones=[1],
+                quantiles=quantiles,
+                pred_cum_returns=np.array([[-0.01, 0.005, 0.02]], dtype=np.float64),
+            )
+            db.save_prediction(
+                ticker="STOCK_F",
+                anchor_date="2026-10-16",
+                anchor_close=anchor_close,
+                milestones=[1],
+                quantiles=quantiles,
+                cone=cone_f,
+                summary=summary_f,
+                source="manual",
+            )
+
+            # STOCK_NAN: summary with NaN cum2d_ret_50 is sanitized to None by StockAppDatabase
+            db.save_prediction(
+                ticker="STOCK_NAN",
+                anchor_date="2026-10-16",
+                anchor_close=anchor_close,
+                milestones=[1, 2],
+                quantiles=quantiles,
+                cone=cone_f,
+                summary={**summary_f, "cum2d_ret_50": float("nan")},
+                source="manual",
+            )
+
+            tracked_list = db.get_tracked_stocks()
+            by_ticker = {row["ticker"]: row for row in tracked_list}
+
+            for ticker, log_ret_2d, _ in cases:
+                latest_sum = by_ticker[ticker]["latest_summary"]
+                self.assertAlmostEqual(latest_sum["cum2d_ret_50"], log_ret_2d, places=5)
+                expected_px = round(anchor_close * math.exp(log_ret_2d), 4)
+                self.assertAlmostEqual(latest_sum["price_2d_50"], expected_px, places=3)
+
+            self.assertIsNone(by_ticker["STOCK_F"]["latest_summary"]["cum2d_ret_50"])
+            self.assertIsNone(by_ticker["STOCK_F"]["latest_summary"]["price_2d_50"])
+            self.assertIsNone(by_ticker["STOCK_NAN"]["latest_summary"]["cum2d_ret_50"])
+
+            # Verify real frontend ESM get2dMedianPct / get2dSpreadPct from static/js/formatters.js
+            node_bin = shutil.which("node")
+            if node_bin is not None:
+                formatters_path = APP_ROOT / "static" / "js" / "formatters.js"
+                js_script = (
+                    "import { pathToFileURL } from 'node:url';\n"
+                    "const mod = await import(pathToFileURL(process.argv[1]).href);\n"
+                    "const items = JSON.parse(process.argv[2]);\n"
+                    "const out = {};\n"
+                    "for (const it of items) {\n"
+                    "  out[it.ticker] = {\n"
+                    "    med: mod.get2dMedianPct(it),\n"
+                    "    spread: mod.get2dSpreadPct(it),\n"
+                    "  };\n"
+                    "}\n"
+                    "out._nan = mod.get2dMedianPct({ latest_summary: { cum2d_ret_50: Number.NaN } });\n"
+                    "out._fallback = mod.get2dMedianPct({ latest_summary: { horizons: { '2d': { ret_50: Math.log(1.0075) } } } });\n"
+                    "out._spread_missing = mod.get2dSpreadPct({ latest_summary: {} });\n"
+                    "out._spread_fallback = mod.get2dSpreadPct({ latest_summary: { cum2d_ret_10: -0.02, cum2d_ret_90: 0.06 } });\n"
+                    "console.log(JSON.stringify(out));\n"
+                )
+                proc = subprocess.run(
+                    [node_bin, "--input-type=module", "-e", js_script, str(formatters_path), json.dumps(tracked_list)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                )
+                js_out = json.loads(proc.stdout)
+                for ticker, _, expected_pct in cases:
+                    self.assertAlmostEqual(js_out[ticker]["med"], expected_pct, places=3)
+                    self.assertAlmostEqual(js_out[ticker]["spread"], 4.0, places=3)
+                self.assertIsNone(js_out["STOCK_F"]["med"])
+                self.assertIsNone(js_out["STOCK_NAN"]["med"])
+                self.assertIsNone(js_out["_nan"])
+                self.assertAlmostEqual(js_out["_fallback"], 0.75, places=3)
+                self.assertIsNone(js_out["_spread_missing"])
+                self.assertAlmostEqual(js_out["_spread_fallback"], 8.0, places=3)
 
     def test_volatility_spread_and_quantile_bands(self) -> None:
-        """Tests that build_cone_and_summary correctly derives Core 50% spread and volatility spread."""
+        """Tests that build_cone_and_summary derives Core 50% / 80% spreads and MultiPassScreener ranks volatility."""
         anchor_close = 150.0
         milestones = [1, 2, 5, 20]
         quantiles = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
@@ -784,16 +883,19 @@ class TestTrackedStocksColumnFilters(unittest.TestCase):
         self.assertAlmostEqual(summary["cum2d_ret_75"], 0.03, places=5)
         self.assertAlmostEqual(summary["volatility_spread_2d"], 0.08, places=5)
 
-        sample_stocks = [
-            {"ticker": "VOL_HIGH", "volatility_spread_2d": 0.085},  # 8.5%
-            {"ticker": "VOL_MID", "volatility_spread_2d": 0.045},   # 4.5%
-            {"ticker": "VOL_LOW", "volatility_spread_2d": 0.021},   # 2.1%
+        sample_candidates = [
+            {"ticker": "VOL_MID", "ret_50": 0.01, "volatility_spread": 0.045},
+            {"ticker": "VOL_HIGH", "ret_50": 0.02, "volatility_spread": summary["volatility_spread_2d"]},
+            {"ticker": "VOL_LOW", "ret_50": -0.02, "volatility_spread": 0.021},
         ]
-        high_vol = [s["ticker"] for s in sample_stocks if s["volatility_spread_2d"] * 100 > 6.0]
-        self.assertEqual(high_vol, ["VOL_HIGH"])
+        ranked_desc = MultiPassScreener.rank_candidates(sample_candidates, ranking_mode="volatility")
+        self.assertEqual([s["ticker"] for s in ranked_desc], ["VOL_HIGH", "VOL_MID", "VOL_LOW"])
 
-        sorted_vol = sorted(sample_stocks, key=lambda s: s["volatility_spread_2d"], reverse=True)
-        self.assertEqual([s["ticker"] for s in sorted_vol], ["VOL_HIGH", "VOL_MID", "VOL_LOW"])
+        # Per H21, bearish volatility ranking prioritizes bearish (ret_50 < 0) high-spread stocks
+        ranked_bearish = MultiPassScreener.rank_candidates(
+            sample_candidates, ranking_mode="volatility", direction="bearish"
+        )
+        self.assertEqual([s["ticker"] for s in ranked_bearish], ["VOL_LOW", "VOL_MID", "VOL_HIGH"])
 
 
 if __name__ == "__main__":

@@ -168,15 +168,13 @@ class TestDatabaseModelLineage(unittest.TestCase):
 class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
     """Verifies MLStockBridge discovers archived models and supports active model switching."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.temp_dir = tempfile.TemporaryDirectory()
-        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_bridge.db")
-        cls.bridge = MLStockBridge(cls.test_db)
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.test_db = StockAppDatabase(Path(self.temp_dir.name) / "test_bridge.db")
+        self.bridge = MLStockBridge(self.test_db)
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.temp_dir.cleanup()
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
 
     def test_list_available_models(self) -> None:
         models = self.bridge.list_available_models()
@@ -281,33 +279,30 @@ class TestBridgeModelDiscoveryAndSwitching(unittest.TestCase):
         self.assertIn("test_metrics", summary)
         te = summary["test_evaluation"]
         tm = summary["test_metrics"]
-        if "test_cov50" in tm:
-            self.assertIn("coverage_50pct_band", te)
-            self.assertEqual(tm["test_cov50"], te["coverage_50pct_band"])
-        if "test_score" in tm:
-            self.assertIn("score", te)
-            self.assertEqual(tm["test_score"], te["score"])
+        self.assertIn("test_cov50", tm)
+        self.assertIn("coverage_50pct_band", te)
+        self.assertEqual(tm["test_cov50"], te["coverage_50pct_band"])
+        self.assertIn("test_score", tm)
+        self.assertIn("score", te)
+        self.assertEqual(tm["test_score"], te["score"])
 
 
 class TestHttpModelSwitchingEndpoints(unittest.TestCase):
     """End-to-end integration tests for HTTP API endpoints."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.temp_dir = tempfile.TemporaryDirectory()
-        cls.test_db = StockAppDatabase(Path(cls.temp_dir.name) / "test_model_switching.db")
-        cls.test_bridge = MLStockBridge(cls.test_db)
-        cls.server = create_server("127.0.0.1", 0, db=cls.test_db, bridge=cls.test_bridge)
-        cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-        time.sleep(0.2)
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.test_db = StockAppDatabase(Path(self.temp_dir.name) / "test_model_switching.db")
+        self.test_bridge = MLStockBridge(self.test_db)
+        self.server = create_server("127.0.0.1", 0, db=self.test_db, bridge=self.test_bridge)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.temp_dir.cleanup()
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.temp_dir.cleanup()
 
     def test_get_api_models(self) -> None:
         url = f"http://127.0.0.1:{self.port}/api/models"

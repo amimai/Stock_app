@@ -11,6 +11,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -95,6 +96,61 @@ ml_metadata.DEFAULT_CONFIG_DIR = ML_STOCK_CONFIG_DIR
 
 logger = logging.getLogger(__name__)
 
+VALID_INTERVALS: frozenset[str] = frozenset({"1d", "1h"})
+
+# Allows valid Yahoo Finance symbols:
+#   AAPL, V, BRK-B, BRK.B, ^GSPC, ^VIX, 0005.HK, 005930.KS, BTC-USD,
+#   EURUSD=X, CL=F, DX-Y.NYB, 000001.SS
+# Rejects: empty, "/", "\", "..", leading/trailing ".", NUL, whitespace, globs.
+_VALID_TICKER_RE = re.compile(
+    r"^(?:\^[A-Z0-9][A-Z0-9.\-=]{0,30}|[A-Z0-9][A-Z0-9.\-=]{0,31})$"
+)
+_VALID_UNIVERSE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def validate_ticker(ticker: str) -> str:
+    """Validates and normalizes a ticker symbol, rejecting path-traversal characters."""
+    sym = str(ticker or "").strip().upper()
+    if (
+        not sym
+        or ".." in sym
+        or "/" in sym
+        or "\\" in sym
+        or "\x00" in sym
+        or sym.endswith(".")
+        or not _VALID_TICKER_RE.fullmatch(sym)
+    ):
+        raise ValueError(f"Invalid ticker symbol: '{ticker}'")
+    return sym
+
+
+def validate_interval(
+    interval: str,
+    *,
+    allow_auto: bool = False,
+    allow_both: bool = False,
+) -> str:
+    """Validates a market data interval against the allowed whitelist."""
+    clean = str(interval or "").strip().lower()
+    allowed = set(VALID_INTERVALS)
+    if allow_auto:
+        allowed.add("auto")
+    if allow_both:
+        allowed.add("both")
+    if clean not in allowed:
+        raise ValueError(
+            f"Invalid interval '{interval}'. Allowed values: {sorted(allowed)}."
+        )
+    return clean
+
+
+def validate_universe_name(name: str) -> str:
+    """Rejects path-traversal sequences in universe identifiers."""
+    clean = str(name or "").strip()
+    if not clean or ".." in clean or "/" in clean or "\\" in clean or "\x00" in clean:
+        raise ValueError(f"Path traversal detected in universe name: '{name}'")
+    return clean
+
 DEFAULT_FX_TO_USD: Dict[str, float] = {
     "USD": 1.0,
     "GBP": 1.27,
@@ -109,9 +165,18 @@ DEFAULT_FX_TO_USD: Dict[str, float] = {
     "CNH": 0.14,
 }
 
-_fx_cache: Dict[str, float] = {}
-_fx_cache_ts: float = 0.0
+_FX_CACHE_TTL_SECONDS: float = 600.0
+_fx_cache: Dict[Path, Tuple[float, Dict[str, float]]] = {}
 _fx_lock = threading.Lock()
+
+
+def invalidate_fx_cache(data_dir: Optional[Path] = None) -> None:
+    """Clears cached FX rates for a specific data_dir, or all entries when None."""
+    with _fx_lock:
+        if data_dir is None:
+            _fx_cache.clear()
+        else:
+            _fx_cache.pop(data_dir.resolve(), None)
 
 
 def get_fx_to_usd_rates(
@@ -119,14 +184,16 @@ def get_fx_to_usd_rates(
     force_refresh: bool = False,
 ) -> Dict[str, float]:
     """Reads latest close from cached FX Parquet files with 10-minute in-memory caching."""
-    global _fx_cache, _fx_cache_ts
+    d_dir = (data_dir or ML_STOCK_DATA_DIR).resolve()
     now = time.time()
     with _fx_lock:
-        if not force_refresh and _fx_cache and (now - _fx_cache_ts < 600.0):
-            return dict(_fx_cache)
+        entry = _fx_cache.get(d_dir)
+        if not force_refresh and entry is not None:
+            cached_ts, cached_rates = entry
+            if now - cached_ts < _FX_CACHE_TTL_SECONDS:
+                return dict(cached_rates)
 
     rates = dict(DEFAULT_FX_TO_USD)
-    d_dir = (data_dir or ML_STOCK_DATA_DIR).resolve()
 
     fx_files = {
         "EURUSD=X": ("EUR", False),
@@ -134,6 +201,7 @@ def get_fx_to_usd_rates(
         "JPY=X": ("JPY", True),
         "KRW=X": ("KRW", True),
         "CHF=X": ("CHF", True),
+        "HKD=X": ("HKD", True),
         "AUDUSD=X": ("AUD", False),
         "CAD=X": ("CAD", True),
         "CNH=X": ("CNH", True),
@@ -152,13 +220,8 @@ def get_fx_to_usd_rates(
                     c_valid = df["Close"].dropna()
                     if not c_valid.empty:
                         last_c = float(c_valid.iloc[-1])
-                        if last_c > 0:
-                            if ccy == "CHF":
-                                rate = (1.0 / last_c) if last_c < 1.0 else last_c
-                            elif invert and last_c > 1.0:
-                                rate = 1.0 / last_c
-                            else:
-                                rate = last_c
+                        if math.isfinite(last_c) and last_c > 0:
+                            rate = (1.0 / last_c) if invert else last_c
                             rates[ccy] = rate
                             if ccy == "GBP":
                                 rates["GBp"] = rate / 100.0
@@ -166,8 +229,7 @@ def get_fx_to_usd_rates(
                 pass
 
     with _fx_lock:
-        _fx_cache = dict(rates)
-        _fx_cache_ts = now
+        _fx_cache[d_dir] = (now, dict(rates))
 
     return dict(rates)
 
@@ -270,7 +332,9 @@ class MarketDataService:
         self._featurized_pool_cache: Dict[
             Tuple[str, Tuple[str, ...]], Dict[str, pd.DataFrame]
         ] = {}
-        self._raw_pool_dfs_cache: Dict[str, Dict[str, pd.DataFrame]] = {}
+        self._raw_pool_dfs_cache: Dict[
+            Tuple[str, int], Dict[str, pd.DataFrame]
+        ] = {}
         self._legacy_pool_slot: Optional[List[Tuple[str, np.ndarray]]] = None
 
     @property
@@ -296,17 +360,30 @@ class MarketDataService:
     @property
     def _legacy_raw_pool_dfs_cache(self) -> Optional[Dict[str, pd.DataFrame]]:
         with self._lock:
-            return self._raw_pool_dfs_cache.get("1d")
+            matches = [
+                (cached_tail, dfs)
+                for (iv, cached_tail), dfs in self._raw_pool_dfs_cache.items()
+                if iv == "1d"
+            ]
+            if not matches:
+                return None
+            matches.sort(key=lambda item: item[0], reverse=True)
+            return matches[0][1]
 
     @_legacy_raw_pool_dfs_cache.setter
     def _legacy_raw_pool_dfs_cache(
         self, val: Optional[Dict[str, pd.DataFrame]]
     ) -> None:
         with self._lock:
-            if val is None:
-                self._raw_pool_dfs_cache.pop("1d", None)
-            else:
-                self._raw_pool_dfs_cache["1d"] = val
+            to_remove = [k for k in self._raw_pool_dfs_cache if k[0] == "1d"]
+            for k in to_remove:
+                self._raw_pool_dfs_cache.pop(k, None)
+            if val is not None:
+                inferred_tail = max(
+                    (len(df) for df in val.values() if df is not None),
+                    default=0,
+                )
+                self._raw_pool_dfs_cache[("1d", inferred_tail)] = val
 
     @property
     def _legacy_featurized_pool_cache(
@@ -338,6 +415,7 @@ class MarketDataService:
             self._featurized_pool_cache.clear()
             self._raw_pool_dfs_cache.clear()
             self._legacy_pool_slot = None
+        invalidate_fx_cache(self.data_dir)
 
     def get_fx_to_usd_rates(self, force_refresh: bool = False) -> Dict[str, float]:
         """Returns FX conversion rates to USD with in-memory caching."""
@@ -462,6 +540,8 @@ class MarketDataService:
         db: Optional[Any] = None,
     ) -> List[str]:
         """Resolves 'all' / 'global_all', 'shortlist', any preset ID, or comma-separated list into deduplicated sorted tickers."""
+        validate_interval(interval, allow_auto=True)
+        config_dir_resolved = self.config_dir.resolve()
         preset_map = {
             "global_all": [
                 "sp500", "nasdaq100", "us_extended", "ftse100", "dax40",
@@ -504,35 +584,50 @@ class MarketDataService:
         selected_tickers: set[str] = set()
         shortlist_requested = False
         for u_name in expanded_universes:
-            u_clean = u_name.strip()
-            if u_clean.lower() == "shortlist":
+            u_clean = validate_universe_name(u_name)
+            u_lower = u_clean.lower()
+            if u_lower == "shortlist":
                 shortlist_requested = True
                 if db is not None and hasattr(db, "list_shortlist"):
                     for it in db.list_shortlist():
-                        sym = str(it.get("ticker") or "").strip().upper()
-                        if sym:
-                            selected_tickers.add(sym)
+                        raw_sym = it.get("ticker")
+                        if not raw_sym or not str(raw_sym).strip():
+                            continue
+                        try:
+                            selected_tickers.add(validate_ticker(str(raw_sym)))
+                        except ValueError as exc:
+                            logger.debug("Skipping invalid shortlist ticker %r: %s", raw_sym, exc)
                 continue
 
-            u_file = self.config_dir / f"{u_clean.lower()}.json"
-            if u_file.exists():
-                try:
-                    data = json.loads(u_file.read_text(encoding="utf-8"))
-                    for t in data.get("tickers", []):
-                        if t and t.strip():
-                            selected_tickers.add(t.strip().upper())
-                except Exception:
-                    pass
-            else:
-                try:
-                    mgr_tickers = self.universe_mgr.load_universe_tickers(u_clean.lower())
+            loaded_from_universe = False
+            if _VALID_UNIVERSE_ID_RE.fullmatch(u_lower):
+                u_file = (self.config_dir / f"{u_lower}.json").resolve()
+                if not u_file.is_relative_to(config_dir_resolved):
+                    raise ValueError(f"Path traversal detected in universe name: '{u_name}'")
+                if u_file.is_file():
+                    try:
+                        data = json.loads(u_file.read_text(encoding="utf-8"))
+                        for t in data.get("tickers", []):
+                            if t and str(t).strip():
+                                selected_tickers.add(validate_ticker(str(t)))
+                        loaded_from_universe = True
+                    except ValueError:
+                        raise
+                    except Exception:
+                        pass
+                else:
+                    mgr_tickers = None
+                    try:
+                        mgr_tickers = self.universe_mgr.load_universe_tickers(u_lower)
+                    except Exception:
+                        mgr_tickers = None
                     if mgr_tickers:
                         for t in mgr_tickers:
-                            selected_tickers.add(t.strip().upper())
-                    else:
-                        selected_tickers.add(u_clean.upper())
-                except Exception:
-                    selected_tickers.add(u_clean.upper())
+                            selected_tickers.add(validate_ticker(str(t)))
+                        loaded_from_universe = True
+
+            if not loaded_from_universe:
+                selected_tickers.add(validate_ticker(u_clean))
 
         if shortlist_requested and not selected_tickers:
             raise ValueError(
@@ -566,6 +661,10 @@ class MarketDataService:
         interval: str = "1d",
     ) -> List[Dict[str, Any]]:
         """Searches tickers stored in Parquet cache matching query and universe filters."""
+        interval = validate_interval(interval)
+        if limit <= 0:
+            return []
+
         list_fn = getattr(self.loader, "list_stored_tickers", None)
         stored = list_fn(interval=interval) if callable(list_fn) else []
         stored_set = set(stored)
@@ -582,7 +681,7 @@ class MarketDataService:
         q = query.strip().upper()
         u_filter = universe.strip().lower()
 
-        results: List[Dict[str, Any]] = []
+        matches: List[Tuple[int, str, Dict[str, Any]]] = []
         for sym in sorted(stored_set):
             info = self.get_ticker_info(sym)
             if u_filter and u_filter != "all" and info["universe"].lower() != u_filter:
@@ -592,7 +691,19 @@ class MarketDataService:
                 sec_upper = info["sector"].upper()
                 if q not in sym and q not in name_upper and q not in sec_upper:
                     continue
+                rank = 0 if sym == q else (1 if sym.startswith(q) else 2)
+                matches.append((rank, sym, info))
+            else:
+                matches.append((0, sym, info))
+                if len(matches) >= limit:
+                    break
 
+        if q:
+            matches.sort(key=lambda item: (item[0], item[1]))
+            matches = matches[:limit]
+
+        results: List[Dict[str, Any]] = []
+        for _, sym, info in matches:
             t_stat = tracked_map.get(sym)
             results.append(
                 {
@@ -604,16 +715,6 @@ class MarketDataService:
                     "latest_anchor_date": t_stat["latest_anchor_date"] if t_stat else None,
                 }
             )
-            if len(results) >= limit:
-                break
-
-        if q:
-            results.sort(
-                key=lambda x: (
-                    0 if x["ticker"] == q else (1 if x["ticker"].startswith(q) else 2),
-                    x["ticker"],
-                )
-            )
         return results
 
     def update_cached_data(
@@ -623,7 +724,8 @@ class MarketDataService:
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
         """Delegates cache updates strictly to ML_stock's YahooParquetDataLoader."""
-        cleaned = [t.upper().strip() for t in tickers if t and t.strip()]
+        interval = validate_interval(interval, allow_both=True)
+        cleaned = [validate_ticker(t) for t in tickers if t and str(t).strip()]
         if not cleaned:
             raise ValueError("No ticker symbols provided for cache update.")
 
@@ -747,6 +849,12 @@ class MarketDataService:
         interval: str = "1d",
     ) -> List[str]:
         """Selects candidate ticker pool prioritizing anchor names + deterministic shuffle."""
+        interval = validate_interval(interval)
+        target_sym = (
+            validate_ticker(target_sym)
+            if (target_sym and str(target_sym).strip())
+            else ""
+        )
         list_fn = getattr(self.loader, "list_stored_tickers", None)
         stored = list_fn(interval=interval) if callable(list_fn) else []
         if not stored:
@@ -772,18 +880,51 @@ class MarketDataService:
         interval: str = "1d",
     ) -> Dict[str, pd.DataFrame]:
         """Loads and caches raw OHLCV tail DataFrames for candidate market tickers."""
+        interval = validate_interval(interval)
+        req_min_bars = max(1, int(min_bars))
+        req_tail_bars = max(req_min_bars, int(tail_bars))
+        min_required_pool = min(32, len(candidates))
+
         with self._lock:
-            cached_dfs = self._raw_pool_dfs_cache.get(interval)
-            if cached_dfs is not None and len(cached_dfs) >= min(32, len(candidates)):
-                return cached_dfs
+            matching_entries = sorted(
+                (
+                    (cached_tail, dfs)
+                    for (iv, cached_tail), dfs in self._raw_pool_dfs_cache.items()
+                    if iv == interval and cached_tail >= req_tail_bars
+                ),
+                key=lambda item: item[0],
+            )
+            for cached_tail, cached_dfs in matching_entries:
+                if cached_tail == req_tail_bars:
+                    eligible = {
+                        sym: df
+                        for sym, df in cached_dfs.items()
+                        if df is not None and len(df) >= req_min_bars
+                    }
+                else:
+                    eligible = {
+                        sym: (
+                            df.iloc[-req_tail_bars:]
+                            if len(df) > req_tail_bars
+                            else df
+                        )
+                        for sym, df in cached_dfs.items()
+                        if df is not None and len(df) >= req_min_bars
+                    }
+                if len(eligible) >= min_required_pool:
+                    return eligible
 
         raw_dfs: Dict[str, pd.DataFrame] = {}
 
         def _load_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
             try:
                 df_c = self.loader.load(ticker=sym, interval=interval, auto_fetch=False)
-                if df_c is not None and not df_c.empty and len(df_c) >= min_bars:
-                    return sym, (df_c.iloc[-tail_bars:] if len(df_c) > tail_bars else df_c)
+                if df_c is not None and not df_c.empty and len(df_c) >= req_min_bars:
+                    return sym, (
+                        df_c.iloc[-req_tail_bars:]
+                        if len(df_c) > req_tail_bars
+                        else df_c
+                    )
             except Exception:
                 pass
             return sym, None
@@ -795,7 +936,21 @@ class MarketDataService:
 
         with self._lock:
             if raw_dfs:
-                self._raw_pool_dfs_cache[interval] = raw_dfs
+                has_larger_superset = any(
+                    iv == interval
+                    and cached_tail > req_tail_bars
+                    and len(dfs) >= min_required_pool
+                    for (iv, cached_tail), dfs in self._raw_pool_dfs_cache.items()
+                )
+                if not has_larger_superset:
+                    smaller_keys = [
+                        k
+                        for k in self._raw_pool_dfs_cache
+                        if k[0] == interval and k[1] < req_tail_bars
+                    ]
+                    for k in smaller_keys:
+                        self._raw_pool_dfs_cache.pop(k, None)
+                    self._raw_pool_dfs_cache[(interval, req_tail_bars)] = raw_dfs
         return raw_dfs
 
     def load_market_pool_as_of(
@@ -809,19 +964,27 @@ class MarketDataService:
         interval: str = "1d",
     ) -> List[Tuple[str, np.ndarray]]:
         """Loads market context pool with cross-sectional support, optionally sliced to as_of_date."""
-        target_sym = target_ticker.upper().strip()
+        interval = validate_interval(interval)
+        target_sym = (
+            validate_ticker(target_ticker)
+            if (target_ticker and str(target_ticker).strip())
+            else ""
+        )
         active_cols = list(getattr(fe, "feature_cols", []))
         cache_key = (interval, tuple(active_cols))
         tail_bars = max(220, lookback + 60)
+        pool_fetch_size = max_pool_size + (1 if target_sym else 0)
 
         with self._lock:
             cached_pool = self._market_pool_cache.get(cache_key)
             if not as_of_date and cached_pool is not None and len(cached_pool) > 0:
                 if cached_pool[0][1].shape == (lookback, len(active_cols)):
-                    return [item for item in cached_pool if item[0] != target_sym]
+                    return [
+                        item for item in cached_pool if item[0] != target_sym
+                    ][:max_pool_size]
 
         candidates = self.get_candidate_pool_tickers(
-            target_sym, max_pool_size=max_pool_size, interval=interval
+            "", max_pool_size=pool_fetch_size, interval=interval
         )
         if not candidates:
             return []
@@ -853,7 +1016,7 @@ class MarketDataService:
                         else df_sliced
                     )
 
-            if target_eval_df is not None and not target_eval_df.empty:
+            if target_sym and target_eval_df is not None and not target_eval_df.empty:
                 panel_raw[target_sym] = (
                     target_eval_df.iloc[-tail_bars:]
                     if len(target_eval_df) > tail_bars
@@ -882,22 +1045,28 @@ class MarketDataService:
                 with self._lock:
                     if not as_of_date:
                         self._market_pool_cache[cache_key] = pool
-                return [item for item in pool if item[0] != target_sym]
+                return [item for item in pool if item[0] != target_sym][:max_pool_size]
 
         if not as_of_date and interval == "1d":
             loaded_pool = load_cached_market_context_pool(
                 loader=self.loader,
-                target_ticker=target_sym,
+                target_ticker="",
                 lookback=lookback,
                 fe=fe,
-                max_pool_size=max_pool_size,
+                max_pool_size=pool_fetch_size,
             )
             with self._lock:
                 self._market_pool_cache[cache_key] = loaded_pool
-            return [item for item in loaded_pool if item[0] != target_sym]
+            return [
+                item for item in loaded_pool if item[0] != target_sym
+            ][:max_pool_size]
 
         pool_iso: List[Tuple[str, np.ndarray]] = []
-        for sym in candidates[:max_pool_size]:
+        for sym in candidates:
+            if sym == target_sym:
+                continue
+            if len(pool_iso) >= max_pool_size:
+                break
             try:
                 df_c = self.loader.load(
                     ticker=sym, interval=interval, end=as_of_date, auto_fetch=False
@@ -925,7 +1094,8 @@ class MarketDataService:
         interval: str = "1d",
     ) -> Tuple[pd.DataFrame, List[Tuple[str, np.ndarray]]]:
         """Computes features for target ticker and loads market context pool."""
-        sym = ticker.upper().strip()
+        interval = validate_interval(interval)
+        sym = validate_ticker(ticker)
         fe = FeatureExtractor(feature_cols=feature_cols)
         has_cs = any(col in feature_cols for col in CROSS_SECTIONAL_FEATURE_COLUMNS)
         pool_target_size = max(140, market_context_size + 32)
@@ -955,7 +1125,7 @@ class MarketDataService:
             elif has_cs:
                 tail_bars = max(220, lookback + 60)
                 candidates = self.get_candidate_pool_tickers(
-                    sym, max_pool_size=min(80, pool_target_size), interval=interval
+                    "", max_pool_size=min(80, pool_target_size), interval=interval
                 )
                 base_raw = self._load_raw_pool_dfs(
                     candidates,
@@ -1007,8 +1177,9 @@ class MarketDataService:
         model_run: Optional[str] = None,
         interval: str = "1d",
     ) -> Dict[str, Any]:
-        """Loads OHLCV bars, calculates day change, and enriches historical predictions."""
-        sym = ticker.upper().strip()
+        """Loads OHLCV bars, calculates bar and daily change, and enriches historical predictions."""
+        sym = validate_ticker(ticker)
+        interval = validate_interval(interval)
         info = self.get_ticker_info(sym)
 
         df = pd.DataFrame()
@@ -1030,7 +1201,8 @@ class MarketDataService:
             p_1h = self.loader.get_file_path(sym, interval="1h")
             has_1h_data = bool(p_1h and p_1h.exists())
         except Exception:
-            has_1h_data = (self.data_dir / "1h" / f"{sym}.parquet").exists()
+            cand_1h = (self.data_dir / "1h" / f"{sym}.parquet").resolve()
+            has_1h_data = cand_1h.is_relative_to(self.data_dir.resolve()) and cand_1h.is_file()
 
         # Load 1d df for quant stats and daily prediction enrichment if interval == "1h"
         df_1d = df if interval == "1d" else pd.DataFrame()
@@ -1068,11 +1240,31 @@ class MarketDataService:
 
         latest_bar = bars[-1] if bars else None
         prev_bar = bars[-2] if len(bars) >= 2 else None
-        day_change_pct = None
-        if latest_bar and prev_bar and prev_bar["close"] > 0:
-            day_change_pct = round(
+        bar_change_pct = None
+        if (
+            latest_bar
+            and prev_bar
+            and math.isfinite(latest_bar["close"])
+            and math.isfinite(prev_bar["close"])
+            and prev_bar["close"] > 0
+        ):
+            bar_change_pct = round(
                 (latest_bar["close"] - prev_bar["close"]) / prev_bar["close"], 6
             )
+
+        if interval == "1d":
+            day_change_pct = bar_change_pct
+        else:
+            day_change_pct = None
+            if df_1d is not None and not df_1d.empty:
+                close_col_1d = "Close" if "Close" in df_1d.columns else df_1d.columns[0]
+                closes_1d = pd.to_numeric(df_1d[close_col_1d], errors="coerce").dropna()
+                closes_1d = closes_1d[np.isfinite(closes_1d.values)]
+                if len(closes_1d) >= 2:
+                    prev_1d = float(closes_1d.iloc[-2])
+                    latest_1d = float(closes_1d.iloc[-1])
+                    if prev_1d > 0:
+                        day_change_pct = round((latest_1d - prev_1d) / prev_1d, 6)
 
         return {
             **info,
@@ -1085,6 +1277,7 @@ class MarketDataService:
             "realized_vol_20d": q_stats["realized_vol_20d"],
             "interval": interval,
             "latest_bar": latest_bar,
+            "bar_change_pct": bar_change_pct,
             "day_change_pct": day_change_pct,
             "bars": bars,
             "predictions": enriched_preds,

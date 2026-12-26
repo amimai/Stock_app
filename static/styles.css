@@ -16,6 +16,7 @@
   --vol-bg: rgba(245, 158, 11, 0.15);
   --idx: #a855f7;
   --idx-bg: rgba(168, 85, 247, 0.15);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
 * {
@@ -253,6 +254,11 @@ body {
   flex-wrap: nowrap;
 }
 
+.btn-tip-group {
+  display: inline-flex;
+  align-items: center;
+}
+
 /* Tables */
 .table-wrap {
   width: 100%;
@@ -297,6 +303,12 @@ body {
   box-sizing: border-box;
 }
 
+.data-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
 .data-table th {
   text-align: left;
   padding: 8px 6px;
@@ -304,20 +316,14 @@ body {
   color: var(--text-muted);
   font-weight: 600;
   border-bottom: 1px solid var(--border);
-  position: sticky;
-  top: 0;
-  z-index: 10;
 }
 
 /* Table Column Filters & Header Sort */
 .table-filter-row th {
-  position: sticky !important;
-  top: 34px;
   background: #101827 !important;
   padding: 5px 4px;
   font-weight: normal;
   border-bottom: 2px solid var(--border);
-  z-index: 9;
 }
 
 .col-filter-input,
@@ -507,6 +513,9 @@ body {
 .text-bear { color: var(--bear); font-weight: 600; }
 .text-vol { color: var(--vol); font-weight: 600; }
 .text-muted { color: var(--text-muted); }
+.text-accent { color: var(--accent); }
+.font-mono { font-family: var(--font-mono); }
+.font-bold { font-weight: 700; }
 
 .badge {
   display: inline-block;
@@ -524,6 +533,7 @@ body {
 .badge-index { background: var(--idx-bg); color: var(--idx); }
 .badge-universe { background: #1e293b; color: #cbd5e1; border: 1px solid var(--border); }
 .badge-sector { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); }
+.badge-muted { background: rgba(148, 163, 184, 0.14); color: var(--text-muted); border: 1px solid rgba(148, 163, 184, 0.25); }
 .badge-count { background: var(--accent-strong); color: #fff; border-radius: 99px; padding: 2px 8px; }
 
 /* Buttons & Inputs */
@@ -549,6 +559,15 @@ body {
 
 .btn-primary:hover:not(:disabled) {
   background: #0369a1;
+}
+
+.btn-success {
+  background: var(--bull);
+  color: #fff;
+}
+
+.btn-success:hover:not(:disabled) {
+  background: #059669;
 }
 
 .btn-secondary {
@@ -885,6 +904,7 @@ canvas {
 .modal-backdrop {
   position: fixed;
   inset: 0;
+  padding: 16px;
   background: rgba(0, 0, 0, 0.7);
   display: flex;
   align-items: center;
@@ -898,6 +918,10 @@ canvas {
   border-radius: 10px;
   width: 100%;
   max-width: 480px;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 
@@ -907,10 +931,24 @@ canvas {
   justify-content: space-between;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
-.modal-footer { border-bottom: none; border-top: 1px solid var(--border); justify-content: flex-end; gap: 8px; }
-.modal-body { padding: 16px; }
+.modal-footer {
+  border-bottom: none;
+  border-top: 1px solid var(--border);
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.modal-body {
+  padding: 16px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
 .modal-desc { font-size: 12px; color: var(--text-muted); margin-bottom: 14px; }
 .form-grid { display: flex; flex-direction: column; gap: 12px; }
 .form-group label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
@@ -1300,6 +1338,14 @@ canvas {
   letter-spacing: 0.02em;
 }
 
+.badge-model-v3 {
+  background: rgba(139, 92, 246, 0.2);
+  color: #a78bfa;
+  border: 1px solid rgba(139, 92, 246, 0.48);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
 .status-pill-completed {
   display: inline-block;
   font-size: 10.5px;
@@ -1539,8 +1585,8 @@ canvas {
 /* ==================== NON-BLOCKING LIVE JOB BANNER ==================== */
 .job-banner {
   position: sticky;
-  top: 56px;
-  z-index: 990;
+  top: var(--topbar-height, 57px);
+  z-index: 95;
   background: linear-gradient(90deg, #091322, #0e1e35, #091322);
   border-bottom: 1px solid rgba(56, 189, 248, 0.4);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);

@@ -69,9 +69,11 @@ class JobContext:
 class JobManager:
     """Manages asynchronous background jobs using a thread pool executor."""
 
+    _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
     def __init__(self, max_workers: int = 2, max_retained_jobs: int = 100) -> None:
         self.max_workers = int(max_workers)
-        self.max_retained_jobs = int(max_retained_jobs)
+        self.max_retained_jobs = max(0, int(max_retained_jobs))
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="stock_app_job",
@@ -79,7 +81,30 @@ class JobManager:
         self._jobs: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._cancel_events: Dict[str, threading.Event] = {}
         self._futures: Dict[str, Future[Any]] = {}
+        self._start_times: Dict[str, float] = {}
         self._lock = threading.RLock()
+
+    def _prune_retained_jobs_locked(self) -> None:
+        """Evicts oldest terminal jobs while total retained jobs exceed max_retained_jobs.
+
+        Active ('queued' / 'running') jobs are never evicted; if all jobs are active,
+        retention temporarily exceeds max_retained_jobs until jobs finish.
+        Caller must hold self._lock.
+        """
+        excess = len(self._jobs) - self.max_retained_jobs
+        if excess <= 0:
+            return
+        evict_ids: List[str] = []
+        for jid, job in self._jobs.items():
+            if job.get("status") in self._TERMINAL_STATUSES:
+                evict_ids.append(jid)
+                if len(evict_ids) >= excess:
+                    break
+        for jid in evict_ids:
+            self._jobs.pop(jid, None)
+            self._cancel_events.pop(jid, None)
+            self._futures.pop(jid, None)
+            self._start_times.pop(jid, None)
 
     def submit_job(
         self,
@@ -119,11 +144,8 @@ class JobManager:
             self._jobs[job_id] = dict(job_snapshot)
             self._cancel_events[job_id] = cancel_event
 
-            # Evict oldest completed/terminal jobs if exceeding max retention
-            while len(self._jobs) > self.max_retained_jobs:
-                evicted_id, _ = self._jobs.popitem(last=False)
-                self._cancel_events.pop(evicted_id, None)
-                self._futures.pop(evicted_id, None)
+            # Evict oldest terminal jobs if exceeding max retention (never evict active jobs)
+            self._prune_retained_jobs_locked()
 
         ctx = JobContext(job_id=job_id, manager=self)
 
@@ -137,22 +159,24 @@ class JobManager:
                         job["completed_at"] = datetime.now(timezone.utc).isoformat(
                             timespec="seconds"
                         )
+                    self._prune_retained_jobs_locked()
                     return
                 job = self._jobs.get(job_id)
+                start_time = time.perf_counter()
                 if job:
                     job["status"] = "running"
                     job["started_at"] = datetime.now(timezone.utc).isoformat(
                         timespec="seconds"
                     )
                     job["message"] = "Running"
+                    self._start_times[job_id] = start_time
 
-            start_time = time.perf_counter()
             try:
                 ctx.check_cancelled()
                 res = fn(ctx)
                 ctx.check_cancelled()
 
-                duration = time.perf_counter() - start_time
+                rounded_dur = round(time.perf_counter() - start_time, 3)
                 now_done = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 with self._lock:
                     job = self._jobs.get(job_id)
@@ -161,10 +185,13 @@ class JobManager:
                         job["progress"] = 1.0
                         job["message"] = "Completed"
                         job["completed_at"] = now_done
-                        job["duration_sec"] = round(duration, 3)
+                        job["duration_sec"] = rounded_dur
+                        job["elapsed_sec"] = rounded_dur
                         job["result"] = sanitize_for_json(res)
+                    self._start_times.pop(job_id, None)
+                    self._prune_retained_jobs_locked()
             except JobCancelledError as e:
-                duration = time.perf_counter() - start_time
+                rounded_dur = round(time.perf_counter() - start_time, 3)
                 now_canc = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 with self._lock:
                     job = self._jobs.get(job_id)
@@ -172,9 +199,12 @@ class JobManager:
                         job["status"] = "cancelled"
                         job["message"] = str(e) or "Job cancelled by user"
                         job["completed_at"] = now_canc
-                        job["duration_sec"] = round(duration, 3)
+                        job["duration_sec"] = rounded_dur
+                        job["elapsed_sec"] = rounded_dur
+                    self._start_times.pop(job_id, None)
+                    self._prune_retained_jobs_locked()
             except Exception as exc:
-                duration = time.perf_counter() - start_time
+                rounded_dur = round(time.perf_counter() - start_time, 3)
                 now_fail = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 tb = traceback.format_exc()
                 logger.error("Job %s (%s) failed: %s", job_id, job_type, exc)
@@ -186,25 +216,47 @@ class JobManager:
                         job["error"] = str(exc)
                         job["traceback"] = tb
                         job["completed_at"] = now_fail
-                        job["duration_sec"] = round(duration, 3)
+                        job["duration_sec"] = rounded_dur
+                        job["elapsed_sec"] = rounded_dur
+                    self._start_times.pop(job_id, None)
+                    self._prune_retained_jobs_locked()
 
         future = self._executor.submit(_worker)
         with self._lock:
-            self._futures[job_id] = future
+            if job_id in self._jobs:
+                self._futures[job_id] = future
 
         return dict(job_snapshot)
+
+    def _snapshot_job_locked(
+        self, job_id: str, job: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Returns a snapshot copy with live elapsed_sec while running.
+
+        Caller must hold self._lock.
+        """
+        snap = dict(job)
+        if snap.get("status") == "running":
+            started_perf = self._start_times.get(job_id)
+            if started_perf is not None:
+                snap["elapsed_sec"] = round(
+                    max(0.0, time.perf_counter() - started_perf), 3
+                )
+        return snap
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         """Retrieves a snapshot of the current state for a job."""
         with self._lock:
             job = self._jobs.get(job_id)
-            return dict(job) if job is not None else None
+            return self._snapshot_job_locked(job_id, job) if job is not None else None
 
     def list_jobs(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Returns recent jobs ordered newest first."""
         with self._lock:
-            all_jobs = list(reversed(self._jobs.values()))
-            return [dict(j) for j in all_jobs[:limit]]
+            all_items = list(reversed(self._jobs.items()))
+            return [
+                self._snapshot_job_locked(jid, j) for jid, j in all_items[:limit]
+            ]
 
     def cancel_job(self, job_id: str) -> bool:
         """Requests cooperative cancellation of a queued or running job."""
@@ -212,7 +264,7 @@ class JobManager:
             job = self._jobs.get(job_id)
             if not job:
                 return False
-            if job["status"] in ("completed", "cancelled", "failed"):
+            if job["status"] in self._TERMINAL_STATUSES:
                 return False
 
             # Signal cancellation to the running job
@@ -232,6 +284,7 @@ class JobManager:
                 job["completed_at"] = datetime.now(timezone.utc).isoformat(
                     timespec="seconds"
                 )
+                self._prune_retained_jobs_locked()
 
             return True
 

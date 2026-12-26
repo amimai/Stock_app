@@ -11,7 +11,6 @@ Covers:
 from __future__ import annotations
 
 from http import HTTPStatus
-import importlib.util
 import json
 import math
 from pathlib import Path
@@ -31,119 +30,12 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
+from stock_app import market_data, optimizer
 from stock_app.bridge import MLStockBridge
 from stock_app.db import StockAppDatabase
+from stock_app.jobs import JobCancelledError, JobManager
+from stock_app.multi_pass_screener import MultiPassScreener
 from stock_app.server import StockAppRequestHandler, create_server
-
-# Sibling worktree paths for dynamic integration fallback before git branches merge
-_WORKTREES_ROOT = APP_ROOT.parent
-_DB_JOBS_WT = next(_WORKTREES_ROOT.glob("swarm-db-jobs-*"), None)
-_OPT_WT = next(_WORKTREES_ROOT.glob("swarm-opt-backtest-*"), None)
-_DUAL_WT = next(_WORKTREES_ROOT.glob("swarm-dual-screening-*"), None)
-
-
-# =====================================================================
-# Dynamic Resolvers for Sibling Modules
-# =====================================================================
-
-def _load_db_and_jobs_classes() -> tuple[type[StockAppDatabase], Any, Any]:
-    """Loads StockAppDatabase and JobManager, falling back to db-jobs worktree if unmerged."""
-    db_cls = StockAppDatabase
-    jm_cls = None
-    canc_cls = Exception
-
-    if not hasattr(db_cls, "save_model_config") and _DB_JOBS_WT:
-        db_file = _DB_JOBS_WT / "stock_app" / "db.py"
-        if db_file.exists():
-            spec = importlib.util.spec_from_file_location("stock_app.db_v4", db_file)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                db_cls = getattr(mod, "StockAppDatabase", db_cls)
-
-    try:
-        from stock_app.jobs import JobCancelledError, JobManager
-
-        jm_cls = JobManager
-        canc_cls = JobCancelledError
-    except ImportError:
-        if _DB_JOBS_WT:
-            jobs_file = _DB_JOBS_WT / "stock_app" / "jobs.py"
-            if jobs_file.exists():
-                spec = importlib.util.spec_from_file_location("stock_app.jobs", jobs_file)
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    jm_cls = getattr(mod, "JobManager", None)
-                    canc_cls = getattr(mod, "JobCancelledError", Exception)
-
-    return db_cls, jm_cls, canc_cls
-
-
-def _load_optimizer_module() -> Any:
-    """Loads stock_app.optimizer, falling back to opt-backtest worktree if unmerged."""
-    try:
-        from stock_app import optimizer
-
-        return optimizer
-    except ImportError:
-        if _OPT_WT:
-            opt_file = _OPT_WT / "stock_app" / "optimizer.py"
-            if opt_file.exists():
-                spec = importlib.util.spec_from_file_location(
-                    "stock_app.optimizer", opt_file
-                )
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    return mod
-    return None
-
-
-def _load_market_data_module() -> Any:
-    """Loads market_data module, falling back to dual-screening worktree if needed."""
-    try:
-        from stock_app import market_data
-
-        if hasattr(market_data, "infer_ticker_currency"):
-            return market_data
-    except ImportError:
-        pass
-
-    if _DUAL_WT:
-        md_file = _DUAL_WT / "stock_app" / "market_data.py"
-        if md_file.exists():
-            spec = importlib.util.spec_from_file_location(
-                "stock_app.market_data_ext", md_file
-            )
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-
-    from stock_app import market_data
-
-    return market_data
-
-
-def _load_multi_pass_screener_class() -> Any:
-    """Loads MultiPassScreener class, falling back to dual-screening worktree if unmerged."""
-    try:
-        from stock_app.multi_pass_screener import MultiPassScreener
-
-        return MultiPassScreener
-    except ImportError:
-        if _DUAL_WT:
-            mps_file = _DUAL_WT / "stock_app" / "multi_pass_screener.py"
-            if mps_file.exists():
-                spec = importlib.util.spec_from_file_location(
-                    "stock_app.multi_pass_screener", mps_file
-                )
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    return getattr(mod, "MultiPassScreener", None)
-    return None
 
 
 # =====================================================================
@@ -156,19 +48,12 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "test_v4.db"
-        db_cls, jm_cls, canc_cls = _load_db_and_jobs_classes()
-        self.db_cls = db_cls
-        self.jm_cls = jm_cls
-        self.canc_cls = canc_cls
-        self.db = self.db_cls(self.db_path)
+        self.db = StockAppDatabase(self.db_path)
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
     def test_model_config_crud_and_ordering(self) -> None:
-        if not hasattr(self.db, "save_model_config"):
-            self.skipTest("v4 schema save_model_config not available")
-
         # Create ensemble configuration
         members = [
             {"run_id": "model_1d", "weight": 0.6},
@@ -234,9 +119,6 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
         self.assertEqual(configs[0]["config_id"], "ens_alpha")
 
     def test_model_evaluations_and_cascade_delete(self) -> None:
-        if not hasattr(self.db, "save_model_evaluation"):
-            self.skipTest("v4 schema save_model_evaluation not available")
-
         self.db.save_model_config(
             config_id="ens_eval_test",
             name="Eval Test",
@@ -290,9 +172,6 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
         self.assertEqual(len(self.db.get_model_evaluations("ens_eval_test")), 0)
 
     def test_shortlist_crud(self) -> None:
-        if not hasattr(self.db, "upsert_shortlist_item"):
-            self.skipTest("v4 schema upsert_shortlist_item not available")
-
         # Insert item
         item = self.db.upsert_shortlist_item(
             ticker="NVDA",
@@ -331,15 +210,11 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
         counts = self.db.get_counts()
         self.assertIn("total_predictions", counts)
         self.assertIn("tracked_stocks", counts)
-        if hasattr(self.db, "save_model_config"):
-            self.assertIn("saved_ensembles", counts)
-            self.assertIn("shortlist_count", counts)
+        self.assertIn("saved_ensembles", counts)
+        self.assertIn("shortlist_count", counts)
 
     def test_job_manager_execution_and_cancellation(self) -> None:
-        if self.jm_cls is None:
-            self.skipTest("JobManager not available")
-
-        with self.jm_cls(max_workers=2) as manager:
+        with JobManager(max_workers=2) as manager:
             # 1. Successful job execution with progress updates
             def _dummy_job(ctx: Any) -> Dict[str, Any]:
                 ctx.update(0.5, message="Halfway")
@@ -368,7 +243,10 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
             self.assertEqual(completed_job["progress"], 1.0)
 
             # 2. Cooperative cancellation
+            started = threading.Event()
+
             def _long_running_job(ctx: Any) -> None:
+                started.set()
                 for step in range(100):
                     ctx.update(step / 100.0, message=f"Step {step}")
                     time.sleep(0.05)
@@ -380,7 +258,7 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
                 fn=_long_running_job,
             )
             c_id = cancel_job["job_id"]
-            time.sleep(0.05)
+            self.assertTrue(started.wait(timeout=3.0))
             ok = manager.cancel_job(c_id)
             self.assertTrue(ok)
 
@@ -405,35 +283,27 @@ class TestDatabaseV4AndJobs(unittest.TestCase):
 class TestOptimizerAlgorithms(unittest.TestCase):
     """Verifies math functions for win probability, anchor realignment, and blending."""
 
-    def setUp(self) -> None:
-        self.opt = _load_optimizer_module()
-        if self.opt is None:
-            self.skipTest("stock_app.optimizer not available")
-
     def test_interpolate_win_probability_properties(self) -> None:
         quantiles = [0.1, 0.5, 0.9]
 
         # Case 1: Median return is exactly 0.0 -> win probability must equal 0.50
         r_zero = np.array([[-0.05, 0.0, 0.05]])
-        p_zero = self.opt.interpolate_win_probability(quantiles, r_zero)
+        p_zero = optimizer.interpolate_win_probability(quantiles, r_zero)
         self.assertAlmostEqual(float(p_zero[0]), 0.50, places=2)
 
         # Case 2: Strongly positive returns across all quantiles -> bounded near 0.99
         r_pos = np.array([[0.02, 0.08, 0.15]])
-        p_pos = self.opt.interpolate_win_probability(quantiles, r_pos)
+        p_pos = optimizer.interpolate_win_probability(quantiles, r_pos)
         self.assertGreaterEqual(float(p_pos[0]), 0.95)
         self.assertLessEqual(float(p_pos[0]), 0.99)
 
         # Case 3: Strongly negative returns across all quantiles -> bounded near 0.01
         r_neg = np.array([[-0.15, -0.08, -0.02]])
-        p_neg = self.opt.interpolate_win_probability(quantiles, r_neg)
+        p_neg = optimizer.interpolate_win_probability(quantiles, r_neg)
         self.assertLessEqual(float(p_neg[0]), 0.05)
         self.assertGreaterEqual(float(p_neg[0]), 0.01)
 
     def test_realign_daily_to_intraday_anchor(self) -> None:
-        if not hasattr(self.opt, "realign_daily_to_intraday_anchor"):
-            self.skipTest("realign_daily_to_intraday_anchor not implemented")
-
         # Daily prediction forecasting +10% from prior close 100.0 (target price 110.0)
         daily_preds = np.array([[math.log(108.0 / 100.0), math.log(110.0 / 100.0), math.log(112.0 / 100.0)]])
         daily_milestones = [1]
@@ -441,7 +311,7 @@ class TestOptimizerAlgorithms(unittest.TestCase):
         live_hourly_close = 105.0  # Already up 5% intraday
         target_milestones = [0, 1]
 
-        realigned = self.opt.realign_daily_to_intraday_anchor(
+        realigned = optimizer.realign_daily_to_intraday_anchor(
             daily_preds=daily_preds,
             daily_milestones=daily_milestones,
             prior_daily_close=prior_close,
@@ -458,9 +328,6 @@ class TestOptimizerAlgorithms(unittest.TestCase):
         self.assertLessEqual(realigned[0, 1], realigned[0, 2])
 
     def test_blend_aligned_quantiles_superset(self) -> None:
-        if not hasattr(self.opt, "blend_aligned_quantiles"):
-            self.skipTest("blend_aligned_quantiles not implemented")
-
         # Member 1 predicts [0, 1, 2, 3, 5]
         m1_milestones = [0, 1, 2, 3, 5]
         m1_preds = np.zeros((len(m1_milestones), 3))
@@ -476,7 +343,7 @@ class TestOptimizerAlgorithms(unittest.TestCase):
         superset = [0, 1, 2, 3, 5, 20]
         weights = [0.5, 0.5]
 
-        blended, stds = self.opt.blend_aligned_quantiles(
+        blended, stds = optimizer.blend_aligned_quantiles(
             member_preds=[m1_preds, m2_preds],
             weights=weights,
             member_milestones=[m1_milestones, m2_milestones],
@@ -490,9 +357,6 @@ class TestOptimizerAlgorithms(unittest.TestCase):
             self.assertLessEqual(blended[i, 1], blended[i, 2])
 
     def test_optimize_ensemble_weights_simplex(self) -> None:
-        if not hasattr(self.opt, "optimize_ensemble_weights"):
-            self.skipTest("optimize_ensemble_weights not implemented")
-
         # Synthetic backtest predictions for 2 members across 60 days
         np.random.seed(42)
         n_samples = 60
@@ -501,7 +365,7 @@ class TestOptimizerAlgorithms(unittest.TestCase):
         targets = np.random.randn(n_samples, 1) * 0.02
         dates = np.array([f"2026-09-{i % 28 + 1:02d}" for i in range(n_samples)])
 
-        res = self.opt.optimize_ensemble_weights(
+        res = optimizer.optimize_ensemble_weights(
             member_preds=[m1, m2],
             targets=targets,
             dates=dates,
@@ -523,24 +387,17 @@ class TestOptimizerAlgorithms(unittest.TestCase):
 class TestMarketDataFXAndCatalog(unittest.TestCase):
     """Verifies FX currency detection from symbols and multi-universe preset catalog."""
 
-    def setUp(self) -> None:
-        self.md = _load_market_data_module()
-
     def test_infer_ticker_currency(self) -> None:
-        if not hasattr(self.md, "infer_ticker_currency"):
-            self.skipTest("infer_ticker_currency not implemented")
-
-        self.assertEqual(self.md.infer_ticker_currency("SHEL.L"), "GBp")
-        self.assertEqual(self.md.infer_ticker_currency("7203.T"), "JPY")
-        self.assertEqual(self.md.infer_ticker_currency("005930.KS"), "KRW")
-        self.assertEqual(self.md.infer_ticker_currency("NVDA"), "USD")
-        self.assertEqual(self.md.infer_ticker_currency("SAP.DE"), "EUR")
+        self.assertEqual(market_data.infer_ticker_currency("SHEL.L"), "GBp")
+        self.assertEqual(market_data.infer_ticker_currency("7203.T"), "JPY")
+        self.assertEqual(market_data.infer_ticker_currency("005930.KS"), "KRW")
+        self.assertEqual(market_data.infer_ticker_currency("NVDA"), "USD")
+        self.assertEqual(market_data.infer_ticker_currency("SAP.DE"), "EUR")
 
     def test_universe_catalog_structure(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
         try:
-            db_cls, _, _ = _load_db_and_jobs_classes()
-            test_db = db_cls(Path(temp_dir.name) / "cat_test.db")
+            test_db = StockAppDatabase(Path(temp_dir.name) / "cat_test.db")
             bridge = MLStockBridge(test_db)
             cat = bridge.list_universe_catalog()
 
@@ -556,52 +413,66 @@ class TestMarketDataFXAndCatalog(unittest.TestCase):
 # =====================================================================
 
 class TestMultiPassCohortConsensus(unittest.TestCase):
-    """Verifies randomized cohort consensus, diversification caps, and ranking modes."""
-
-    def setUp(self) -> None:
-        self.mps_cls = _load_multi_pass_screener_class()
+    """Verifies MultiPassScreener ranking modes, sector caps, term alignment, and feature derivation."""
 
     def test_multi_pass_screener_consensus_and_ranking_modes(self) -> None:
-        # Build synthetic candidate cohort to verify consensus ranking math
         stocks = [
-            {"ticker": "AAPL", "sector": "Technology", "ret_50": 0.05, "spread_80": 0.02, "p_win": 0.85, "skew": 1.5, "aligned": True},
-            {"ticker": "MSFT", "sector": "Technology", "ret_50": 0.04, "spread_80": 0.02, "p_win": 0.80, "skew": 1.2, "aligned": True},
-            {"ticker": "GOOG", "sector": "Technology", "ret_50": 0.03, "spread_80": 0.01, "p_win": 0.78, "skew": 0.8, "aligned": True},
+            {"ticker": "AAPL", "sector": "Technology", "ret_50": 0.05, "spread_80": 0.02, "p_win": 0.85, "skew": 1.5, "aligned": True, "term_aligned": "bull_aligned"},
+            {"ticker": "MSFT", "sector": "Technology", "ret_50": 0.04, "spread_80": 0.02, "p_win": 0.80, "skew": 1.2, "aligned": True, "term_aligned": "bull_aligned"},
+            {"ticker": "GOOG", "sector": "Technology", "ret_50": 0.03, "spread_80": 0.01, "p_win": 0.78, "skew": 0.8, "aligned": True, "term_aligned": "bull_aligned"},
             {"ticker": "JNJ", "sector": "Healthcare", "ret_50": 0.02, "spread_80": 0.01, "p_win": 0.70, "skew": 0.5, "aligned": True},
             {"ticker": "PFE", "sector": "Healthcare", "ret_50": 0.015, "spread_80": 0.01, "p_win": 0.65, "skew": 0.3, "aligned": False},
             {"ticker": "JPM", "sector": "Financials", "ret_50": 0.035, "spread_80": 0.03, "p_win": 0.75, "skew": 1.0, "aligned": True},
+            {"ticker": "XOM", "sector": "Energy", "ret_50": -0.04, "spread_80": 0.02, "p_win": 0.15, "skew": 0.4, "aligned": True, "term_aligned": "bear_aligned"},
         ]
 
-        # 1. Ranking mode: q50 (Directional return)
-        ranked_q50 = sorted(stocks, key=lambda s: s["ret_50"], reverse=True)
+        # 1. Ranking modes via MultiPassScreener.rank_candidates
+        ranked_q50 = MultiPassScreener.rank_candidates(stocks, ranking_mode="q50")
         self.assertEqual(ranked_q50[0]["ticker"], "AAPL")
+        self.assertEqual(ranked_q50[-1]["ticker"], "XOM")
 
-        # 2. Ranking mode: cone_sharpe (return / spread_80)
-        ranked_sharpe = sorted(stocks, key=lambda s: s["ret_50"] / max(1e-4, s["spread_80"]), reverse=True)
-        self.assertEqual(ranked_sharpe[0]["ticker"], "GOOG")  # 0.03 / 0.01 = 3.0 vs AAPL 0.05 / 0.02 = 2.5
+        ranked_sharpe = MultiPassScreener.rank_candidates(stocks, ranking_mode="cone_sharpe")
+        self.assertEqual(ranked_sharpe[0]["ticker"], "GOOG")  # 0.03 / 0.01 = 3.0 > AAPL 2.5
 
-        # 3. Ranking mode: win_prob
-        ranked_win = sorted(stocks, key=lambda s: s["p_win"], reverse=True)
+        ranked_win = MultiPassScreener.rank_candidates(stocks, ranking_mode="win_prob")
         self.assertEqual(ranked_win[0]["ticker"], "AAPL")
 
-        # 4. Sector Diversification Cap: max_per_sector = 2
-        max_per_sector = 2
-        selected = []
-        counts: Dict[str, int] = {}
-        for s in ranked_q50:
-            sec = s["sector"]
-            if counts.get(sec, 0) < max_per_sector:
-                selected.append(s)
-                counts[sec] = counts.get(sec, 0) + 1
+        ranked_conv = MultiPassScreener.rank_candidates(stocks, ranking_mode="convexity")
+        self.assertEqual(ranked_conv[0]["ticker"], "AAPL")  # 0.05 * 1.5 = 0.075
 
-        tech_count = sum(1 for s in selected if s["sector"] == "Technology")
-        self.assertLessEqual(tech_count, 2)
-        # GOOG was 3rd tech, so it must be skipped when max_per_sector=2
-        self.assertNotIn("GOOG", [s["ticker"] for s in selected])
+        ranked_vol = MultiPassScreener.rank_candidates(stocks, ranking_mode="volatility")
+        self.assertEqual(ranked_vol[0]["ticker"], "JPM")  # spread_80 = 0.03
 
-        # 5. Term alignment filter
-        aligned_only = [s for s in stocks if s["aligned"]]
-        self.assertNotIn("PFE", [s["ticker"] for s in aligned_only])
+        # 2. Sector diversification cap via MultiPassScreener.apply_sector_cap
+        capped = MultiPassScreener.apply_sector_cap(ranked_q50, max_per_sector=2, top_n=5)
+        self.assertEqual(len(capped), 5)
+        tech_tickers = [s["ticker"] for s in capped if s["sector"] == "Technology"]
+        self.assertEqual(tech_tickers, ["AAPL", "MSFT"])
+        self.assertNotIn("GOOG", [s["ticker"] for s in capped])
+
+        # Unlimited cap (max_per_sector=0) respects top_n only
+        uncapped = MultiPassScreener.apply_sector_cap(ranked_q50, max_per_sector=0, top_n=3)
+        self.assertEqual([s["ticker"] for s in uncapped], ["AAPL", "MSFT", "JPM"])
+
+        # 3. Term alignment filter via MultiPassScreener.apply_term_alignment_filter
+        bull_aligned = MultiPassScreener.apply_term_alignment_filter(stocks, direction="bull")
+        bull_tickers = {s["ticker"] for s in bull_aligned}
+        self.assertIn("AAPL", bull_tickers)
+        self.assertIn("JNJ", bull_tickers)
+        self.assertNotIn("PFE", bull_tickers)
+        self.assertNotIn("XOM", bull_tickers)
+
+        bear_aligned = MultiPassScreener.apply_term_alignment_filter(stocks, direction="bear")
+        self.assertEqual([s["ticker"] for s in bear_aligned], ["XOM"])
+
+        # 4. Horizon feature derivation via MultiPassScreener._compute_horizon_ranking_features
+        feats = MultiPassScreener._compute_horizon_ranking_features(
+            {"ret_2d_10": -0.01, "ret_2d_50": 0.03, "ret_2d_90": 0.07}, target_h=2
+        )
+        self.assertAlmostEqual(feats["ret_50"], 0.03, places=6)
+        self.assertAlmostEqual(feats["spread_80"], 0.08, places=6)
+        self.assertAlmostEqual(feats["cone_sharpe"], 0.03 / 0.08, places=6)
+        self.assertGreater(feats["p_win"], 0.5)
 
 
 # =====================================================================
@@ -611,24 +482,20 @@ class TestMultiPassCohortConsensus(unittest.TestCase):
 class TestHttpApiAndCsrfProtection(unittest.TestCase):
     """Verifies new HTTP endpoints for universes, shortlist, ensembles, jobs, and CSRF checks."""
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.temp_dir = tempfile.TemporaryDirectory()
-        cls.db_path = Path(cls.temp_dir.name) / "test_api_v4.db"
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        cls.db = db_cls(cls.db_path)
-        cls.bridge = MLStockBridge(cls.db)
-        cls.server = create_server("127.0.0.1", 0, db=cls.db, bridge=cls.bridge)
-        cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-        time.sleep(0.2)
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_api_v4.db"
+        self.db = StockAppDatabase(self.db_path)
+        self.bridge = MLStockBridge(self.db)
+        self.server = create_server("127.0.0.1", 0, db=self.db, bridge=self.bridge)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.temp_dir.cleanup()
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.temp_dir.cleanup()
 
     def _make_request(
         self,
@@ -763,7 +630,15 @@ class TestHttpApiAndCsrfProtection(unittest.TestCase):
     def test_jobs_endpoints(self) -> None:
         # Mock run_market_screening to avoid long full dataset scans in HTTP routing test
         orig_screen = self.bridge.run_market_screening
-        self.bridge.run_market_screening = lambda **kwargs: {"mock_screen": True}
+        started = threading.Event()
+        release = threading.Event()
+
+        def _mock_screen(**kwargs: Any) -> Dict[str, Any]:
+            started.set()
+            release.wait(timeout=5.0)
+            return {"mock_screen": True}
+
+        self.bridge.run_market_screening = _mock_screen  # type: ignore[assignment]
         try:
             # Submit a background screen job
             status, data = self._make_request(
@@ -779,6 +654,7 @@ class TestHttpApiAndCsrfProtection(unittest.TestCase):
             self.assertTrue(data.get("ok"))
             self.assertIn("job", data)
             job_id = data["job"]["job_id"]
+            self.assertTrue(started.wait(timeout=3.0))
 
             # Fetch job detail
             status, data = self._make_request(f"/api/jobs/{job_id}")
@@ -798,6 +674,7 @@ class TestHttpApiAndCsrfProtection(unittest.TestCase):
             self.assertEqual(status, HTTPStatus.NOT_FOUND)
             self.assertFalse(data.get("ok"))
         finally:
+            release.set()
             self.bridge.run_market_screening = orig_screen
 
     # Overview includes shortlist and active_jobs
@@ -854,8 +731,7 @@ class TestEnsembleGpuEvictionDeviceSync(unittest.TestCase):
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        self.db = db_cls(Path(self.temp_dir.name) / "test_gpu_eviction.db")
+        self.db = StockAppDatabase(Path(self.temp_dir.name) / "test_gpu_eviction.db")
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -956,10 +832,6 @@ class TestEnsembleGpuEvictionDeviceSync(unittest.TestCase):
         import pandas as pd
         import torch
 
-        mps_cls = _load_multi_pass_screener_class()
-        if mps_cls is None:
-            self.skipTest("MultiPassScreener not available")
-
         from stock_app.inference import select_compute_device
 
         dev = torch.device(select_compute_device("auto"))
@@ -1051,7 +923,7 @@ class TestEnsembleGpuEvictionDeviceSync(unittest.TestCase):
             def resolve_universe_selection(self, universes: Any, interval: str = "1d") -> List[str]:
                 return ["AAPL", "MSFT"]
 
-        mps = mps_cls(
+        mps = MultiPassScreener(
             registry=None,
             market_data=_FakeMarketData(),
             inference_engine=_EvictingFakeEngine(),
@@ -1084,15 +956,13 @@ class TestShortlistScreening(unittest.TestCase):
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        self.db = db_cls(Path(self.temp_dir.name) / "test_shortlist_screen.db")
+        self.db = StockAppDatabase(Path(self.temp_dir.name) / "test_shortlist_screen.db")
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
     def test_resolve_shortlist_universe_empty_and_populated(self) -> None:
-        md_mod = _load_market_data_module()
-        md = md_mod.MarketDataService()
+        md = market_data.MarketDataService()
 
         # Empty shortlist raises clear ValueError instead of treating "SHORTLIST" as a ticker
         with self.assertRaises(ValueError) as ctx:
@@ -1119,8 +989,6 @@ class TestShortlistScreening(unittest.TestCase):
         import pandas as pd
         import torch
 
-        mps_cls = _load_multi_pass_screener_class()
-        md_mod = _load_market_data_module()
         self.db.upsert_shortlist_item(ticker="AAPL", name="Apple", sector="Technology")
         self.db.upsert_shortlist_item(ticker="MSFT", name="Microsoft", sector="Technology")
 
@@ -1140,7 +1008,7 @@ class TestShortlistScreening(unittest.TestCase):
             def load(self, ticker: str, interval: str = "1d", auto_fetch: bool = False) -> pd.DataFrame:
                 return dummy_df
 
-        md = md_mod.MarketDataService()
+        md = market_data.MarketDataService()
         md.loader = _CtxFakeLoader()
 
         class _SingleScreener:
@@ -1185,7 +1053,7 @@ class TestShortlistScreening(unittest.TestCase):
             ) -> tuple[Any, Path, str]:
                 return self.scr, Path("/tmp/mock.pt"), "mock_run"
 
-        mps = mps_cls(registry=None, market_data=md, inference_engine=_SimpleEngine())
+        mps = MultiPassScreener(registry=None, market_data=md, inference_engine=_SimpleEngine())
         saved = mps.run_screen(
             db=self.db,
             universes=["shortlist"],
@@ -1217,8 +1085,7 @@ class TestMixedModelAndEnsembleBacktest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        self.db = db_cls(Path(self.temp_dir.name) / "test_mixed_backtest.db")
+        self.db = StockAppDatabase(Path(self.temp_dir.name) / "test_mixed_backtest.db")
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -1388,7 +1255,6 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
 
     def test_v5_model_evaluations_schema_and_migration(self) -> None:
         import sqlite3
-        db_cls, _, _ = _load_db_and_jobs_classes()
         db_file = self.tmp_path / "legacy_v4.db"
 
         # Pre-seed a v4 model_evaluations table WITHOUT the v5 multi-pass / CAPM columns
@@ -1425,7 +1291,7 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
         conn.close()
 
         # Opening StockAppDatabase must auto-migrate the 6 v5 columns cleanly
-        db = db_cls(db_file)
+        db = StockAppDatabase(db_file)
         legacy_rows = db.get_model_evaluations("legacy_ckpt")
         self.assertEqual(len(legacy_rows), 1)
         self.assertEqual(legacy_rows[0]["screen_mode"], "single")
@@ -1517,8 +1383,7 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
         import pandas as pd
         from stock_app.backtester import RollingBacktester
 
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        db = db_cls(self.tmp_path / "bt_multipass.db")
+        db = StockAppDatabase(self.tmp_path / "bt_multipass.db")
         ckpt_file = self.tmp_path / "dummy_ckpt.pt"
         ckpt_file.write_bytes(b"stub")
 
@@ -1608,8 +1473,7 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
         from stock_app.bridge import MLStockBridge
         from stock_app.model_registry import ModelRegistry
 
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        db = db_cls(self.tmp_path / "npz_synth.db")
+        db = StockAppDatabase(self.tmp_path / "npz_synth.db")
 
         ckpts_dir = self.tmp_path / "checkpoints"
         run_id = "2026-11-25_12-00-00_synth_npz_run"
@@ -1767,6 +1631,7 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
 
         # 4. Stage 3 OOM Recovery (Stage 1 & Stage 2 OOM -> Stage 3 offloads to CPU and completes cleanly)
         attempts3: List[Tuple[str, Optional[int], Optional[int]]] = []
+        stage3_seen_devices: List[str] = []
 
         def _stage3_cpu_succeeds(
             screener: Any,
@@ -1784,6 +1649,7 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
             attempts3.append((device.type, date_batch_size, query_chunk_size))
             if device.type == "cuda":
                 raise RuntimeError("CUDA out of memory. Tried to allocate 64.00 MiB.")
+            stage3_seen_devices.append(screener.device.type)
             return (
                 np.ones((4, 2, 3), dtype=np.float32),
                 np.zeros((4, 2), dtype=np.float32),
@@ -1808,7 +1674,8 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
         )
         self.assertEqual(p_out3.shape, (4, 2, 3))
         self.assertEqual(attempts3, [("cuda", 1, None), ("cuda", 1, 32), ("cpu", 2, 128)])
-        self.assertEqual(fake_scr2.device.type, "cpu")
+        self.assertEqual(stage3_seen_devices, ["cpu"])
+        self.assertEqual(fake_scr2.device.type, "cuda" if torch.cuda.is_available() else "cpu")
 
     def test_multipass_regional_subcohort_shuffling_and_consensus_divergence(self) -> None:
         """Verifies regional sub-cohort shuffling, consensus ranking divergence, and cache version bump."""
@@ -2023,8 +1890,7 @@ class TestCapmGraphsAndMultiPassBacktesting(unittest.TestCase):
         self.assertAlmostEqual(sum(opt_ls["weights"]), 1.0, places=3)
 
         # 5. DB persistence stores and retrieves Long/Short book columns
-        db_cls, _, _ = _load_db_and_jobs_classes()
-        db = db_cls(self.tmp_path / "ls_eval.db")
+        db = StockAppDatabase(self.tmp_path / "ls_eval.db")
         saved = db.save_model_evaluation(
             config_id="test_ls_run",
             kind="single",

@@ -4,6 +4,7 @@
 
 export const AppState = {
   view: "dashboard", // 'dashboard' | 'stock' | 'model_runs'
+  navigationSeq: 0,
   overview: null,
   parquetTickers: [],
   activeScreenRun: null,
@@ -53,16 +54,71 @@ export const AppState = {
   activeNavigationContext: "tracked", // 'tracked' | 'screen' | 'shortlist'
 };
 
+const inFlightShortlistTickers = new Set();
+
 export function isShortlisted(ticker) {
   if (!ticker) return false;
-  return AppState.shortlistTickers.has(String(ticker).toUpperCase());
+  return AppState.shortlistTickers.has(String(ticker).trim().toUpperCase());
+}
+
+export function syncShortlistButtonStates(ticker = null) {
+  if (typeof document === "undefined") return;
+  const targetSym = ticker ? String(ticker).trim().toUpperCase() : null;
+
+  document.querySelectorAll('[data-action="toggle-shortlist"]').forEach((btn) => {
+    const btnSym = String(btn.dataset?.ticker || "").trim().toUpperCase();
+    if (!btnSym || (targetSym && btnSym !== targetSym)) return;
+    const pinned = isShortlisted(btnSym);
+    const label = pinned ? `Remove ${btnSym} from Shortlist` : `Add ${btnSym} to Shortlist`;
+    btn.classList.toggle("is-shortlisted", pinned);
+    btn.textContent = pinned ? "★" : "☆";
+    btn.title = label;
+    btn.setAttribute("aria-pressed", pinned ? "true" : "false");
+    btn.setAttribute("aria-label", label);
+  });
+
+  const curSym = String(AppState.currentStock?.ticker || "").trim().toUpperCase();
+  if (curSym && (!targetSym || curSym === targetSym)) {
+    const pinned = isShortlisted(curSym);
+    const label = pinned ? `Remove ${curSym} from Shortlist` : `Add ${curSym} to Shortlist`;
+    const starEl = document.getElementById("detailShortlistStar");
+    const toggleBtn = document.getElementById("btnDetailShortlistToggle");
+    if (starEl) starEl.textContent = pinned ? "★" : "☆";
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("is-shortlisted", pinned);
+      toggleBtn.title = label;
+      toggleBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+      toggleBtn.setAttribute("aria-label", label);
+    }
+  }
+}
+
+function setShortlistButtonsBusy(sym, busy) {
+  if (typeof document === "undefined") return;
+  document.querySelectorAll('[data-action="toggle-shortlist"]').forEach((btn) => {
+    if (String(btn.dataset?.ticker || "").trim().toUpperCase() === sym) {
+      btn.disabled = busy;
+      btn.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+  });
+  const curSym = String(AppState.currentStock?.ticker || "").trim().toUpperCase();
+  if (curSym === sym) {
+    const toggleBtn = document.getElementById("btnDetailShortlistToggle");
+    if (toggleBtn) {
+      toggleBtn.disabled = busy;
+      toggleBtn.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+  }
 }
 
 export async function toggleShortlist(ticker, extra = {}) {
   if (!ticker) return false;
-  const sym = String(ticker).toUpperCase();
+  const sym = String(ticker).trim().toUpperCase();
   const currentlyShortlisted = isShortlisted(sym);
+  if (inFlightShortlistTickers.has(sym)) return currentlyShortlisted;
 
+  inFlightShortlistTickers.add(sym);
+  setShortlistButtonsBusy(sym, true);
   try {
     if (currentlyShortlisted) {
       await apiFetch(`/api/shortlist/${encodeURIComponent(sym)}`, { method: "DELETE" });
@@ -70,12 +126,17 @@ export async function toggleShortlist(ticker, extra = {}) {
       AppState.shortlist = AppState.shortlist.filter((x) => (x.ticker || "").toUpperCase() !== sym);
       showToast(`Removed ${sym} from Shortlist`);
     } else {
+      const rawAnchor = extra?.anchor_price;
+      const parsedAnchor =
+        rawAnchor !== null && rawAnchor !== undefined && String(rawAnchor).trim() !== ""
+          ? Number(rawAnchor)
+          : null;
       const payload = {
         ticker: sym,
-        anchor_price: extra.anchor_price !== undefined ? Number(extra.anchor_price) : null,
-        source_config_id: extra.source_config_id || AppState.activeModelRunId || "default",
-        note: extra.note || "",
-        tags: Array.isArray(extra.tags) ? extra.tags : [],
+        anchor_price: parsedAnchor !== null && Number.isFinite(parsedAnchor) ? parsedAnchor : null,
+        source_config_id: extra?.source_config_id || AppState.activeModelRunId || "default",
+        note: extra?.note || "",
+        tags: Array.isArray(extra?.tags) ? extra.tags : [],
       };
       const res = await apiFetch("/api/shortlist", {
         method: "POST",
@@ -87,16 +148,21 @@ export async function toggleShortlist(ticker, extra = {}) {
       showToast(`★ Added ${sym} to Shortlist`);
     }
 
-    // Update shortlist counter badges
+    // Update shortlist counter badges and sync all star buttons across views
     updateShortlistBadges();
+    syncShortlistButtonStates(sym);
     return !currentlyShortlisted;
   } catch (err) {
     showToast(`Failed to update shortlist for ${sym}: ${err.message}`, true);
     return currentlyShortlisted;
+  } finally {
+    inFlightShortlistTickers.delete(sym);
+    setShortlistButtonsBusy(sym, false);
   }
 }
 
 export function updateShortlistBadges() {
+  if (typeof document === "undefined") return;
   const count = AppState.shortlistTickers.size;
   document.querySelectorAll(".shortlist-count-badge").forEach((el) => {
     el.textContent = count;
@@ -123,9 +189,12 @@ export async function apiFetch(url, options = {}) {
     ...options,
     headers,
   });
-  const data = await resp.json();
+  const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
-    throw new Error(data.error || `Request failed (${resp.status})`);
+    const err = new Error(data.error || `Request failed (${resp.status})`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }

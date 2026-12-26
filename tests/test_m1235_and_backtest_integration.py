@@ -356,15 +356,133 @@ class TestCUDAOutOfMemoryGracefulFallback(unittest.TestCase):
             "is_index_embed.weight": torch.zeros(2, 4),
         }
         install_safe_meta_embedder_guard(emb, hp=fake_hp, state_dict=fake_sd)
+        self.assertTrue(getattr(emb, "_safe_bounds_guarded", False))
 
         t_idx = torch.tensor([[0, 1121, 1150, 9999, -1]], dtype=torch.long)
         s_idx = torch.tensor([[0, 1, 13, 99, -2]], dtype=torch.long)
         u_idx = torch.tensor([[0, 1, 8, 15, -1]], dtype=torch.long)
         i_idx = torch.tensor([[0, 1, 2, 3, -1]], dtype=torch.long)
 
-        out = emb(t_idx, s_idx, u_idx, i_idx)
+        t_ref = torch.tensor([[0, 1121, 0, 0, 0]], dtype=torch.long)
+        s_ref = torch.tensor([[0, 1, 13, 0, 0]], dtype=torch.long)
+        u_ref = torch.tensor([[0, 1, 8, 8, 0]], dtype=torch.long)
+        i_ref = torch.tensor([[0, 1, 1, 1, 0]], dtype=torch.long)
+
+        emb.eval()
+        with torch.no_grad():
+            expected = emb(t_ref, s_ref, u_ref, i_ref)
+            out = emb(t_idx, s_idx, u_idx, i_idx)
+            out_kw_new = emb(t_idx, s_idx, u_idx, asset_class_id=i_idx)
+            out_kw_legacy = emb(t_idx, s_idx, u_idx, is_index=i_idx)
+
         self.assertEqual(tuple(out.shape), (1, 5, 32))
         self.assertTrue(torch.isfinite(out).all())
+        self.assertTrue(torch.equal(out, expected))
+        self.assertTrue(torch.equal(out_kw_new, expected))
+        self.assertTrue(torch.equal(out_kw_legacy, expected))
+
+        with self.assertRaises(TypeError):
+            emb(t_idx, s_idx, u_idx, asset_class_id=i_idx, is_index=i_idx)
+        with self.assertRaises(TypeError):
+            emb(t_idx, s_idx, u_idx)
+
+    def test_safe_meta_embedder_guard_asset_class_sd_and_nested_prefix(self) -> None:
+        from src.metadata import StockMetadataEmbedder
+
+        class _Wrapper(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.meta_embedder = StockMetadataEmbedder(
+                    num_tickers=32,
+                    num_sectors=14,
+                    num_universes=16,
+                    num_asset_classes=4,
+                    d_model=32,
+                )
+
+        wrapper = _Wrapper()
+        install_safe_meta_embedder_guard(
+            wrapper,
+            state_dict={"meta_embedder.asset_class_embed.weight": torch.zeros(2, 4)},
+        )
+        self.assertTrue(getattr(wrapper.meta_embedder, "_safe_bounds_guarded", False))
+
+        t_idx = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.long)
+        s_idx = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.long)
+        u_idx = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.long)
+        a_idx = torch.tensor([[0, 1, 2, 3, -1]], dtype=torch.long)
+        a_ref = torch.tensor([[0, 1, 1, 1, 0]], dtype=torch.long)
+
+        wrapper.meta_embedder.eval()
+        with torch.no_grad():
+            expected = wrapper.meta_embedder(t_idx, s_idx, u_idx, a_ref)
+            out = wrapper.meta_embedder(t_idx, s_idx, u_idx, asset_class_id=a_idx)
+
+        self.assertEqual(tuple(out.shape), (1, 5, 32))
+        self.assertTrue(torch.equal(out, expected))
+
+    def test_safe_meta_embedder_guard_legacy_is_index_embed_module(self) -> None:
+        class _LegacyMetaEmbedder(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ticker_embed = torch.nn.Embedding(10, 4)
+                self.sector_embed = torch.nn.Embedding(6, 4)
+                self.universe_embed = torch.nn.Embedding(10, 4)
+                self.is_index_embed = torch.nn.Embedding(3, 4)
+                self.last_args: tuple[torch.Tensor, ...] | None = None
+
+            def forward(
+                self,
+                ticker_idx: torch.Tensor,
+                sector_idx: torch.Tensor,
+                universe_idx: torch.Tensor,
+                is_index: torch.Tensor,
+            ) -> torch.Tensor:
+                self.last_args = (ticker_idx, sector_idx, universe_idx, is_index)
+                return (
+                    self.ticker_embed(ticker_idx)
+                    + self.sector_embed(sector_idx)
+                    + self.universe_embed(universe_idx)
+                    + self.is_index_embed(is_index)
+                )
+
+        legacy_emb = _LegacyMetaEmbedder()
+        fake_sd = {
+            "ticker_embed.weight": torch.zeros(8, 4),
+            "sector_embed.weight": torch.zeros(5, 4),
+            "universe_embed.weight": torch.zeros(9, 4),
+            "is_index_embed.weight": torch.zeros(2, 4),
+        }
+        install_safe_meta_embedder_guard(legacy_emb, state_dict=fake_sd)
+        self.assertTrue(getattr(legacy_emb, "_safe_bounds_guarded", False))
+
+        wrapped_forward = legacy_emb.forward
+        install_safe_meta_embedder_guard(legacy_emb, state_dict=fake_sd)
+        self.assertIs(legacy_emb.forward, wrapped_forward)
+
+        t_idx = torch.tensor([[0, 7, 8, 99, -1]], dtype=torch.long)
+        s_idx = torch.tensor([[0, 4, 5, 12, -3]], dtype=torch.long)
+        u_idx = torch.tensor([[0, 8, 9, 20, -2]], dtype=torch.long)
+        i_idx = torch.tensor([[0, 1, 2, 5, -1]], dtype=torch.long)
+
+        expected_t = torch.tensor([[0, 7, 0, 0, 0]], dtype=torch.long)
+        expected_s = torch.tensor([[0, 4, 0, 0, 0]], dtype=torch.long)
+        expected_u = torch.tensor([[0, 8, 8, 8, 0]], dtype=torch.long)
+        expected_i = torch.tensor([[0, 1, 1, 1, 0]], dtype=torch.long)
+
+        with torch.no_grad():
+            out_pos = legacy_emb(t_idx, s_idx, u_idx, i_idx)
+            self.assertIsNotNone(legacy_emb.last_args)
+            assert legacy_emb.last_args is not None
+            self.assertTrue(torch.equal(legacy_emb.last_args[0], expected_t))
+            self.assertTrue(torch.equal(legacy_emb.last_args[1], expected_s))
+            self.assertTrue(torch.equal(legacy_emb.last_args[2], expected_u))
+            self.assertTrue(torch.equal(legacy_emb.last_args[3], expected_i))
+
+            out_kw = legacy_emb(t_idx, s_idx, u_idx, is_index=i_idx)
+            self.assertTrue(torch.equal(out_pos, out_kw))
+            self.assertEqual(tuple(out_pos.shape), (1, 5, 4))
+            self.assertTrue(torch.isfinite(out_pos).all())
 
 
 class TestLiveHttpEndpoints(unittest.TestCase):

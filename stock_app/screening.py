@@ -12,18 +12,20 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
 from stock_app.cones import (
     build_cone_and_summary,
+    parse_target_horizon,
     to_iso_timestamp,
     to_yyyy_mm_dd,
 )
 from stock_app.config import ML_STOCK_DIR
 from stock_app.inference import is_cuda_oom, sync_screener_device
+from stock_app.market_data import get_fx_to_usd_rates, infer_ticker_currency
 
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
@@ -46,6 +48,71 @@ class ScreeningService:
         self.market_data = market_data
         self.inference_engine = inference_engine
 
+    @staticmethod
+    def _is_dual_screener(screener: Any) -> bool:
+        if bool(getattr(screener, "is_dual", False)):
+            return True
+        hp = getattr(screener, "hp", None) or {}
+        return (
+            hp.get("resolution") == "dual_1d_1h"
+            or hp.get("model_type") == "dual_market_query"
+        )
+
+    @classmethod
+    def _is_pure_hourly_screener(cls, screener: Any) -> bool:
+        if cls._is_dual_screener(screener):
+            return False
+        hp = getattr(screener, "hp", None) or {}
+        return (
+            hp.get("resolution") == "1h"
+            or hp.get("interval") == "1h"
+            or hp.get("horizon_unit") == "h"
+        )
+
+    @staticmethod
+    def _resolve_effective_run_id(
+        model_run: Optional[str], active_run_id: str = "default"
+    ) -> str:
+        """Resolves the effective run_id following InferenceEngine semantics."""
+        clean_model = (model_run or "").strip()
+        if not clean_model or clean_model == "active":
+            return (active_run_id or "").strip() or "default"
+        return clean_model
+
+    @staticmethod
+    def _is_ensemble_run_id(db: Any, run_id: str) -> bool:
+        """Returns True if run_id refers to an ensemble (by prefix or DB config)."""
+        clean_id = (run_id or "").strip()
+        if not clean_id or clean_id in ("default", "root"):
+            return False
+        if clean_id.startswith("ens"):
+            return True
+        if db is not None and hasattr(db, "get_model_config"):
+            try:
+                cfg = db.get_model_config(clean_id)
+                if isinstance(cfg, dict) and (
+                    cfg.get("kind") == "ensemble" or bool(cfg.get("members"))
+                ):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _first_finite_float(row: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[float]:
+        """Returns the first present, non-None, finite float for keys, preserving 0.0."""
+        for k in keys:
+            val = row.get(k)
+            if val is None:
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fval):
+                return fval
+        return None
+
     def screen_row_to_prediction_payload(
         self,
         row: Dict[str, Any],
@@ -55,14 +122,26 @@ class ScreeningService:
         model_type: str,
         lookback: int,
         horizon_unit: str = "d",
+        resolution: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Reconstructs full probability cone and summary from a MarketScreener result row."""
         anchor_date = to_yyyy_mm_dd(row["last_date"])
         anchor_close = float(row["last_close"])
         anchor_ts = (
-            to_iso_timestamp(row["last_date"]) if horizon_unit != "d" else None
+            to_iso_timestamp(row["last_date"])
+            if (horizon_unit != "d" or resolution == "dual_1d_1h")
+            else None
         )
-        is_legacy = milestones == [1, 2] and "ret_1d_50" not in row
+
+        def _get_float(keys: Tuple[str, ...], default: float) -> float:
+            val = self._first_finite_float(row, keys)
+            return default if val is None else val
+
+        is_legacy = (
+            horizon_unit == "d"
+            and milestones == [1, 2]
+            and self._first_finite_float(row, ("ret_1d_50", "ret_1h_50")) is None
+        )
 
         q_round = [round(float(q), 2) for q in quantiles]
         pred_mat = np.zeros((len(milestones), len(quantiles)), dtype=np.float64)
@@ -87,37 +166,41 @@ class ScreeningService:
                 return v90 + (v90 - v50) * ((q - 0.90) / 0.40)
 
         if is_legacy:
-            r1_50 = float(row.get("day1_ret_50") or 0.0)
-            c2_10 = float(row.get("cum2d_ret_10") or 0.0)
-            c2_50 = float(row.get("cum2d_ret_50") or 0.0)
-            c2_90 = float(row.get("cum2d_ret_90") or 0.0)
+            r1_50 = _get_float(("day1_ret_50",), 0.0)
+            c2_10 = _get_float(("cum2d_ret_10",), 0.0)
+            c2_50 = _get_float(("cum2d_ret_50",), 0.0)
+            c2_90 = _get_float(("cum2d_ret_90",), 0.0)
             half_sp = 0.5 * (c2_90 - c2_10)
             if half_sp <= 0.001:
-                half_sp = max(0.5 * abs(float(row.get("volatility_spread") or 0.0)), 0.005)
-            r1_10 = float(row.get("day1_ret_10", r1_50 - half_sp * 0.6))
-            r1_90 = float(row.get("day1_ret_90", r1_50 + half_sp * 0.6))
+                half_sp = max(0.5 * abs(_get_float(("volatility_spread",), 0.0)), 0.005)
+            r1_10 = _get_float(("day1_ret_10",), r1_50 - half_sp * 0.6)
+            r1_90 = _get_float(("day1_ret_90",), r1_50 + half_sp * 0.6)
             for q_i, q_val in enumerate(q_round):
                 pred_mat[0, q_i] = _interp_quantile(q_val, r1_10, r1_50, r1_90)
                 pred_mat[1, q_i] = _interp_quantile(q_val, c2_10, c2_50, c2_90)
         else:
+            units = ("h", "d") if horizon_unit == "h" else ("d", "h")
             for h_i, m in enumerate(milestones):
-                r10 = float(row.get(f"ret_{m}d_10") or row.get(f"ret_{m}h_10") or 0.0)
-                r50 = float(row.get(f"ret_{m}d_50") or row.get(f"ret_{m}h_50") or 0.0)
-                r90 = float(row.get(f"ret_{m}d_90") or row.get(f"ret_{m}h_90") or 0.0)
-                if r10 == 0.0 and r90 == 0.0:
-                    if m == 1 and "day1_ret_50" in row and row.get("day1_ret_50") is not None:
-                        r50 = float(row.get("day1_ret_50") or 0.0)
-                        r10 = float(row.get("day1_ret_10") or (r50 - 0.01))
-                        r90 = float(row.get("day1_ret_90") or (r50 + 0.01))
-                    elif m == 2 and "cum2d_ret_50" in row and row.get("cum2d_ret_50") is not None:
-                        r50 = float(row.get("cum2d_ret_50") or 0.0)
-                        r10 = float(row.get("cum2d_ret_10") or (r50 - 0.01))
-                        r90 = float(row.get("cum2d_ret_90") or (r50 + 0.01))
+                r10_raw = self._first_finite_float(row, tuple(f"ret_{m}{u}_10" for u in units))
+                r50_raw = self._first_finite_float(row, tuple(f"ret_{m}{u}_50" for u in units))
+                r90_raw = self._first_finite_float(row, tuple(f"ret_{m}{u}_90" for u in units))
+                r10 = 0.0 if r10_raw is None else r10_raw
+                r50 = 0.0 if r50_raw is None else r50_raw
+                r90 = 0.0 if r90_raw is None else r90_raw
+                if r10_raw is None and r90_raw is None and horizon_unit == "d":
+                    if m == 1 and self._first_finite_float(row, ("day1_ret_50",)) is not None:
+                        r50 = _get_float(("day1_ret_50",), 0.0)
+                        r10 = _get_float(("day1_ret_10",), r50 - 0.01)
+                        r90 = _get_float(("day1_ret_90",), r50 + 0.01)
+                    elif m == 2 and self._first_finite_float(row, ("cum2d_ret_50",)) is not None:
+                        r50 = _get_float(("cum2d_ret_50",), 0.0)
+                        r10 = _get_float(("cum2d_ret_10",), r50 - 0.01)
+                        r90 = _get_float(("cum2d_ret_90",), r50 + 0.01)
 
-                r25 = row.get(f"ret_{m}d_25") or row.get(f"ret_{m}h_25")
-                r75 = row.get(f"ret_{m}d_75") or row.get(f"ret_{m}h_75")
-                r05 = row.get(f"ret_{m}d_05") or row.get(f"ret_{m}h_05")
-                r95 = row.get(f"ret_{m}d_95") or row.get(f"ret_{m}h_95")
+                r25 = self._first_finite_float(row, tuple(f"ret_{m}{u}_25" for u in units))
+                r75 = self._first_finite_float(row, tuple(f"ret_{m}{u}_75" for u in units))
+                r05 = self._first_finite_float(row, tuple(f"ret_{m}{u}_05" for u in units))
+                r95 = self._first_finite_float(row, tuple(f"ret_{m}{u}_95" for u in units))
 
                 for q_i, q_val in enumerate(q_round):
                     if q_val == 0.10:
@@ -156,7 +239,7 @@ class ScreeningService:
                 pred_cum_returns=pred_mat,
             )
 
-        return {
+        payload: Dict[str, Any] = {
             "ticker": str(row["ticker"]).upper().strip(),
             "name": str(row.get("name") or row["ticker"]),
             "sector": str(row.get("sector") or "Equities"),
@@ -169,9 +252,15 @@ class ScreeningService:
             "lookback": lookback,
             "milestones": milestones,
             "quantiles": quantiles,
+            "horizon_unit": horizon_unit,
             "cone": cone,
             "summary": summary,
         }
+        if resolution is not None:
+            payload["resolution"] = resolution
+        if anchor_ts:
+            payload["anchor_timestamp"] = anchor_ts
+        return payload
 
     def run_market_screening(
         self,
@@ -191,7 +280,7 @@ class ScreeningService:
         num_passes: int = 1,
         cohort_fraction: float = 0.5,
         ranking_mode: str = "q50",
-        target_horizon: Optional[int] = None,
+        target_horizon: Optional[Union[int, str]] = None,
         require_term_alignment: bool = False,
         max_per_sector: int = 0,
         ensemble_members: Optional[List[Dict[str, Any]]] = None,
@@ -200,16 +289,23 @@ class ScreeningService:
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Executes MarketScreener under thread-safe locks and saves results to DB."""
-        # Delegate to MultiPassScreener when advanced multi-pass or ensemble options are requested
+        parsed_target_h = parse_target_horizon(target_horizon)
+        effective_run_id = self._resolve_effective_run_id(model_run, active_run_id)
+        is_ensemble_run = (
+            ensemble_members is not None
+            or self._is_ensemble_run_id(db, effective_run_id)
+        )
+
+        # Delegate to MultiPassScreener when advanced multi-pass, ensemble, or target_horizon options are requested
         should_use_multipass = (
             num_passes > 1
-            or ensemble_members is not None
+            or is_ensemble_run
             or universes is not None
             or min_adv_usd > 0.0
             or require_term_alignment
             or max_per_sector > 0
             or ranking_mode != "q50"
-            or (model_run is not None and str(model_run).startswith("ens"))
+            or parsed_target_h is not None
         )
         if should_use_multipass:
             from stock_app.multi_pass_screener import MultiPassScreener
@@ -223,7 +319,7 @@ class ScreeningService:
                 db=db,
                 universes=universes if universes is not None else universe,
                 ranking_mode=ranking_mode,
-                target_horizon=target_horizon,
+                target_horizon=parsed_target_h,
                 num_passes=num_passes,
                 cohort_fraction=cohort_fraction,
                 top_n=top_n,
@@ -245,16 +341,36 @@ class ScreeningService:
             )
 
         t0 = time.time()
+        if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
+            job_ctx.check_cancelled()
+        if is_ensemble_run or self._is_ensemble_run_id(db, effective_run_id):
+            raise ValueError(
+                f"Single-pass screening cannot execute ensemble model '{effective_run_id}'; "
+                "use MultiPassScreener instead."
+            )
+
         screener, used_path, used_run_id = self.inference_engine.resolve_screener_and_run_id(
             model_run, active_run_id=active_run_id
         )
+        is_dual = self._is_dual_screener(screener)
+        is_pure_hourly = self._is_pure_hourly_screener(screener)
+        if interval == "auto":
+            effective_interval = "1h" if (is_dual or is_pure_hourly) else "1d"
+        else:
+            effective_interval = interval
+        horizon_unit = "h" if (effective_interval == "1h" and not is_dual) else "d"
+        saved_resolution = "dual_1d_1h" if is_dual else effective_interval
+
         u_clean = universe.lower().strip() or "all"
         top_n = max(1, min(100, int(top_n)))
         min_price = max(0.0, float(min_price))
+        price_ccy = str(min_price_currency or "usd").strip().lower()
+        filter_in_usd = min_price > 0.0 and price_ccy == "usd"
+        screener_min_price = 0.0 if filter_in_usd else min_price
 
         if u_clean == "shortlist" and hasattr(self.market_data, "resolve_universe_selection"):
             tickers = self.market_data.resolve_universe_selection(
-                "shortlist", interval=interval, db=db
+                "shortlist", interval=effective_interval, db=db
             )
         else:
             tickers = screener.resolve_tickers(u_clean)
@@ -263,9 +379,12 @@ class ScreeningService:
 
         if refresh_data:
             self.market_data.loader.fetch_multiple(
-                tickers=tickers, interval=interval, force_refresh=False
+                tickers=tickers, interval=effective_interval, force_refresh=False
             )
             self.market_data.invalidate_caches()
+
+        if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
+            job_ctx.check_cancelled()
 
         with self.inference_engine.inference_lock:
             sync_screener_device(screener, getattr(self.inference_engine, "device", None))
@@ -275,9 +394,9 @@ class ScreeningService:
                 try:
                     df_results = screener.screen(
                         tickers=tickers,
-                        interval=interval,
+                        interval=effective_interval,
                         batch_size=int(batch_size),
-                        min_price=min_price,
+                        min_price=screener_min_price,
                     )
                 except Exception as exc:
                     if is_cuda_oom(exc) and screener.device.type != "cpu":
@@ -286,21 +405,35 @@ class ScreeningService:
                         screener.model.to(self.inference_engine.device)
                         df_results = screener.screen(
                             tickers=tickers,
-                            interval=interval,
+                            interval=effective_interval,
                             batch_size=int(batch_size),
-                            min_price=min_price,
+                            min_price=screener_min_price,
                         )
                     else:
                         raise
             finally:
                 screener.allow_partial_daily = prev_allow_partial_daily
 
+        if filter_in_usd and not df_results.empty:
+            fx_rates = get_fx_to_usd_rates(getattr(self.market_data, "data_dir", None))
+
+            def _passes_usd_min_price(row: pd.Series) -> bool:
+                if bool(row.get("is_index", False)):
+                    return True
+                ccy = infer_ticker_currency(str(row.get("ticker", "")))
+                rate = float(fx_rates.get(ccy, 1.0))
+                last_close = float(row.get("last_close", 0.0) or 0.0)
+                return (last_close * rate) >= min_price
+
+            mask = df_results.apply(_passes_usd_min_price, axis=1)
+            df_results = df_results[mask].copy()
+
         if df_results.empty:
             raise ValueError(
                 f"Screening produced no valid records for universe '{u_clean}'."
             )
 
-        milestones = [int(m) for m in screener.hp.get("milestones", [1, 2])]
+        milestones = [int(m) for m in (screener.hp.get("milestones") or [1, 2])]
         quantiles = [float(q) for q in screener.quantiles]
         has_20d = 20 in milestones
         has_3d = 3 in milestones
@@ -310,17 +443,34 @@ class ScreeningService:
         idx_df = df_results[df_results["is_index"]].copy()
 
         # Dynamically pick primary directional sort column
-        if "cum2d_ret_50" in stocks_df.columns:
-            primary_sort_col = "cum2d_ret_50"
-        else:
-            ret_cols = [c for c in stocks_df.columns if re.match(r"^ret_\d+[dh]_50$", c)]
-            if ret_cols:
-                primary_sort_col = ret_cols[0]
-            elif "day1_ret_50" in stocks_df.columns:
-                primary_sort_col = "day1_ret_50"
+        primary_sort_col: Optional[str] = None
+        if parsed_target_h is not None and parsed_target_h in milestones:
+            target_candidates = [
+                f"ret_{parsed_target_h}{horizon_unit}_50",
+                f"ret_{parsed_target_h}d_50",
+                f"ret_{parsed_target_h}h_50",
+            ]
+            if parsed_target_h == 1:
+                target_candidates.append("day1_ret_50")
+            elif parsed_target_h == 2:
+                target_candidates.append("cum2d_ret_50")
+            for cand in target_candidates:
+                if cand in stocks_df.columns:
+                    primary_sort_col = cand
+                    break
+
+        if primary_sort_col is None:
+            if "cum2d_ret_50" in stocks_df.columns:
+                primary_sort_col = "cum2d_ret_50"
             else:
-                num_cols = stocks_df.select_dtypes(include=[np.number]).columns
-                primary_sort_col = num_cols[0] if len(num_cols) > 0 else stocks_df.columns[0]
+                ret_cols = [c for c in stocks_df.columns if re.match(r"^ret_\d+[dh]_50$", c)]
+                if ret_cols:
+                    primary_sort_col = ret_cols[0]
+                elif "day1_ret_50" in stocks_df.columns:
+                    primary_sort_col = "day1_ret_50"
+                else:
+                    num_cols = stocks_df.select_dtypes(include=[np.number]).columns
+                    primary_sort_col = num_cols[0] if len(num_cols) > 0 else stocks_df.columns[0]
 
         if not stocks_df.empty and primary_sort_col in stocks_df.columns:
             top_bull_df = stocks_df.sort_values(by=primary_sort_col, ascending=False).head(top_n)
@@ -393,7 +543,6 @@ class ScreeningService:
         )
         model_type = "market_query" if is_mq else "patchtst"
         lookback = int(screener.lookback)
-        horizon_unit = "h" if interval == "1h" else "d"
 
         hit_map: Dict[str, Dict[str, Any]] = {}
         category_tags: Dict[str, List[str]] = {}
@@ -427,6 +576,7 @@ class ScreeningService:
                     model_type=model_type,
                     lookback=lookback,
                     horizon_unit=horizon_unit,
+                    resolution=saved_resolution,
                 )
             )
 
@@ -444,7 +594,7 @@ class ScreeningService:
             universe=u_clean,
             top_n=top_n,
             min_price=min_price,
-            interval=interval,
+            interval=effective_interval,
             total_candidates=len(tickers),
             total_screened=len(df_results),
             checkpoint_path=str(used_path),
@@ -457,7 +607,7 @@ class ScreeningService:
         try:
             saved_run = db.save_screening_run(
                 **save_kwargs,
-                resolution=interval,
+                resolution=saved_resolution,
                 horizon_unit=horizon_unit,
             )
         except TypeError:

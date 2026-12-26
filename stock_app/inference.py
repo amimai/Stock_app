@@ -61,47 +61,170 @@ except Exception:
 
 try:
     from stock_app.optimizer import (
+        align_quantiles_to_grid,
         blend_aligned_quantiles,
         interpolate_win_probability,
         realign_daily_batch_to_intraday,
         realign_daily_to_intraday_anchor,
+        resolve_common_quantile_grid,
+        resolve_quantile_index,
     )
 except ImportError:
 
     def interpolate_win_probability(
         quantiles: List[float], ret_quantiles: np.ndarray
     ) -> np.ndarray:
-        """Piecewise-linear CDF estimation of P(Return > 0) in [0.01, 0.99]."""
-        qs = np.asarray(quantiles, dtype=np.float64)
-        rets = np.asarray(ret_quantiles, dtype=np.float64)
-        orig_shape = rets.shape
-        Q = orig_shape[-1]
-        flat_rets = rets.reshape(-1, Q)
-        n_items = flat_rets.shape[0]
-        out = np.zeros(n_items, dtype=np.float64)
-        for i in range(n_items):
-            r_row = flat_rets[i]
-            if 0.0 <= r_row[0]:
-                slope = (r_row[1] - r_row[0]) / max(1e-5, (qs[1] - qs[0]))
-                excess = r_row[0] / max(1e-5, slope)
-                out[i] = min(0.99, 1.0 - max(0.01, float(qs[0]) - excess))
-            elif 0.0 >= r_row[-1]:
-                slope = (r_row[-1] - r_row[-2]) / max(1e-5, (qs[-1] - qs[-2]))
-                deficit = -r_row[-1] / max(1e-5, slope)
-                out[i] = max(0.01, 1.0 - min(0.99, float(qs[-1]) + deficit))
+        """Vectorized piecewise-linear CDF estimation of P(Return > 0) in [0.01, 0.99]."""
+        q_arr = np.asarray(quantiles, dtype=np.float64)
+        if q_arr.ndim != 1 or len(q_arr) < 2:
+            raise ValueError("At least 2 quantiles are required to estimate CDF.")
+
+        r_orig = np.asarray(ret_quantiles, dtype=np.float64)
+        orig_shape = r_orig.shape[:-1]
+        Q = r_orig.shape[-1]
+        if Q != len(q_arr):
+            raise ValueError(
+                f"Last dimension of ret_quantiles ({Q}) must match len(quantiles) ({len(q_arr)})"
+            )
+
+        if np.any(np.diff(q_arr) < 0):
+            q_order = np.argsort(q_arr)
+            q_arr = q_arr[q_order]
+            r_orig = r_orig[..., q_order]
+
+        r = np.sort(r_orig.reshape(-1, Q), axis=-1)
+        N = r.shape[0]
+        f_zero = np.full(N, 0.50, dtype=np.float64)
+
+        finite_mask = np.all(np.isfinite(r), axis=-1)
+        if not np.any(finite_mask):
+            return (1.0 - f_zero).reshape(orig_shape)
+
+        tol = 1e-12
+        zero_mask = np.abs(r) <= tol
+        has_zero = finite_mask & np.any(zero_mask, axis=-1)
+        if np.any(has_zero):
+            zm = zero_mask[has_zero]
+            first_idx = np.argmax(zm, axis=-1)
+            last_idx = Q - 1 - np.argmax(zm[:, ::-1], axis=-1)
+            f_zero[has_zero] = 0.5 * (q_arr[first_idx] + q_arr[last_idx])
+
+        rem = finite_mask & ~has_zero
+        if np.any(rem):
+            r_rem = r[rem]
+            rem_idx = np.where(rem)[0]
+            count_lt = np.sum(r_rem < 0.0, axis=-1)
+
+            m_pos = count_lt == 0
+            if np.any(m_pos):
+                rp = r_rem[m_pos]
+                slope = (q_arr[1] - q_arr[0]) / np.maximum(rp[:, 1] - rp[:, 0], 1e-6)
+                f_zero[rem_idx[m_pos]] = np.clip(q_arr[0] - slope * rp[:, 0], 0.01, q_arr[0])
+
+            m_neg = count_lt == Q
+            if np.any(m_neg):
+                rn = r_rem[m_neg]
+                slope = (q_arr[-1] - q_arr[-2]) / np.maximum(rn[:, -1] - rn[:, -2], 1e-6)
+                f_zero[rem_idx[m_neg]] = np.clip(
+                    q_arr[-1] + slope * (0.0 - rn[:, -1]), q_arr[-1], 0.99
+                )
+
+            m_mid = (count_lt > 0) & (count_lt < Q)
+            if np.any(m_mid):
+                rm = r_rem[m_mid]
+                k = count_lt[m_mid] - 1
+                rows = np.arange(len(k))
+                rk = rm[rows, k]
+                rk1 = rm[rows, k + 1]
+                t = np.clip((0.0 - rk) / np.maximum(rk1 - rk, 1e-12), 0.0, 1.0)
+                f_zero[rem_idx[m_mid]] = q_arr[k] + t * (q_arr[k + 1] - q_arr[k])
+
+        p_win = np.clip(1.0 - f_zero, 0.01, 0.99)
+        return p_win.reshape(orig_shape)
+
+    def resolve_quantile_index(quantiles: List[float], target_q: float = 0.50) -> int:
+        """Returns index in `quantiles` closest to `target_q`."""
+        if not quantiles:
+            raise ValueError("quantiles cannot be empty.")
+        q_arr = np.asarray(quantiles, dtype=np.float64)
+        return int(np.argmin(np.abs(q_arr - float(target_q))))
+
+    def resolve_common_quantile_grid(
+        member_quantiles: List[List[float]],
+        target_quantiles: Optional[List[float]] = None,
+    ) -> List[float]:
+        """Resolves a canonical, order-invariant sorted target quantile grid."""
+        if target_quantiles is not None and len(target_quantiles) > 0:
+            seen: Dict[float, float] = {}
+            for q in target_quantiles:
+                qf = float(q)
+                seen.setdefault(round(qf, 6), qf)
+            return [seen[k] for k in sorted(seen.keys())]
+
+        if not member_quantiles:
+            raise ValueError("member_quantiles cannot be empty.")
+        seen = {}
+        for qs in member_quantiles:
+            for q in qs:
+                qf = float(q)
+                seen.setdefault(round(qf, 6), qf)
+        if not seen:
+            raise ValueError("member_quantiles contains no quantile levels.")
+        return [seen[k] for k in sorted(seen.keys())]
+
+    def align_quantiles_to_grid(
+        pred: np.ndarray,
+        src_quantiles: List[float],
+        target_quantiles: List[float],
+    ) -> np.ndarray:
+        """Interpolates predictions [..., Q_src] from `src_quantiles` onto `target_quantiles`."""
+        arr = np.asarray(pred)
+        src_q = np.asarray(src_quantiles, dtype=np.float64)
+        tgt_q = np.asarray(target_quantiles, dtype=np.float64)
+        if arr.shape[-1] != len(src_q):
+            raise ValueError(
+                f"Last axis of pred ({arr.shape[-1]}) does not match len(src_quantiles) ({len(src_q)})."
+            )
+        if len(src_q) == 0 or len(tgt_q) == 0:
+            raise ValueError("src_quantiles and target_quantiles must be non-empty.")
+
+        if len(src_q) == len(tgt_q) and np.allclose(src_q, tgt_q, atol=1e-6):
+            return arr
+
+        out_dtype = arr.dtype if arr.dtype != object else np.float32
+        order = np.argsort(src_q)
+        src_sorted = src_q[order]
+        src_vals = np.sort(arr[..., order].astype(np.float64), axis=-1)
+
+        if len(src_sorted) == 1:
+            out = np.repeat(src_vals, len(tgt_q), axis=-1)
+            return out.astype(out_dtype)
+
+        lead_shape = src_vals.shape[:-1]
+        flat = src_vals.reshape(-1, len(src_sorted))
+        out_flat = np.empty((flat.shape[0], len(tgt_q)), dtype=np.float64)
+
+        for j, tq in enumerate(tgt_q):
+            exact = np.where(np.isclose(src_sorted, tq, atol=1e-6))[0]
+            if len(exact) > 0:
+                out_flat[:, j] = flat[:, int(exact[0])]
+            elif tq < src_sorted[0]:
+                denom = max(1e-6, src_sorted[1] - src_sorted[0])
+                slope = (flat[:, 1] - flat[:, 0]) / denom
+                out_flat[:, j] = flat[:, 0] + slope * (tq - src_sorted[0])
+            elif tq > src_sorted[-1]:
+                denom = max(1e-6, src_sorted[-1] - src_sorted[-2])
+                slope = (flat[:, -1] - flat[:, -2]) / denom
+                out_flat[:, j] = flat[:, -1] + slope * (tq - src_sorted[-1])
             else:
-                idx = int(np.searchsorted(r_row, 0.0))
-                if idx == 0:
-                    cdf_0 = qs[0]
-                elif idx >= Q:
-                    cdf_0 = qs[-1]
-                else:
-                    r_lo, r_hi = r_row[idx - 1], r_row[idx]
-                    q_lo, q_hi = qs[idx - 1], qs[idx]
-                    frac = (0.0 - r_lo) / max(1e-6, (r_hi - r_lo))
-                    cdf_0 = q_lo + frac * (q_hi - q_lo)
-                out[i] = float(np.clip(1.0 - cdf_0, 0.01, 0.99))
-        return out.reshape(orig_shape[:-1])
+                idx = int(np.searchsorted(src_sorted, tq, side="right") - 1)
+                idx = max(0, min(idx, len(src_sorted) - 2))
+                denom = max(1e-6, src_sorted[idx + 1] - src_sorted[idx])
+                frac = (tq - src_sorted[idx]) / denom
+                out_flat[:, j] = (1.0 - frac) * flat[:, idx] + frac * flat[:, idx + 1]
+
+        out_flat = np.sort(out_flat, axis=-1)
+        return out_flat.reshape(*lead_shape, len(tgt_q)).astype(out_dtype)
 
     def realign_daily_to_intraday_anchor(
         daily_preds: np.ndarray,
@@ -161,18 +284,43 @@ except ImportError:
         weights: List[float],
         member_milestones: Optional[List[List[int]]] = None,
         target_milestones: Optional[List[int]] = None,
+        member_quantiles: Optional[List[List[float]]] = None,
+        target_quantiles: Optional[List[float]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Blends quantile predictions across constituent models into target milestones."""
-        if not member_preds:
+        M = len(member_preds)
+        if M == 0:
             raise ValueError("No member predictions provided for blending.")
+        if len(weights) != M:
+            raise ValueError(f"Expected {M} weights, got {len(weights)}")
+
         w_arr = np.asarray(weights, dtype=np.float64)
         w_arr = np.maximum(0.0, w_arr)
         w_sum = float(np.sum(w_arr))
         w_norm = (
             w_arr / w_sum
-            if w_sum > 0
-            else np.ones(len(member_preds), dtype=np.float64) / len(member_preds)
+            if w_sum > 1e-12
+            else np.ones(M, dtype=np.float64) / float(M)
         )
+
+        if member_quantiles is not None:
+            if len(member_quantiles) != M:
+                raise ValueError(
+                    f"Expected {M} member_quantiles lists, got {len(member_quantiles)}"
+                )
+            out_q = resolve_common_quantile_grid(
+                member_quantiles, target_quantiles=target_quantiles
+            )
+            member_preds = [
+                align_quantiles_to_grid(p, mq, out_q)
+                for p, mq in zip(member_preds, member_quantiles)
+            ]
+        else:
+            q_sizes = [p.shape[-1] for p in member_preds]
+            if len(set(q_sizes)) > 1:
+                raise ValueError(
+                    f"Heterogeneous member quantile dimensions {q_sizes} require `member_quantiles` to align."
+                )
 
         if target_milestones is not None:
             t_ms = [int(m) for m in target_milestones]
@@ -222,6 +370,50 @@ except ImportError:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _slice_df_as_of(df: pd.DataFrame, as_of_date: Optional[str]) -> pd.DataFrame:
+    """Slices a DatetimeIndex DataFrame to rows on or before as_of_date (inclusive).
+
+    Handles timezone-aware and timezone-naive indices, date-only strings ('YYYY-MM-DD'
+    -> inclusive end-of-day 23:59:59.999999999 so intraday 1h bars on that date are
+    retained), and full ISO timestamps.
+    """
+    if not as_of_date or df is None or df.empty:
+        return df
+
+    raw_str = str(as_of_date).strip()
+    if not raw_str:
+        return df
+
+    ts = pd.Timestamp(raw_str)
+    if pd.isna(ts):
+        raise ValueError(f"Invalid as_of_date: '{as_of_date}'")
+
+    is_date_only = (
+        len(raw_str) <= 10
+        and "T" not in raw_str
+        and " " not in raw_str
+        and ":" not in raw_str
+    )
+    if is_date_only:
+        ts = ts.normalize() + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+
+    idx = df.index
+    if not isinstance(idx, pd.DatetimeIndex):
+        idx = pd.to_datetime(idx)
+
+    idx_tz = getattr(idx, "tz", None)
+    if idx_tz is not None:
+        if ts.tzinfo is None:
+            ts = ts.tz_localize(idx_tz, ambiguous=True, nonexistent="shift_forward")
+        else:
+            ts = ts.tz_convert(idx_tz)
+    else:
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+
+    return df.loc[idx <= ts]
 
 
 def is_cuda_oom(exc: BaseException) -> bool:
@@ -325,38 +517,41 @@ def install_safe_meta_embedder_guard(
     )
 
     for prefix, mod in model.named_modules():
+        asset_embed = getattr(mod, "asset_class_embed", None)
+        if asset_embed is None:
+            asset_embed = getattr(mod, "is_index_embed", None)
         if not (
             hasattr(mod, "ticker_embed")
             and hasattr(mod, "sector_embed")
             and hasattr(mod, "universe_embed")
-            and hasattr(mod, "is_index_embed")
+            and asset_embed is not None
+            and hasattr(asset_embed, "num_embeddings")
         ):
             continue
         if getattr(mod, "_safe_bounds_guarded", False):
             continue
 
         key_prefix = f"{prefix}." if prefix else ""
+
+        def _min_sd_rows(default_rows: int, attr_names: Tuple[str, ...]) -> int:
+            bound = default_rows
+            for attr in attr_names:
+                w = sd.get(f"{key_prefix}{attr}.weight")
+                if w is not None and hasattr(w, "shape") and len(w.shape) >= 1:
+                    bound = min(bound, int(w.shape[0]))
+            return bound
+
         n_ticker = int(mod.ticker_embed.num_embeddings)
         if max_trained_ticker is not None:
             n_ticker = min(n_ticker, max_trained_ticker)
-        t_key = f"{key_prefix}ticker_embed.weight"
-        if t_key in sd:
-            n_ticker = min(n_ticker, int(sd[t_key].shape[0]))
+        n_ticker = _min_sd_rows(n_ticker, ("ticker_embed", "ticker_emb"))
 
-        n_sector = int(mod.sector_embed.num_embeddings)
-        s_key = f"{key_prefix}sector_embed.weight"
-        if s_key in sd:
-            n_sector = min(n_sector, int(sd[s_key].shape[0]))
-
-        n_universe = int(mod.universe_embed.num_embeddings)
-        u_key = f"{key_prefix}universe_embed.weight"
-        if u_key in sd:
-            n_universe = min(n_universe, int(sd[u_key].shape[0]))
-
-        n_asset = int(mod.is_index_embed.num_embeddings)
-        i_key = f"{key_prefix}is_index_embed.weight"
-        if i_key in sd:
-            n_asset = min(n_asset, int(sd[i_key].shape[0]))
+        n_sector = _min_sd_rows(int(mod.sector_embed.num_embeddings), ("sector_embed", "sector_emb"))
+        n_universe = _min_sd_rows(int(mod.universe_embed.num_embeddings), ("universe_embed", "universe_emb"))
+        n_asset = _min_sd_rows(
+            int(asset_embed.num_embeddings),
+            ("asset_class_embed", "is_index_embed", "asset_class_emb", "index_emb"),
+        )
 
         orig_forward = mod.forward
         uni_fallback = 8 if n_universe > 8 else 0
@@ -375,8 +570,15 @@ def install_safe_meta_embedder_guard(
                 ticker_idx: torch.Tensor,
                 sector_idx: torch.Tensor,
                 universe_idx: torch.Tensor,
-                is_index: torch.Tensor,
+                asset_class_id: Optional[torch.Tensor] = None,
+                *,
+                is_index: Optional[torch.Tensor] = None,
             ) -> torch.Tensor:
+                if asset_class_id is not None and is_index is not None:
+                    raise TypeError("Received both 'asset_class_id' and legacy 'is_index'.")
+                asset_idx = asset_class_id if asset_class_id is not None else is_index
+                if asset_idx is None:
+                    raise TypeError("Missing required 4th argument 'asset_class_id' (or legacy 'is_index').")
                 t_safe = torch.where(
                     (ticker_idx < 0) | (ticker_idx >= _nt),
                     torch.zeros_like(ticker_idx),
@@ -396,16 +598,16 @@ def install_safe_meta_embedder_guard(
                         universe_idx,
                     ),
                 )
-                i_safe = torch.where(
-                    is_index < 0,
-                    torch.zeros_like(is_index),
+                a_safe = torch.where(
+                    asset_idx < 0,
+                    torch.zeros_like(asset_idx),
                     torch.where(
-                        is_index >= _na,
-                        torch.full_like(is_index, _afb),
-                        is_index,
+                        asset_idx >= _na,
+                        torch.full_like(asset_idx, _afb),
+                        asset_idx,
                     ),
                 )
-                return _orig(t_safe, s_safe, u_safe, i_safe)
+                return _orig(t_safe, s_safe, u_safe, a_safe)
 
             return _safe_forward
 
@@ -449,14 +651,9 @@ class InferenceEngine:
     def switch_to_cpu_on_oom(self) -> None:
         """Switches engine and any cached screeners to CPU after a CUDA OOM error."""
         logger.warning("CUDA out of memory encountered; switching Stock_app inference to CPU.")
-        try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-        self.device_name = "cpu"
-        self.device = torch.device("cpu")
-        with self.lock:
+        with self.inference_lock, self.lock:
+            self.device_name = "cpu"
+            self.device = torch.device("cpu")
             for key, (scr, mtime) in list(self._screeners.items()):
                 try:
                     _offload_screener_to_cpu(scr)
@@ -464,6 +661,11 @@ class InferenceEngine:
                     self._screeners[key] = (scr, mtime)
                 except Exception:
                     self._screeners.pop(key, None)
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     def evict_path(self, ckpt_path: Path) -> None:
         """Evicts a checkpoint from the LRU cache."""
@@ -536,10 +738,19 @@ class InferenceEngine:
 
     def get_screener_for_path(self, ckpt_path: Path) -> MarketScreener:
         """Lazily loads or retrieves cached MarketScreener for a specific checkpoint file."""
+        resolved_ckpt = ckpt_path.resolve()
+        if (
+            self.registry is not None
+            and hasattr(self.registry, "_is_contained_path")
+            and not self.registry._is_contained_path(resolved_ckpt, allow_default=True)
+        ):
+            raise ValueError(
+                f"Refusing to load checkpoint outside checkpoints directory: {resolved_ckpt}"
+            )
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Model checkpoint not found at {ckpt_path}")
         mtime = ckpt_path.stat().st_mtime
-        key = str(ckpt_path.resolve())
+        key = str(resolved_ckpt)
 
         with self.lock:
             if key in self._screeners:
@@ -682,14 +893,56 @@ class InferenceEngine:
         screener = self.get_screener_for_path(target_path)
         return screener, target_path, target_run_id
 
+    def _dual_context_cache_key(self, screener: MarketScreener) -> Tuple[Any, ...]:
+        """Returns a hashable signature of all screener attributes affecting _prepare_dual_context."""
+        hp = getattr(screener, "hp", None) or {}
+        mkt_ctx_size = int(hp.get("market_context_size", 64))
+        cand_limit = max(mkt_ctx_size * 2, 64)
+        lookback_d = int(screener.lookback_daily)
+        lookback_h = int(screener.lookback_hourly)
+        daily_cols = tuple(
+            str(c) for c in (getattr(screener, "daily_feature_cols", None) or ())
+        )
+        hourly_cols = tuple(
+            str(c) for c in (getattr(screener, "hourly_feature_cols", None) or ())
+        )
+        milestones = tuple(
+            int(m)
+            for m in (
+                getattr(screener, "milestones", None)
+                or hp.get("milestones")
+                or [1, 2]
+            )
+        )
+        tv = hp.get("ticker_vocab")
+        vocab_sig = (
+            tuple(sorted((str(k), int(v)) for k, v in tv.items()))
+            if isinstance(tv, dict)
+            else None
+        )
+        return (
+            lookback_d,
+            lookback_h,
+            daily_cols,
+            hourly_cols,
+            cand_limit,
+            milestones,
+            vocab_sig,
+        )
+
     def _prepare_dual_context(
         self,
         sym: str,
         df_1d: pd.DataFrame,
         df_1h: pd.DataFrame,
         screener: MarketScreener,
+        as_of_date: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]], str]:
         """Loads and extracts dual-resolution features and market context pool for a ticker."""
+        if as_of_date:
+            df_1d = _slice_df_as_of(df_1d, as_of_date)
+            df_1h = _slice_df_as_of(df_1h, as_of_date)
+
         macro_anchors = [
             "SPY", "QQQ", "IWM", "DIA", "TLT", "IEF", "HYG",
             "EURUSD=X", "JPY=X", "GC=F", "BZ=F", "^VIX",
@@ -718,6 +971,9 @@ class InferenceEngine:
             try:
                 d_c = self.market_data.loader.load(c_sym, interval="1d", auto_fetch=False)
                 h_c = self.market_data.loader.load(c_sym, interval="1h", auto_fetch=False)
+                if as_of_date:
+                    d_c = _slice_df_as_of(d_c, as_of_date)
+                    h_c = _slice_df_as_of(h_c, as_of_date)
                 if not d_c.empty and not h_c.empty and len(d_c) >= lookback_d and len(h_c) >= lookback_h:
                     raw_1d_dict[c_sym] = d_c.iloc[-max(250, min_1d):] if len(d_c) > max(250, min_1d) else d_c
                     raw_1h_dict[c_sym] = h_c.iloc[-max(500, min_1h):] if len(h_c) > max(500, min_1h) else h_c
@@ -910,6 +1166,13 @@ class InferenceEngine:
         interval: str = "1d",
     ) -> Tuple[np.ndarray, np.ndarray, str, float, Optional[str]]:
         """Runs standard daily forward passes returning predicted returns, std, and anchor metadata."""
+        if getattr(screener, "is_dual", False) or isinstance(
+            getattr(screener, "model", None), DualResMarketQueryPatchTST
+        ):
+            raise ValueError(
+                "Cannot run _execute_daily_forward on a dual-resolution model; "
+                "use _execute_dual_forward with hourly data."
+            )
         model = screener.model
         hp = screener.hp
         lookback = screener.lookback
@@ -1052,6 +1315,7 @@ class InferenceEngine:
         used_run_id: str,
         db: Any,
         sym: str,
+        as_of_date: Optional[str] = None,
         num_samples: int = 1,
         mc_dropout: bool = False,
         market_resampling: bool = True,
@@ -1063,15 +1327,26 @@ class InferenceEngine:
             self.market_data.loader.fetch_and_save(ticker=sym, interval="1h")
             self.market_data.invalidate_caches()
 
-        df_1d = self.market_data.loader.load(ticker=sym, interval="1d", auto_fetch=True)
-        df_1h = self.market_data.loader.load(ticker=sym, interval="1h", auto_fetch=True)
-        if df_1d.empty:
+        df_1d_full = self.market_data.loader.load(ticker=sym, interval="1d", auto_fetch=True)
+        df_1h_full = self.market_data.loader.load(ticker=sym, interval="1h", auto_fetch=True)
+        if df_1d_full.empty:
             raise ValueError(f"No historical daily data available for '{sym}'.")
-        if df_1h.empty:
+        if df_1h_full.empty:
             raise ValueError(f"No historical hourly data available for '{sym}'.")
 
+        eval_1d = _slice_df_as_of(df_1d_full, as_of_date)
+        eval_1h = _slice_df_as_of(df_1h_full, as_of_date)
+        if eval_1d.empty:
+            raise ValueError(
+                f"No historical daily data available for '{sym}' on or before '{as_of_date}'."
+            )
+        if eval_1h.empty:
+            raise ValueError(
+                f"No historical hourly data available for '{sym}' on or before '{as_of_date}'."
+            )
+
         target_window, context_pool, exchange_tz = self._prepare_dual_context(
-            sym, df_1d, df_1h, screener
+            sym, eval_1d, eval_1h, screener, as_of_date=as_of_date
         )
         pred_returns, sample_std = self._execute_dual_forward(
             screener.model,
@@ -1149,7 +1424,7 @@ class InferenceEngine:
             horizon_unit="d",
             anchor_timestamp=anchor_ts,
         )
-        return enrich_prediction_with_realized(saved, df_1d)
+        return enrich_prediction_with_realized(saved, df_1d_full)
 
     def _run_ensemble_prediction(
         self,
@@ -1201,56 +1476,113 @@ class InferenceEngine:
                 self.market_data.loader.fetch_and_save(ticker=sym, interval="1h")
             self.market_data.invalidate_caches()
 
-        df_1d = self.market_data.loader.load(ticker=sym, interval="1d", auto_fetch=True)
-        if df_1d.empty:
+        df_1d_full = self.market_data.loader.load(ticker=sym, interval="1d", auto_fetch=True)
+        if df_1d_full.empty:
             raise ValueError(f"No historical daily data available for '{sym}'.")
 
-        target_window = None
-        context_pool = None
+        eval_1d = _slice_df_as_of(df_1d_full, as_of_date)
+        valid_1d = (
+            eval_1d.dropna(subset=["Close"])
+            if (not eval_1d.empty and "Close" in eval_1d.columns)
+            else pd.DataFrame()
+        )
+        if eval_1d.empty or valid_1d.empty:
+            suffix = f" on or before '{as_of_date}'" if as_of_date else ""
+            raise ValueError(f"No historical daily data available for '{sym}'{suffix}.")
+
+        eval_1h = pd.DataFrame()
+        dual_context_cache: Dict[
+            Tuple[Any, ...],
+            Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]], str],
+        ] = {}
+        has_active_dual = False
         exchange_tz = "America/New_York"
         rem_session_frac = 0.0
-        live_hourly_close = float(df_1d["Close"].dropna().iloc[-1])
-        session_ymd = to_yyyy_mm_dd(df_1d.index[-1]).replace("-", "")
-        bar_end_sec = int(df_1d.index[-1].timestamp()) if hasattr(df_1d.index[-1], "timestamp") else 0
+        live_hourly_close = float(valid_1d["Close"].iloc[-1])
+        session_ymd = to_yyyy_mm_dd(valid_1d.index[-1]).replace("-", "")
+        bar_end_sec = (
+            int(valid_1d.index[-1].timestamp())
+            if hasattr(valid_1d.index[-1], "timestamp")
+            else 0
+        )
+
+        def _get_dual_context(
+            dual_scr: MarketScreener,
+        ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]], str]:
+            cache_key = self._dual_context_cache_key(dual_scr)
+            cached = dual_context_cache.get(cache_key)
+            if cached is None:
+                cached = self._prepare_dual_context(
+                    sym, eval_1d, eval_1h, dual_scr, as_of_date=as_of_date
+                )
+                dual_context_cache[cache_key] = cached
+            return cached
 
         if has_dual:
-            df_1h = self.market_data.loader.load(ticker=sym, interval="1h", auto_fetch=True)
-            if not df_1h.empty:
+            df_1h_full = self.market_data.loader.load(ticker=sym, interval="1h", auto_fetch=True)
+            eval_1h = _slice_df_as_of(df_1h_full, as_of_date)
+            if not eval_1h.empty:
                 dual_spec = next(spec for spec in member_specs if spec["is_dual"])
                 dual_scr, _, _ = self.resolve_screener_and_run_id(
                     dual_spec["m_id"], active_run_id=active_run_id
                 )
-                target_window, context_pool, exchange_tz = self._prepare_dual_context(
-                    sym, df_1d, df_1h, dual_scr
+                anchor_window, _, exchange_tz = _get_dual_context(dual_scr)
+                rem_session_frac = float(anchor_window["rem_session_frac"])
+                live_hourly_close = float(anchor_window["last_close"])
+                session_ymd = str(anchor_window["session_ymd"])
+                bar_end_sec = int(anchor_window["bar_end_utc"])
+                has_active_dual = True
+            else:
+                if all(spec["is_dual"] for spec in member_specs):
+                    suffix = f" on or before '{as_of_date}'" if as_of_date else ""
+                    raise ValueError(
+                        f"No historical hourly data available for '{sym}'{suffix}; "
+                        f"cannot run dual-resolution ensemble '{ens_config_id}'."
+                    )
+                logger.warning(
+                    "No historical hourly data available for '%s'; skipping dual-resolution "
+                    "member(s) in ensemble '%s' and renormalizing remaining daily member weights.",
+                    sym,
+                    ens_config_id,
                 )
-                rem_session_frac = float(target_window["rem_session_frac"])
-                live_hourly_close = float(target_window["last_close"])
-                session_ymd = str(target_window["session_ymd"])
-                bar_end_sec = int(target_window["bar_end_utc"])
 
-        target_milestones = sorted(
-            list(set().union(*[spec["milestones"] for spec in member_specs]))
+        eligible_specs = (
+            member_specs
+            if has_active_dual
+            else [spec for spec in member_specs if not spec["is_dual"]]
         )
-        if has_dual and rem_session_frac > 0.0 and 0 not in target_milestones:
+        target_milestones = sorted(
+            list(set().union(*[spec["milestones"] for spec in eligible_specs]))
+        )
+        if has_active_dual and rem_session_frac > 0.0 and 0 not in target_milestones:
             target_milestones = [0] + target_milestones
-
-        quantiles = list(member_specs[0]["quantiles"])
 
         aligned_member_preds: List[np.ndarray] = []
         member_milestones_list: List[List[int]] = []
-        weights_list = [spec["weight"] for spec in member_specs]
+        member_quantiles_list: List[List[float]] = []
+        active_weights: List[float] = []
+        skipped_members: List[str] = []
 
         for spec in member_specs:
             scr, _, _ = self.resolve_screener_and_run_id(
                 spec["m_id"], active_run_id=active_run_id
             )
             scr_ms = _ms_of(scr)
-            if getattr(scr, "is_dual", False) and target_window is not None and context_pool is not None:
+            if getattr(scr, "is_dual", False):
+                if not has_active_dual or eval_1h.empty:
+                    logger.warning(
+                        "Skipping dual ensemble member '%s' for '%s': hourly data/context unavailable.",
+                        spec["run_id"],
+                        sym,
+                    )
+                    skipped_members.append(spec["run_id"])
+                    continue
+                member_target_window, member_context_pool, _ = _get_dual_context(scr)
                 p_ret, _ = self._execute_dual_forward(
                     scr.model,
                     sym,
-                    target_window,
-                    context_pool,
+                    member_target_window,
+                    member_context_pool,
                     int(scr.hp.get("market_context_size", 64)),
                     scr.lookback_daily,
                     scr.lookback_hourly,
@@ -1266,24 +1598,33 @@ class InferenceEngine:
                     mc_dropout=mc_dropout,
                     market_resampling=market_resampling,
                 )
-                if rem_session_frac <= 0.0 and 0 in scr_ms:
+                member_rem_frac = float(member_target_window["rem_session_frac"])
+                if member_rem_frac <= 0.0 and 0 in scr_ms:
                     idx_0 = scr_ms.index(0)
+                    p_ret = p_ret.copy()
                     p_ret[idx_0] = 0.0
                 aligned_member_preds.append(p_ret)
                 member_milestones_list.append(scr_ms)
+                member_quantiles_list.append(spec["quantiles"])
+                active_weights.append(spec["weight"])
             else:
                 is_leg_2d = scr_ms == [1, 2] and scr.hp.get("milestones") is None
-                if has_dual and rem_session_frac > 0.0:
+                if has_active_dual and rem_session_frac > 0.0:
                     dates_ymd = [
-                        to_yyyy_mm_dd(ts).replace("-", "") for ts in df_1d.index
+                        to_yyyy_mm_dd(ts).replace("-", "") for ts in eval_1d.index
                     ]
                     mask_completed = [d < session_ymd for d in dates_ymd]
-                    df_1d_completed = df_1d[mask_completed]
+                    df_1d_completed = eval_1d[mask_completed]
                     if df_1d_completed.empty:
                         df_1d_completed = (
-                            df_1d.iloc[:-1] if len(df_1d) > 1 else df_1d
+                            eval_1d.iloc[:-1] if len(eval_1d) > 1 else eval_1d
                         )
                     prior_close = float(df_1d_completed["Close"].dropna().iloc[-1])
+                    completed_as_of = (
+                        to_yyyy_mm_dd(df_1d_completed.index[-1])
+                        if as_of_date
+                        else None
+                    )
                     p_ret, _, _, _, _ = self._execute_daily_forward(
                         scr,
                         sym,
@@ -1291,7 +1632,7 @@ class InferenceEngine:
                         num_samples=num_samples,
                         mc_dropout=mc_dropout,
                         market_resampling=market_resampling,
-                        as_of_date=as_of_date,
+                        as_of_date=completed_as_of,
                     )
                     if is_leg_2d and p_ret.shape[0] >= 2:
                         p_ret = p_ret.copy()
@@ -1305,11 +1646,13 @@ class InferenceEngine:
                     )
                     aligned_member_preds.append(realigned_ret)
                     member_milestones_list.append(target_milestones)
+                    member_quantiles_list.append(spec["quantiles"])
+                    active_weights.append(spec["weight"])
                 else:
                     p_ret, _, _, _, _ = self._execute_daily_forward(
                         scr,
                         sym,
-                        df_1d,
+                        eval_1d,
                         num_samples=num_samples,
                         mc_dropout=mc_dropout,
                         market_resampling=market_resampling,
@@ -1320,28 +1663,52 @@ class InferenceEngine:
                         p_ret[1] = p_ret[0] + p_ret[1]
                     aligned_member_preds.append(p_ret)
                     member_milestones_list.append(scr_ms)
+                    member_quantiles_list.append(spec["quantiles"])
+                    active_weights.append(spec["weight"])
 
+        if not aligned_member_preds:
+            raise ValueError(
+                f"No historical hourly data available for '{sym}'; "
+                f"no members in ensemble '{ens_config_id}' produced predictions."
+            )
+
+        quantiles = resolve_common_quantile_grid(member_quantiles_list)
         blended_returns, member_stds = blend_aligned_quantiles(
             member_preds=aligned_member_preds,
-            weights=weights_list,
+            weights=active_weights,
             member_milestones=member_milestones_list,
             target_milestones=target_milestones,
+            member_quantiles=member_quantiles_list,
+            target_quantiles=quantiles,
         )
 
         primary_h_idx = (
             target_milestones.index(1) if 1 in target_milestones else 0
         )
-        q50_idx = len(quantiles) // 2
-        m_returns = []
-        for p, ms in zip(aligned_member_preds, member_milestones_list):
-            if ms == target_milestones:
-                m_returns.append(float(p[primary_h_idx, q50_idx]))
+        target_primary_m = target_milestones[primary_h_idx]
+        m_returns: List[float] = []
+        for p, ms, m_q in zip(
+            aligned_member_preds, member_milestones_list, member_quantiles_list
+        ):
+            m_q50_idx = resolve_quantile_index(m_q, 0.50)
+            if abs(float(m_q[m_q50_idx]) - 0.50) <= 1e-6:
+                p_q50 = p[:, m_q50_idx]
             else:
-                m_returns.append(
-                    float(np.interp(target_milestones[primary_h_idx], ms, p[:, q50_idx]))
-                )
+                p_q50 = align_quantiles_to_grid(p, m_q, [0.50])[:, 0]
+            if ms == target_milestones:
+                m_returns.append(float(p_q50[primary_h_idx]))
+            else:
+                m_returns.append(float(np.interp(target_primary_m, ms, p_q50)))
 
-        blended_val = float(blended_returns[primary_h_idx, q50_idx])
+        b_q50_idx = resolve_quantile_index(quantiles, 0.50)
+        if abs(float(quantiles[b_q50_idx]) - 0.50) <= 1e-6:
+            blended_val = float(blended_returns[primary_h_idx, b_q50_idx])
+        else:
+            blended_val = float(
+                align_quantiles_to_grid(blended_returns, quantiles, [0.50])[
+                    primary_h_idx, 0
+                ]
+            )
         b_sign = 1 if blended_val >= 0 else -1
         agreements = [
             1.0 if (1 if r >= 0 else -1) == b_sign else 0.0 for r in m_returns
@@ -1349,14 +1716,14 @@ class InferenceEngine:
         ensemble_sign_agreement = round(float(np.mean(agreements)), 4)
         ensemble_median_std = round(float(np.std(m_returns)), 6)
 
-        if has_dual and rem_session_frac > 0.0:
+        if has_active_dual and rem_session_frac > 0.0:
             dt_utc = datetime.fromtimestamp(bar_end_sec, tz=timezone.utc)
             anchor_date = to_yyyy_mm_dd(dt_utc)
             anchor_ts = to_iso_timestamp(dt_utc)
             anchor_close = live_hourly_close
         else:
-            anchor_close = float(df_1d["Close"].dropna().iloc[-1])
-            anchor_date = to_yyyy_mm_dd(df_1d.index[-1])
+            anchor_close = float(valid_1d["Close"].iloc[-1])
+            anchor_date = to_yyyy_mm_dd(valid_1d.index[-1])
             anchor_ts = None
 
         member_stds_2d = (
@@ -1379,7 +1746,7 @@ class InferenceEngine:
         summary["ensemble_sign_agreement"] = ensemble_sign_agreement
         summary["ensemble_median_std"] = ensemble_median_std
 
-        if has_dual and rem_session_frac > 0.0:
+        if has_active_dual and rem_session_frac > 0.0:
             sess_info = {
                 "exchange_tz": exchange_tz,
                 "bar_end_utc": bar_end_sec,
@@ -1387,6 +1754,10 @@ class InferenceEngine:
             }
             cone["session_info"] = sess_info
             summary["session_info"] = sess_info
+
+        if skipped_members:
+            cone["skipped_members"] = skipped_members
+            summary["skipped_members"] = skipped_members
 
         info = self.market_data.get_ticker_info(sym)
         saved = db.save_prediction(
@@ -1409,12 +1780,12 @@ class InferenceEngine:
             quantiles=quantiles,
             cone=cone,
             summary=summary,
-            resolution="dual_1d_1h" if (has_dual and rem_session_frac > 0.0) else "1d",
+            resolution="dual_1d_1h" if (has_active_dual and rem_session_frac > 0.0) else "1d",
             horizon_unit="d",
             anchor_timestamp=anchor_ts,
             ensemble={"config_id": ens_config_id, "members": ensemble_members},
         )
-        return enrich_prediction_with_realized(saved, df_1d)
+        return enrich_prediction_with_realized(saved, df_1d_full)
 
     def run_stock_prediction(
         self,
@@ -1480,6 +1851,7 @@ class InferenceEngine:
                 used_run_id=used_run_id,
                 db=db,
                 sym=sym,
+                as_of_date=as_of_date,
                 num_samples=num_samples,
                 mc_dropout=mc_dropout,
                 market_resampling=market_resampling,
@@ -1497,20 +1869,14 @@ class InferenceEngine:
         if full_df.empty:
             raise ValueError(f"No historical market data available for '{sym}'.")
 
-        if as_of_date:
-            filter_fn = getattr(self.market_data.loader, "_filter_date_range", None)
-            if callable(filter_fn):
-                eval_df = filter_fn(full_df, start=None, end=as_of_date)
-            else:
-                eval_df = full_df.loc[:as_of_date]
-        else:
-            eval_df = full_df
+        eval_df = _slice_df_as_of(full_df, as_of_date) if as_of_date else full_df
 
         hp = screener.hp
         lookback = screener.lookback
         quantiles = [float(q) for q in screener.quantiles]
-        milestones = [int(m) for m in hp.get("milestones", [1, 2])]
-        is_legacy_2day = milestones == [1, 2] and hp.get("milestones") is None
+        raw_milestones = hp.get("milestones")
+        milestones = [int(m) for m in (raw_milestones or [1, 2])]
+        is_legacy_2day = milestones == [1, 2] and raw_milestones is None
 
         pred_returns, sample_std, anchor_date, anchor_close, anchor_ts = (
             self._execute_daily_forward(

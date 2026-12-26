@@ -43,22 +43,24 @@ def interpolate_win_probability(
 ) -> np.ndarray:
     """Vectorized piecewise-linear CDF estimation of P(Return > 0) in [0.01, 0.99].
 
-    Given sorted quantiles (e.g. [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]) and
+    Given quantile levels (e.g. [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]) and
     predicted return quantiles of shape [..., Q]:
-      - If all quantiles > 0, extrapolates tail smoothly up to 0.99
-      - If all quantiles < 0, extrapolates tail smoothly down to 0.01
-      - Exact 0.50 when q50 == 0.0
+      - Sorts quantile levels and return quantiles to enforce monotonicity
+      - Non-finite rows return 0.50
+      - Exact-zero midpoint rule: if |r_j| <= 1e-12, F(0) = 0.5 * (q_lo + q_hi)
+      - If all quantiles > 0, extrapolates left tail smoothly up to 0.99
+      - If all quantiles < 0, extrapolates right tail smoothly down to 0.01
       - Piecewise-linear interpolation for 0 in between quantile bounds
 
     Parameters:
-        quantiles: Sorted list of probability levels in (0, 1).
+        quantiles: List of probability levels in (0, 1).
         ret_quantiles: Array of shape [..., Q] containing return predictions.
 
     Returns:
         Array of shape [...] containing estimated P(Return > 0) in [0.01, 0.99].
     """
     q_arr = np.asarray(quantiles, dtype=np.float64)
-    if len(q_arr) < 2:
+    if q_arr.ndim != 1 or len(q_arr) < 2:
         raise ValueError("At least 2 quantiles are required to estimate CDF.")
 
     r_orig = np.asarray(ret_quantiles, dtype=np.float64)
@@ -69,91 +71,61 @@ def interpolate_win_probability(
             f"Last dimension of ret_quantiles ({Q}) must match len(quantiles) ({len(q_arr)})"
         )
 
-    # Flatten leading dimensions to 2D [N, Q]
-    r = r_orig.reshape(-1, Q)
+    # Ensure ascending quantile order and non-crossing returns
+    if np.any(np.diff(q_arr) < 0):
+        q_order = np.argsort(q_arr)
+        q_arr = q_arr[q_order]
+        r_orig = r_orig[..., q_order]
+
+    r = np.sort(r_orig.reshape(-1, Q), axis=-1)
     N = r.shape[0]
+    f_zero = np.full(N, 0.50, dtype=np.float64)
 
-    # Find index of median (0.50) quantile
-    if 0.50 in quantiles:
-        med_idx = quantiles.index(0.50)
-    else:
-        med_idx = Q // 2
+    finite_mask = np.all(np.isfinite(r), axis=-1)
+    if not np.any(finite_mask):
+        return (1.0 - f_zero).reshape(orig_shape)
 
-    # Output F(0) = P(Return <= 0)
-    f_zero = np.zeros(N, dtype=np.float64)
+    tol = 1e-12
+    zero_mask = np.abs(r) <= tol
+    has_zero = finite_mask & np.any(zero_mask, axis=-1)
+    if np.any(has_zero):
+        zm = zero_mask[has_zero]
+        first_idx = np.argmax(zm, axis=-1)
+        last_idx = Q - 1 - np.argmax(zm[:, ::-1], axis=-1)
+        f_zero[has_zero] = 0.5 * (q_arr[first_idx] + q_arr[last_idx])
 
-    # Number of quantiles <= 0 for each row
-    count_le_zero = np.sum(r <= 0.0, axis=-1)
+    rem = finite_mask & ~has_zero
+    if np.any(rem):
+        r_rem = r[rem]
+        rem_idx = np.where(rem)[0]
+        count_lt = np.sum(r_rem < 0.0, axis=-1)
 
-    # Case 1: All quantiles > 0 (count_le_zero == 0) -> Return is almost certainly > 0
-    # F(0) is below q_arr[0]. Extrapolate left tail smoothly.
-    mask_all_pos = count_le_zero == 0
-    if np.any(mask_all_pos):
-        r_pos = r[mask_all_pos]
-        r0 = r_pos[:, 0]
-        r1 = r_pos[:, 1]
-        denom = np.maximum(r1 - r0, 1e-6)
-        slope = (q_arr[1] - q_arr[0]) / denom
-        # Linear extrapolation towards 0
-        extrap = q_arr[0] - slope * r0
-        f_zero[mask_all_pos] = np.clip(extrap, 0.01, q_arr[0])
+        # Left tail: all > 0
+        m_pos = count_lt == 0
+        if np.any(m_pos):
+            rp = r_rem[m_pos]
+            slope = (q_arr[1] - q_arr[0]) / np.maximum(rp[:, 1] - rp[:, 0], 1e-6)
+            f_zero[rem_idx[m_pos]] = np.clip(q_arr[0] - slope * rp[:, 0], 0.01, q_arr[0])
 
-    # Case 2: All quantiles < 0 (count_le_zero == Q) -> Return is almost certainly < 0
-    # F(0) is above q_arr[-1]. Extrapolate right tail smoothly.
-    mask_all_neg = count_le_zero == Q
-    if np.any(mask_all_neg):
-        r_neg = r[mask_all_neg]
-        r_last = r_neg[:, -1]
-        r_prev = r_neg[:, -2]
-        denom = np.maximum(r_last - r_prev, 1e-6)
-        slope = (q_arr[-1] - q_arr[-2]) / denom
-        extrap = q_arr[-1] + slope * (0.0 - r_last)
-        # Handle exact match where r_last == 0.0
-        exact_zero_last = np.isclose(r_last, 0.0, atol=1e-12)
-        extrap[exact_zero_last] = q_arr[-1]
-        f_zero[mask_all_neg] = np.clip(extrap, q_arr[-1], 0.99)
+        # Right tail: all < 0
+        m_neg = count_lt == Q
+        if np.any(m_neg):
+            rn = r_rem[m_neg]
+            slope = (q_arr[-1] - q_arr[-2]) / np.maximum(rn[:, -1] - rn[:, -2], 1e-6)
+            f_zero[rem_idx[m_neg]] = np.clip(q_arr[-1] + slope * (0.0 - rn[:, -1]), q_arr[-1], 0.99)
 
-    # Case 3: 0 lies within [r[0], r[-1]] (0 < count_le_zero < Q)
-    mask_mid = (count_le_zero > 0) & (count_le_zero < Q)
-    if np.any(mask_mid):
-        mid_indices = np.where(mask_mid)[0]
-        r_mid = r[mask_mid]
-        c_mid = count_le_zero[mask_mid]
+        # Interior: r[k] < 0 < r[k+1]
+        m_mid = (count_lt > 0) & (count_lt < Q)
+        if np.any(m_mid):
+            rm = r_rem[m_mid]
+            k = count_lt[m_mid] - 1
+            rows = np.arange(len(k))
+            rk = rm[rows, k]
+            rk1 = rm[rows, k + 1]
+            t = np.clip((0.0 - rk) / np.maximum(rk1 - rk, 1e-12), 0.0, 1.0)
+            f_zero[rem_idx[m_mid]] = q_arr[k] + t * (q_arr[k + 1] - q_arr[k])
 
-        idx_k = c_mid - 1
-        idx_k1 = c_mid
-        row_idx = np.arange(len(mid_indices))
-
-        rk = r_mid[row_idx, idx_k]
-        rk1 = r_mid[row_idx, idx_k1]
-        qk = q_arr[idx_k]
-        qk1 = q_arr[idx_k1]
-
-        denom = rk1 - rk
-        flat_mask = np.isclose(denom, 0.0, atol=1e-12)
-
-        t = np.zeros_like(rk)
-        safe_denom = np.where(flat_mask, 1.0, denom)
-        t = np.where(flat_mask, 0.5, (0.0 - rk) / safe_denom)
-        t = np.clip(t, 0.0, 1.0)
-
-        interp_f = qk + t * (qk1 - qk)
-
-        # Exact check for median == 0
-        med_val = r_mid[:, med_idx]
-        is_exact_med = np.isclose(med_val, 0.0, atol=1e-12)
-        interp_f[is_exact_med] = q_arr[med_idx]
-
-        f_zero[mask_mid] = interp_f
-
-    # Overall exact check when median is zero
-    med_all = r[:, med_idx]
-    is_exact_med_all = np.isclose(med_all, 0.0, atol=1e-12)
-    f_zero[is_exact_med_all] = 0.50
-
-    p_win = 1.0 - f_zero
-    p_win = np.clip(p_win, 0.01, 0.99)
-
+    p_win = np.clip(1.0 - f_zero, 0.01, 0.99)
     return p_win.reshape(orig_shape)
 
 
@@ -250,10 +222,37 @@ def realign_daily_batch_to_intraday(
     """
     p_c = np.asarray(prior_closes, dtype=np.float64)
     l_c = np.asarray(live_closes, dtype=np.float64)
-    delta_intraday = np.log(l_c / p_c).reshape(-1, 1, 1)  # [N, 1, 1]
-
     d_preds = np.asarray(daily_preds_batch, dtype=np.float64)
+    if d_preds.ndim != 3:
+        raise ValueError(f"daily_preds_batch must be 3D [N, H, Q], got {d_preds.shape}")
     N, H_d, Q = d_preds.shape
+    if len(daily_milestones) != H_d or H_d == 0:
+        raise ValueError(
+            f"daily_milestones length ({len(daily_milestones)}) must match H_d ({H_d}) and be non-empty"
+        )
+    if any(b <= a for a, b in zip(daily_milestones, daily_milestones[1:])) or daily_milestones[0] <= 0:
+        raise ValueError(f"daily_milestones must be strictly positive and increasing, got {daily_milestones}")
+    if any(m < 0 for m in target_eod_milestones):
+        raise ValueError(f"target_eod_milestones must be non-negative, got {target_eod_milestones}")
+    if p_c.shape != (N,) or l_c.shape != (N,):
+        raise ValueError(f"prior_closes {p_c.shape} and live_closes {l_c.shape} must have shape ({N},)")
+    if N > 0 and not (
+        np.all(np.isfinite(p_c))
+        and np.all(p_c > 0.0)
+        and np.all(np.isfinite(l_c))
+        and np.all(l_c > 0.0)
+    ):
+        raise ValueError("prior_closes and live_closes must be finite and strictly positive.")
+
+    out_dtype = (
+        daily_preds_batch.dtype
+        if hasattr(daily_preds_batch, "dtype") and daily_preds_batch.dtype != object
+        else np.float32
+    )
+    if N == 0 or len(target_eod_milestones) == 0:
+        return np.zeros((N, len(target_eod_milestones), Q), dtype=out_dtype)
+
+    delta_intraday = np.log(l_c / p_c).reshape(-1, 1, 1)  # [N, 1, 1]
 
     steps_x = np.array([0.0] + [float(m) for m in daily_milestones], dtype=np.float64)
     target_steps = np.array([float(m + 1) for m in target_eod_milestones], dtype=np.float64)
@@ -267,7 +266,7 @@ def realign_daily_batch_to_intraday(
         if s <= steps_x[-1]:
             # Locate bracket
             idx = int(np.searchsorted(steps_x, s, side="right") - 1)
-            idx = min(idx, len(steps_x) - 2)
+            idx = max(0, min(idx, len(steps_x) - 2))
             x0 = steps_x[idx]
             x1 = steps_x[idx + 1]
             frac = (s - x0) / max(1e-8, x1 - x0)
@@ -283,12 +282,112 @@ def realign_daily_batch_to_intraday(
     stacked = np.stack(out_layers, axis=1)  # [N, len(target_eod_milestones), Q]
     rebased = stacked - delta_intraday
     rebased = np.sort(rebased, axis=-1)
-    return rebased.astype(daily_preds_batch.dtype if daily_preds_batch.dtype != object else np.float32)
+    return rebased.astype(out_dtype)
 
 
 # =====================================================================
 # 3. Superset Multi-Horizon Quantile Blending
 # =====================================================================
+
+
+def resolve_quantile_index(quantiles: List[float], target_q: float = 0.50) -> int:
+    """Returns index in `quantiles` closest to `target_q` (exact within 1e-6 preferred)."""
+    if not quantiles:
+        raise ValueError("quantiles cannot be empty.")
+    q_arr = np.asarray(quantiles, dtype=np.float64)
+    diffs = np.abs(q_arr - float(target_q))
+    return int(np.argmin(diffs))
+
+
+def resolve_common_quantile_grid(
+    member_quantiles: List[List[float]],
+    target_quantiles: Optional[List[float]] = None,
+) -> List[float]:
+    """Resolves a canonical, order-invariant sorted target quantile grid.
+
+    Uses explicit `target_quantiles` if provided; otherwise returns the sorted
+    deduplicated union of all member quantile grids (rounded to 6 decimals to
+    avoid float representation duplicates).
+    """
+    if target_quantiles is not None and len(target_quantiles) > 0:
+        seen: Dict[float, float] = {}
+        for q in target_quantiles:
+            qf = float(q)
+            seen.setdefault(round(qf, 6), qf)
+        return [seen[k] for k in sorted(seen.keys())]
+
+    if not member_quantiles:
+        raise ValueError("member_quantiles cannot be empty.")
+    seen = {}
+    for qs in member_quantiles:
+        for q in qs:
+            qf = float(q)
+            seen.setdefault(round(qf, 6), qf)
+    if not seen:
+        raise ValueError("member_quantiles contains no quantile levels.")
+    return [seen[k] for k in sorted(seen.keys())]
+
+
+def align_quantiles_to_grid(
+    pred: np.ndarray,
+    src_quantiles: List[float],
+    target_quantiles: List[float],
+) -> np.ndarray:
+    """Interpolates predictions [..., Q_src] from `src_quantiles` onto `target_quantiles`.
+
+    - Zero-copy fast path when `src_quantiles` already matches `target_quantiles` (atol=1e-6).
+    - Exact match at overlapping quantile levels (zero numerical drift).
+    - Vectorized piecewise-linear interior interpolation + linear outer-segment tail
+      extrapolation (consistent with `interpolate_win_probability`), preserving
+      quantile monotonicity via `np.sort(..., axis=-1)`.
+    """
+    arr = np.asarray(pred)
+    src_q = np.asarray(src_quantiles, dtype=np.float64)
+    tgt_q = np.asarray(target_quantiles, dtype=np.float64)
+    if arr.shape[-1] != len(src_q):
+        raise ValueError(
+            f"Last axis of pred ({arr.shape[-1]}) does not match len(src_quantiles) ({len(src_q)})."
+        )
+    if len(src_q) == 0 or len(tgt_q) == 0:
+        raise ValueError("src_quantiles and target_quantiles must be non-empty.")
+
+    if len(src_q) == len(tgt_q) and np.allclose(src_q, tgt_q, atol=1e-6):
+        return arr
+
+    out_dtype = arr.dtype if arr.dtype != object else np.float32
+    order = np.argsort(src_q)
+    src_sorted = src_q[order]
+    src_vals = np.sort(arr[..., order].astype(np.float64), axis=-1)
+
+    if len(src_sorted) == 1:
+        out = np.repeat(src_vals, len(tgt_q), axis=-1)
+        return out.astype(out_dtype)
+
+    lead_shape = src_vals.shape[:-1]
+    flat = src_vals.reshape(-1, len(src_sorted))
+    out_flat = np.empty((flat.shape[0], len(tgt_q)), dtype=np.float64)
+
+    for j, tq in enumerate(tgt_q):
+        exact = np.where(np.isclose(src_sorted, tq, atol=1e-6))[0]
+        if len(exact) > 0:
+            out_flat[:, j] = flat[:, int(exact[0])]
+        elif tq < src_sorted[0]:
+            denom = max(1e-6, src_sorted[1] - src_sorted[0])
+            slope = (flat[:, 1] - flat[:, 0]) / denom
+            out_flat[:, j] = flat[:, 0] + slope * (tq - src_sorted[0])
+        elif tq > src_sorted[-1]:
+            denom = max(1e-6, src_sorted[-1] - src_sorted[-2])
+            slope = (flat[:, -1] - flat[:, -2]) / denom
+            out_flat[:, j] = flat[:, -1] + slope * (tq - src_sorted[-1])
+        else:
+            idx = int(np.searchsorted(src_sorted, tq, side="right") - 1)
+            idx = max(0, min(idx, len(src_sorted) - 2))
+            denom = max(1e-6, src_sorted[idx + 1] - src_sorted[idx])
+            frac = (tq - src_sorted[idx]) / denom
+            out_flat[:, j] = (1.0 - frac) * flat[:, idx] + frac * flat[:, idx + 1]
+
+    out_flat = np.sort(out_flat, axis=-1)
+    return out_flat.reshape(*lead_shape, len(tgt_q)).astype(out_dtype)
 
 
 def _interp_member_to_milestone(
@@ -328,18 +427,23 @@ def blend_aligned_quantiles(
     weights: List[float],
     member_milestones: Optional[List[List[int]]] = None,
     target_milestones: Optional[List[int]] = None,
+    member_quantiles: Optional[List[List[float]]] = None,
+    target_quantiles: Optional[List[float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Blends quantile predictions across ensemble members and returns (blended, median_std).
 
     Supports BOTH 2D single-stock [H_i, Q] and 3D batch [N, H_i, Q] arrays!
     Handles identical horizons as well as differing milestone horizons (e.g.
-    [0, 1, 2, 3, 5] + [1, 2, 3, 5] + [1, 2, 5, 20]).
+    [0, 1, 2, 3, 5] + [1, 2, 3, 5] + [1, 2, 5, 20]) and heterogeneous quantile
+    grids when `member_quantiles` is provided.
 
     Parameters:
-        member_preds: List of arrays [H_i, Q] or [N, H_i, Q].
+        member_preds: List of arrays [H_i, Q_i] or [N, H_i, Q_i].
         weights: Blend weights (non-negative, will be normalized).
         member_milestones: Optional list of milestone lists per member.
         target_milestones: Optional explicit target milestones output.
+        member_quantiles: Optional list of quantile grids per member.
+        target_quantiles: Optional explicit target quantile grid output.
 
     Returns:
         Tuple of (blended, median_std):
@@ -360,8 +464,28 @@ def blend_aligned_quantiles(
     else:
         w_arr = w_arr / w_sum
 
-    Q = member_preds[0].shape[-1]
-    med_idx = Q // 2
+    if member_quantiles is not None:
+        if len(member_quantiles) != M:
+            raise ValueError(f"Expected {M} member_quantiles lists, got {len(member_quantiles)}")
+        out_q = resolve_common_quantile_grid(member_quantiles, target_quantiles=target_quantiles)
+        member_preds = [
+            align_quantiles_to_grid(p, mq, out_q)
+            for p, mq in zip(member_preds, member_quantiles)
+        ]
+        Q = len(out_q)
+        med_idx = resolve_quantile_index(out_q, 0.50)
+    else:
+        q_sizes = [p.shape[-1] for p in member_preds]
+        if len(set(q_sizes)) > 1:
+            raise ValueError(
+                f"Heterogeneous member quantile dimensions {q_sizes} require `member_quantiles` to align."
+            )
+        Q = q_sizes[0]
+        med_idx = (
+            resolve_quantile_index(target_quantiles, 0.50)
+            if target_quantiles is not None and len(target_quantiles) == Q
+            else Q // 2
+        )
 
     # Fast path check: member_milestones all equal or omitted
     same_milestones = True
@@ -434,11 +558,18 @@ def blend_aligned_quantiles(
             elif ms[0] <= m <= ms[-1]:
                 active_indices.append(i)
 
-        if active_indices:
-            # Milestone covered by at least one member within its interval
+        has_dropped_member = m > 0 and any(ms[-1] < m for ms in member_milestones)
+        prior_blended = [p_m for p_m in out_ms_sorted if p_m < m and p_m in blended_ms]
+        use_tail_anchor = (not active_indices) or (has_dropped_member and bool(prior_blended))
+
+        if not use_tail_anchor:
+            # Milestone covered by all active (non-expired) members within their interval
             w_sub = w_arr[active_indices]
             s_w = float(np.sum(w_sub))
-            w_sub = w_sub / (s_w if s_w > 1e-12 else 1.0)
+            if s_w > 1e-12:
+                w_sub = w_sub / s_w
+            else:
+                w_sub = np.ones(len(active_indices), dtype=np.float64) / float(len(active_indices))
 
             layer_preds = [
                 _interp_member_to_milestone(member_preds[i], member_milestones[i], m)
@@ -463,9 +594,11 @@ def blend_aligned_quantiles(
         else:
             # Tail milestone m above shorter members' max(ms_i) (e.g. 20d when blending m12520 with m1235)
             # Find covering members that reach m
-            covering_indices = [
-                i for i, ms in enumerate(member_milestones) if m in ms or ms[-1] >= m
-            ]
+            covering_indices = (
+                list(active_indices)
+                if active_indices
+                else [i for i, ms in enumerate(member_milestones) if m in ms or ms[-1] >= m]
+            )
             if not covering_indices:
                 # Fallback to members with highest max milestone
                 max_reach = max(ms[-1] for ms in member_milestones)
@@ -474,7 +607,6 @@ def blend_aligned_quantiles(
                 ]
 
             # Anchor milestone: largest milestone < m already blended
-            prior_blended = [p_m for p_m in out_ms_sorted if p_m < m and p_m in blended_ms]
             if prior_blended:
                 m_anchor = max(prior_blended)
                 r_anchor_blended = blended_ms[m_anchor]
@@ -484,7 +616,10 @@ def blend_aligned_quantiles(
 
             w_cov = w_arr[covering_indices]
             s_w = float(np.sum(w_cov))
-            w_cov = w_cov / (s_w if s_w > 1e-12 else 1.0)
+            if s_w > 1e-12:
+                w_cov = w_cov / s_w
+            else:
+                w_cov = np.ones(len(covering_indices), dtype=np.float64) / float(len(covering_indices))
 
             anchored_preds: List[np.ndarray] = []
             for i in covering_indices:
@@ -493,7 +628,8 @@ def blend_aligned_quantiles(
                 if m in ms_i:
                     r_m = member_preds[i][..., ms_i.index(m), :]
                 else:
-                    r_m = _interp_member_to_milestone(member_preds[i], ms_i, min(m, ms_i[-1]))
+                    clamped_m = max(ms_i[0], min(m, ms_i[-1]))
+                    r_m = _interp_member_to_milestone(member_preds[i], ms_i, clamped_m)
 
                 if m_anchor is not None:
                     # Member's prediction at m_anchor
@@ -583,12 +719,19 @@ def build_spy_forward_returns(
     spy_dates: List[str],
     spy_closes: np.ndarray,
     milestones: List[int],
+    spy_anchor_closes: Optional[Dict[str, float]] = None,
 ) -> Dict[int, Dict[str, float]]:
     """Precomputes realized m-step forward simple returns of SPY indexed by YYYY-MM-DD date.
 
-    Aligning SPY returns to the exact m-day holding period of each staggered tranche
-    ensures unbiased Beta (Beta == 1.0 and Alpha == 0.0 if a strategy holds SPY) across
-    every horizon (1d, 2d, 3d, 5d, 20d).
+    - When ``spy_anchor_closes`` is None (standard EOD ``1d`` mode), returns
+      ``(C_{t+m} / C_t) - 1`` for ``m >= 1``. For ``m <= 0`` without intraday anchors,
+      returns an empty map so callers fall back to same-day ``UNIVERSE_EW`` rather than
+      misaligning ``0d`` against ``t+1`` SPY.
+    - When ``spy_anchor_closes`` is provided (``dual_1d_1h`` Hour-1 anchor map
+      ``{YYYY-MM-DD: P_{t,1h}}``), returns ``(C_{t+m} / P_{t,1h}) - 1`` for every
+      ``m >= 0`` (including ``m = 0`` intraday ``C_t / P_{t,1h} - 1``). For ``m >= 1``
+      on dates missing an hourly bar, gracefully falls back to ``C_t``; for ``m = 0``
+      missing an hourly bar, the date is omitted.
     """
     closes = np.asarray(spy_closes, dtype=np.float64)
     clean_dates = [str(d)[:10] for d in spy_dates]
@@ -596,10 +739,29 @@ def build_spy_forward_returns(
     out: Dict[int, Dict[str, float]] = {}
 
     for m in milestones:
-        step = max(1, int(m))
+        m_int = int(m)
         m_map: Dict[str, float] = {}
+        if m_int <= 0:
+            if spy_anchor_closes:
+                for i, d_str in enumerate(clean_dates):
+                    p0 = spy_anchor_closes.get(d_str)
+                    if p0 is None or not math.isfinite(p0) or p0 <= 0.0:
+                        continue
+                    c_eod = closes[i]
+                    if math.isfinite(c_eod) and c_eod > 0.0:
+                        m_map[d_str] = float((c_eod / p0) - 1.0)
+            out[m_int] = m_map
+            continue
+
+        step = m_int
         for i, d_str in enumerate(clean_dates):
-            p0 = closes[i]
+            p0: Optional[float] = None
+            if spy_anchor_closes is not None:
+                cand = spy_anchor_closes.get(d_str)
+                if cand is not None and math.isfinite(cand) and cand > 0.0:
+                    p0 = float(cand)
+            if p0 is None:
+                p0 = float(closes[i])
             if not math.isfinite(p0) or p0 <= 0.0:
                 continue
             target_idx = i + step
@@ -607,8 +769,83 @@ def build_spy_forward_returns(
                 m_map[d_str] = float((closes[target_idx] / p0) - 1.0)
             elif i + 1 < n_bars and math.isfinite(closes[-1]) and closes[-1] > 0.0:
                 m_map[d_str] = float((closes[-1] / p0) - 1.0)
-        out[int(m)] = m_map
+        out[m_int] = m_map
     return out
+
+
+_RANKING_MODE_ALIASES: Dict[str, str] = {
+    "q50": "q50",
+    "median": "q50",
+    "cone_sharpe": "cone_sharpe",
+    "sharpe": "cone_sharpe",
+    "win_prob": "win_prob",
+    "prob_positive": "win_prob",
+    "convexity": "convexity",
+    "conviction": "conviction",
+    "consensus": "conviction",
+}
+
+CONVICTION_W_HIT: float = 35.0
+CONVICTION_W_WIN: float = 25.0
+CONVICTION_W_SHARPE: float = 20.0
+CONVICTION_W_STAB: float = 10.0
+CONVICTION_W_ENS: float = 10.0
+
+
+def normalize_ranking_mode(ranking_mode: Optional[str] = "q50") -> str:
+    """Maps supported ranking_mode aliases to canonical optimizer mode names."""
+    raw = str(ranking_mode or "q50").strip().lower()
+    return _RANKING_MODE_ALIASES.get(raw, "q50")
+
+
+def compute_conviction_score(
+    p_win: Any,
+    cone_sharpe: Any,
+    sign_consistency: Any = None,
+    hit_rate: Any = None,
+    ensemble_sign_agreement: Any = None,
+) -> Union[float, np.ndarray]:
+    """Unified 0..100 composite conviction score (scalar or numpy array).
+
+    When hit_rate is None (e.g., index/macro pools), renormalizes the
+    remaining 65-point budget to 0..100.
+    """
+    all_scalar = (
+        np.ndim(p_win) == 0
+        and np.ndim(cone_sharpe) == 0
+        and (sign_consistency is None or np.ndim(sign_consistency) == 0)
+        and (hit_rate is None or np.ndim(hit_rate) == 0)
+        and (ensemble_sign_agreement is None or np.ndim(ensemble_sign_agreement) == 0)
+    )
+    pw = np.asarray(p_win, dtype=np.float64)
+    cs = np.asarray(cone_sharpe, dtype=np.float64)
+    win_comp = CONVICTION_W_WIN * (np.abs(pw - 0.5) * 2.0)
+    sharpe_comp = np.minimum(CONVICTION_W_SHARPE, np.maximum(0.0, np.abs(cs) * 10.0))
+    sc = (
+        1.0
+        if sign_consistency is None
+        else np.clip(np.asarray(sign_consistency, dtype=np.float64), 0.0, 1.0)
+    )
+    stab_comp = CONVICTION_W_STAB * sc
+    ens = (
+        1.0
+        if ensemble_sign_agreement is None
+        else np.clip(np.asarray(ensemble_sign_agreement, dtype=np.float64), 0.0, 1.0)
+    )
+    ens_comp = CONVICTION_W_ENS * ens
+
+    if hit_rate is not None:
+        hr = np.clip(np.asarray(hit_rate, dtype=np.float64), 0.0, 1.0)
+        total = CONVICTION_W_HIT * hr + win_comp + sharpe_comp + stab_comp + ens_comp
+    else:
+        total = (win_comp + sharpe_comp + stab_comp + ens_comp) * (
+            100.0 / (100.0 - CONVICTION_W_HIT)
+        )
+
+    clipped = np.clip(total, 0.0, 100.0)
+    if all_scalar:
+        return float(clipped)
+    return clipped
 
 
 def compute_backtest_ranking_scores(
@@ -617,6 +854,7 @@ def compute_backtest_ranking_scores(
     ranking_mode: str = "q50",
     hit_rates: Optional[np.ndarray] = None,
     sign_consistency: Optional[np.ndarray] = None,
+    ensemble_sign_agreement: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Computes candidate ranking scores [N, H] and positive entry gate [N, H] for Top-K selection.
 
@@ -640,7 +878,7 @@ def compute_backtest_ranking_scores(
     spread_80 = np.maximum(1e-4, r90 - r10)
     pos_gate = r50 > 0.0
 
-    mode = (ranking_mode or "q50").strip().lower()
+    mode = normalize_ranking_mode(ranking_mode)
     cone_sharpe = r50 / spread_80
 
     def _apply_multipass_consensus(scores: np.ndarray) -> np.ndarray:
@@ -674,13 +912,14 @@ def compute_backtest_ranking_scores(
     if mode == "conviction":
         hr = np.asarray(hit_rates, dtype=np.float64) if hit_rates is not None else np.ones_like(r50)
         sc = np.asarray(sign_consistency, dtype=np.float64) if sign_consistency is not None else np.ones_like(r50)
-        conviction = (
-            35.0 * np.clip(hr, 0.0, 1.0)
-            + 25.0 * (np.abs(p_win - 0.50) * 2.0)
-            + np.minimum(20.0, np.maximum(0.0, np.abs(cone_sharpe) * 10.0))
-            + 20.0 * np.clip(sc, 0.0, 1.0)
+        conviction = compute_conviction_score(
+            p_win=p_win,
+            cone_sharpe=cone_sharpe,
+            sign_consistency=sc,
+            hit_rate=hr,
+            ensemble_sign_agreement=ensemble_sign_agreement,
         )
-        return np.clip(conviction, 0.0, 100.0), pos_gate
+        return np.asarray(conviction, dtype=np.float64), pos_gate
 
     return _apply_multipass_consensus(r50), pos_gate
 
@@ -691,6 +930,7 @@ def compute_short_ranking_scores(
     ranking_mode: str = "q50",
     short_hit_rates: Optional[np.ndarray] = None,
     sign_consistency: Optional[np.ndarray] = None,
+    ensemble_sign_agreement: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Computes bearish candidate ranking scores [N, H] (higher = stronger short) and negative gate [N, H]."""
     yp = np.asarray(y_pred, dtype=np.float64)
@@ -706,7 +946,7 @@ def compute_short_ranking_scores(
     spread_80 = np.maximum(1e-4, r90 - r10)
     neg_gate = r50 < 0.0
 
-    mode = (ranking_mode or "q50").strip().lower()
+    mode = normalize_ranking_mode(ranking_mode)
     neg_r50 = -r50
     neg_cone_sharpe = neg_r50 / spread_80
 
@@ -742,13 +982,14 @@ def compute_short_ranking_scores(
     if mode == "conviction":
         hr = np.asarray(short_hit_rates, dtype=np.float64) if short_hit_rates is not None else np.ones_like(r50)
         sc = np.asarray(sign_consistency, dtype=np.float64) if sign_consistency is not None else np.ones_like(r50)
-        conviction = (
-            35.0 * np.clip(hr, 0.0, 1.0)
-            + 25.0 * (np.abs(p_short - 0.50) * 2.0)
-            + np.minimum(20.0, np.maximum(0.0, np.abs(neg_cone_sharpe) * 10.0))
-            + 20.0 * np.clip(sc, 0.0, 1.0)
+        conviction = compute_conviction_score(
+            p_win=p_short,
+            cone_sharpe=neg_cone_sharpe,
+            sign_consistency=sc,
+            hit_rate=hr,
+            ensemble_sign_agreement=ensemble_sign_agreement,
         )
-        return np.clip(conviction, 0.0, 100.0), neg_gate
+        return np.asarray(conviction, dtype=np.float64), neg_gate
 
     return _apply_short_consensus(neg_r50), neg_gate
 
@@ -774,9 +1015,11 @@ def compute_portfolio_curve_and_risk(
 
     Generates cumulative equity & underwater drawdown curves starting at 1.0 against
     SPY (primary factor benchmark) and the Equal-Weight Universe (secondary benchmark),
-    and computes CAPM Alpha (period + annualized + t-stat), Beta (total + active-day),
-    Sharpe (with configurable T-bill risk_free_rate), Information Ratio, Sortino, Calmar,
-    and Up/Down Capture ratios.
+    and computes CAPM Alpha (period + annualized + overlap-adjusted t-stat), Beta
+    (total + active-day), overlap-adjusted Sharpe (with configurable T-bill
+    risk_free_rate), Information Ratio, Sortino, Calmar, and Up/Down Capture ratios.
+    Annualization uses sqrt(252 / max(1, m)) to compensate for the 1/sqrt(max(1, m))
+    daily NAV volatility shrinkage of staggered overlapping m-day tranches.
     """
     yp = np.asarray(y_pred, dtype=np.float64)
     yt = np.asarray(y_true, dtype=np.float64)
@@ -834,7 +1077,10 @@ def compute_portfolio_curve_and_risk(
     for h in range(num_horizons):
         m = int(milestones[h])
         hold_steps = max(1, m)
-        borrow_step = eff_borrow * (float(hold_steps) / 252.0) if eff_short_k > 0 else 0.0
+        # Intraday 0d shorts close at EOD (0 overnight settlement nights -> 0 borrow fee);
+        # keep hold_steps = max(1, m) for daily tranche stepping and C1 overlap scaling.
+        borrow_days = max(0, m)
+        borrow_step = eff_borrow * (float(borrow_days) / 252.0) if (eff_short_k > 0 and borrow_days > 0) else 0.0
         spy_map_h = (spy_forward_returns or {}).get(m) or {}
         spy_hits = 0
 
@@ -852,12 +1098,21 @@ def compute_portfolio_curve_and_risk(
             sc_t = rank_scores[idx_arr, h]
             pg_t = pos_gate_all[idx_arr, h]
             y_t = yt[idx_arr, h]
-            valid_mask = ~(np.isnan(sc_t) | np.isnan(y_t))
+            ssc_t = (
+                short_scores[idx_arr, h]
+                if (eff_short_k > 0 and short_scores is not None and neg_gate_all is not None)
+                else None
+            )
+            y_valid = np.isfinite(y_t)
+            score_valid = np.isfinite(sc_t)
+            if ssc_t is not None:
+                score_valid = score_valid | np.isfinite(ssc_t)
+            valid_mask = y_valid & score_valid
             if not np.any(valid_mask):
                 continue
 
             sc_v = sc_t[valid_mask]
-            pg_v = pg_t[valid_mask]
+            pg_v = pg_t[valid_mask] & np.isfinite(sc_v)
             y_v = np.clip(y_t[valid_mask], -10.0, 10.0)
 
             univ_r = float(np.mean(np.expm1(y_v)))
@@ -879,9 +1134,9 @@ def compute_portfolio_curve_and_risk(
                 daily_long_active[t] = True
 
             r_short = 0.0
-            if eff_short_k > 0 and short_scores is not None and neg_gate_all is not None:
-                ssc_v = short_scores[idx_arr, h][valid_mask]
-                ng_v = neg_gate_all[idx_arr, h][valid_mask]
+            if eff_short_k > 0 and ssc_t is not None and neg_gate_all is not None:
+                ssc_v = ssc_t[valid_mask]
+                ng_v = neg_gate_all[idx_arr, h][valid_mask] & np.isfinite(ssc_v)
                 if np.any(ng_v):
                     ssc_neg = ssc_v[ng_v]
                     y_neg = y_v[ng_v]
@@ -967,12 +1222,16 @@ def compute_portfolio_curve_and_risk(
         std_rp_ex = float(np.std(rp_ex, ddof=ddof)) if num_dates > 0 else 0.0
         std_rm_ex = float(np.std(rm_ex, ddof=ddof)) if num_dates > 0 else 0.0
 
-        sharpe = float(math.sqrt(252.0) * mean_rp_ex / std_rp_ex) if std_rp_ex > 1e-8 else 0.0
-        benchmark_sharpe = float(math.sqrt(252.0) * mean_rm_ex / std_rm_ex) if std_rm_ex > 1e-8 else 0.0
+        # Overlap-adjusted annualization: each day 1/hold_steps tranche steps by an m-day
+        # return, shrinking daily NAV std by 1/sqrt(hold_steps) while preserving daily mean.
+        ann_factor = math.sqrt(252.0 / float(hold_steps))
+
+        sharpe = float(ann_factor * mean_rp_ex / std_rp_ex) if std_rp_ex > 1e-8 else 0.0
+        benchmark_sharpe = float(ann_factor * mean_rm_ex / std_rm_ex) if std_rm_ex > 1e-8 else 0.0
 
         downside_ret = np.minimum(0.0, rp_ex)
         downside_std = float(np.sqrt(np.mean(downside_ret ** 2))) if num_dates > 0 else 0.0
-        sortino = float(math.sqrt(252.0) * mean_rp_ex / downside_std) if downside_std > 1e-8 else 0.0
+        sortino = float(ann_factor * mean_rp_ex / downside_std) if downside_std > 1e-8 else 0.0
 
         # CAPM OLS Factor Regression: R_p - r_f = alpha_d + beta * (R_m - r_f) + eps
         beta = 0.0
@@ -997,7 +1256,10 @@ def compute_portfolio_curve_and_risk(
                 s2 = float(np.sum(resid ** 2) / dof)
                 ssx = float(np.sum((rm_ex - mean_rm_ex) ** 2))
                 if s2 > 1e-16 and ssx > 1e-12:
-                    se_alpha = math.sqrt(s2 * (1.0 / num_dates + (mean_rm_ex ** 2) / ssx))
+                    # s2_eff = s2 * hold_steps, ssx_eff = ssx * hold_steps
+                    se_alpha = math.sqrt(
+                        s2 * (float(hold_steps) / num_dates + (mean_rm_ex ** 2) / ssx)
+                    )
                     if se_alpha > 1e-12:
                         alpha_t_stat = float(alpha_daily / se_alpha)
 
@@ -1019,7 +1281,7 @@ def compute_portfolio_curve_and_risk(
         active_diff = port_daily_ret - bench_daily_ret
         te_d = float(np.std(active_diff, ddof=ddof)) if num_dates > 0 else 0.0
         information_ratio = (
-            float(math.sqrt(252.0) * float(np.mean(active_diff)) / te_d)
+            float(ann_factor * float(np.mean(active_diff)) / te_d)
             if te_d > 1e-8 and num_dates > 0
             else 0.0
         )
@@ -1125,55 +1387,55 @@ def _project_onto_simplex(v: np.ndarray) -> np.ndarray:
 
 
 def _compute_fast_pinball(p: np.ndarray, y: np.ndarray, q_arr: np.ndarray) -> float:
-    """Vectorized pinball loss."""
-    err = y[:, :, None] - p
+    """Vectorized pinball loss with non-finite masking."""
+    y_exp = y[:, :, None]
+    valid = np.isfinite(y_exp) & np.isfinite(p)
+    if not np.any(valid):
+        return float("nan")
+    err = np.where(valid, y_exp - p, 0.0)
     loss = np.maximum(q_arr * err, (q_arr - 1.0) * err)
-    return float(np.mean(loss))
+    return float(np.mean(loss[valid]))
 
 
 def _compute_fast_mean_ic(p: np.ndarray, y: np.ndarray, med_idx: int) -> float:
-    """Mean Pearson IC across horizons."""
+    """Mean Pearson IC across horizons with non-finite masking."""
     y_med = p[:, :, med_idx]
     num_horizons = y.shape[1]
     ics: List[float] = []
     for h in range(num_horizons):
         pm = y_med[:, h]
         ym = y[:, h]
-        std_p = np.std(pm)
-        std_y = np.std(ym)
-        if std_p > 1e-8 and std_y > 1e-8:
-            r = np.corrcoef(pm, ym)[0, 1]
-            ics.append(float(r) if not math.isnan(r) else 0.0)
+        valid = np.isfinite(pm) & np.isfinite(ym)
+        if int(np.sum(valid)) >= 2:
+            pm_v = pm[valid]
+            ym_v = ym[valid]
+            std_p = np.std(pm_v)
+            std_y = np.std(ym_v)
+            if std_p > 1e-8 and std_y > 1e-8:
+                r = np.corrcoef(pm_v, ym_v)[0, 1]
+                ics.append(float(r) if math.isfinite(r) else 0.0)
+            else:
+                ics.append(0.0)
         else:
             ics.append(0.0)
     return float(np.mean(ics)) if ics else 0.0
 
 
 def _compute_fast_calib_mae(p: np.ndarray, y: np.ndarray, quantiles: List[float]) -> float:
-    """Calibration MAE across 80%, 50%, and 90% confidence bands."""
+    """Calibration MAE across 80%, 50%, and 90% confidence bands with non-finite masking."""
     q_list = [round(float(q), 3) for q in quantiles]
     errors: List[float] = []
 
-    # 80% band (0.10 to 0.90)
-    if 0.10 in q_list and 0.90 in q_list:
-        i10 = q_list.index(0.10)
-        i90 = q_list.index(0.90)
-        cov = float(np.mean((y >= p[:, :, i10]) & (y <= p[:, :, i90])))
-        errors.append(abs(cov - 0.80))
-
-    # 50% band (0.25 to 0.75)
-    if 0.25 in q_list and 0.75 in q_list:
-        i25 = q_list.index(0.25)
-        i75 = q_list.index(0.75)
-        cov = float(np.mean((y >= p[:, :, i25]) & (y <= p[:, :, i75])))
-        errors.append(abs(cov - 0.50))
-
-    # 90% band (0.05 to 0.95)
-    if 0.05 in q_list and 0.95 in q_list:
-        i05 = q_list.index(0.05)
-        i95 = q_list.index(0.95)
-        cov = float(np.mean((y >= p[:, :, i05]) & (y <= p[:, :, i95])))
-        errors.append(abs(cov - 0.90))
+    for q_lo, q_hi, target_cov in ((0.10, 0.90, 0.80), (0.25, 0.75, 0.50), (0.05, 0.95, 0.90)):
+        if q_lo in q_list and q_hi in q_list:
+            i_lo = q_list.index(q_lo)
+            i_hi = q_list.index(q_hi)
+            p_lo = p[:, :, i_lo]
+            p_hi = p[:, :, i_hi]
+            valid = np.isfinite(y) & np.isfinite(p_lo) & np.isfinite(p_hi)
+            if np.any(valid):
+                cov = float(np.mean((y[valid] >= p_lo[valid]) & (y[valid] <= p_hi[valid])))
+                errors.append(abs(cov - target_cov))
 
     return float(np.mean(errors)) if errors else 0.0
 
@@ -1272,11 +1534,13 @@ def _fit_simplex_weights(
 ) -> np.ndarray:
     """Fits weights on probability simplex using grid warm-starts + projected refinement (<50ms)."""
     M = len(member_preds)
+    if M == 0:
+        raise ValueError("member_preds cannot be empty.")
     if M == 1:
         return np.array([1.0], dtype=np.float64)
 
     q_arr = np.array(quantiles, dtype=np.float64)
-    med_idx = quantiles.index(0.50) if 0.50 in quantiles else len(quantiles) // 2
+    med_idx = resolve_quantile_index(quantiles, 0.50)
 
     # Candidate warm-start grid on simplex
     candidates: List[np.ndarray] = []
@@ -1319,6 +1583,7 @@ def _fit_simplex_weights(
     # Evaluate all candidates
     best_w = candidates[0]
     best_score = -1e9
+    found_finite = False
 
     for cand in candidates:
         score = _evaluate_weights_score(
@@ -1338,9 +1603,19 @@ def _fit_simplex_weights(
             short_k=short_k,
             short_borrow_rate=short_borrow_rate,
         )
-        if score > best_score:
+        if math.isfinite(score) and (not found_finite or score > best_score):
+            found_finite = True
             best_score = score
             best_w = cand
+
+    if not found_finite:
+        logger.warning(
+            "_fit_simplex_weights: all %d candidate evaluations returned non-finite scores "
+            "(mode=%s); falling back to uniform weights.",
+            len(candidates),
+            mode,
+        )
+        return candidates[0]
 
     # Coordinate refinement (12 iterations of perturbation and projection)
     curr_w = best_w.copy()
@@ -1369,7 +1644,7 @@ def _fit_simplex_weights(
                     short_k=short_k,
                     short_borrow_rate=short_borrow_rate,
                 )
-                if sc > best_score + 1e-6:
+                if math.isfinite(sc) and sc > best_score + 1e-6:
                     best_score = sc
                     curr_w = trial
                     improved = True
@@ -1378,6 +1653,30 @@ def _fit_simplex_weights(
             break
 
     return curr_w
+
+
+def _fit_ic_weights(
+    member_preds: List[np.ndarray],
+    targets: np.ndarray,
+    milestones: List[int],
+    med_idx: int,
+    member_milestones: Optional[List[List[int]]] = None,
+) -> np.ndarray:
+    """Computes positive-clamped mean-IC weights across ensemble members."""
+    if len(member_preds) == 0:
+        raise ValueError("member_preds cannot be empty.")
+    ics = [
+        _member_mean_ic(
+            p,
+            member_milestones[i] if member_milestones else None,
+            targets,
+            milestones,
+            med_idx,
+        )
+        for i, p in enumerate(member_preds)
+    ]
+    ic_pos = np.maximum(0.001, np.array(ics, dtype=np.float64))
+    return ic_pos / np.sum(ic_pos)
 
 
 def optimize_ensemble_weights(
@@ -1395,6 +1694,7 @@ def optimize_ensemble_weights(
     long_k: Optional[int] = None,
     short_k: int = 0,
     short_borrow_rate: float = DEFAULT_SHORT_BORROW_RATE,
+    member_quantiles: Optional[List[List[float]]] = None,
 ) -> Dict[str, Any]:
     """Optimizes ensemble weights using Purged K-Fold Walk-Forward Cross-Validation.
 
@@ -1426,8 +1726,31 @@ def optimize_ensemble_weights(
           - mode: str
           - oos_metrics: Dict[str, Any] honest out-of-fold validation metrics
           - fold_weights: List[List[float]] weights per CV fold
+          - oof_blended: np.ndarray [N, H, Q] row-aligned out-of-fold blended predictions
+          - oof_row_weights: np.ndarray [N, M] per-row weights used to construct oof_blended
+          - oof_valid_mask: np.ndarray [N] bool mask of rows produced strictly out-of-fold
+          - weights_are_fitted: bool whether weights were fitted from targets
+          - oof_is_strictly_oos: bool whether oof_blended is strictly out-of-sample for all rows
     """
     M = len(member_preds)
+    if M == 0:
+        raise ValueError("member_preds cannot be empty.")
+    if not milestones:
+        raise ValueError("milestones cannot be empty.")
+    if member_quantiles is not None:
+        if len(member_quantiles) != M:
+            raise ValueError(f"Expected {M} member_quantiles lists, got {len(member_quantiles)}")
+        member_preds = [
+            align_quantiles_to_grid(p, mq, quantiles)
+            for p, mq in zip(member_preds, member_quantiles)
+        ]
+    else:
+        q_sizes = [p.shape[-1] for p in member_preds]
+        if any(q != len(quantiles) for q in q_sizes):
+            raise ValueError(
+                f"Member quantile counts {q_sizes} do not match target quantiles length {len(quantiles)}; pass `member_quantiles`."
+            )
+    N = len(targets)
     equal_weights = [round(1.0 / M, 5) for _ in range(M)]
 
     if M == 1:
@@ -1456,6 +1779,11 @@ def optimize_ensemble_weights(
             "mode": mode,
             "oos_metrics": single_metrics,
             "fold_weights": [[1.0]],
+            "oof_blended": blended,
+            "oof_row_weights": np.tile(np.asarray([1.0], dtype=np.float64), (N, 1)),
+            "oof_valid_mask": np.ones(N, dtype=bool),
+            "weights_are_fitted": False,
+            "oof_is_strictly_oos": True,
         }
 
     # Handle explicit mode overrides
@@ -1486,6 +1814,11 @@ def optimize_ensemble_weights(
             "mode": mode,
             "oos_metrics": oos_m,
             "fold_weights": [equal_weights],
+            "oof_blended": blended,
+            "oof_row_weights": np.tile(final_w, (N, 1)),
+            "oof_valid_mask": np.ones(N, dtype=bool),
+            "weights_are_fitted": False,
+            "oof_is_strictly_oos": True,
         }
 
     if mode == "manual":
@@ -1519,63 +1852,86 @@ def optimize_ensemble_weights(
             "mode": mode,
             "oos_metrics": oos_m,
             "fold_weights": [[round(float(v), 5) for v in final_w]],
+            "oof_blended": blended,
+            "oof_row_weights": np.tile(final_w, (N, 1)),
+            "oof_valid_mask": np.ones(N, dtype=bool),
+            "weights_are_fitted": False,
+            "oof_is_strictly_oos": True,
         }
 
-    if mode == "ic_weighted":
-        med_idx = quantiles.index(0.50) if 0.50 in quantiles else len(quantiles) // 2
-        ics = [
-            _member_mean_ic(p, member_milestones[i] if member_milestones else None, targets, milestones, med_idx)
-            for i, p in enumerate(member_preds)
-        ]
-        ic_pos = np.maximum(0.001, np.array(ics, dtype=np.float64))
-        final_w = ic_pos / np.sum(ic_pos)
-        blended, _ = blend_aligned_quantiles(
+    # Purged K-Fold Cross-Validation across unique sorted dates (including ic_weighted)
+    Q = member_preds[0].shape[-1]
+    med_idx = resolve_quantile_index(quantiles, 0.50)
+
+    def _fit_mode(
+        m_preds: List[np.ndarray],
+        y_t: np.ndarray,
+        d_t: np.ndarray,
+    ) -> np.ndarray:
+        if mode == "ic_weighted":
+            return _fit_ic_weights(m_preds, y_t, milestones, med_idx, member_milestones)
+        return _fit_simplex_weights(
+            member_preds=m_preds,
+            targets=y_t,
+            dates=d_t,
+            quantiles=quantiles,
+            milestones=milestones,
+            mode=mode,
+            shrinkage_lambda=shrinkage_lambda,
+            top_k=top_k,
+            member_milestones=member_milestones,
+            long_k=long_k,
+            short_k=short_k,
+            short_borrow_rate=short_borrow_rate,
+        )
+
+    dates_str = np.array([str(d)[:10] for d in dates])
+    unique_dates = np.sort(np.unique(dates_str))
+    num_unique_dates = len(unique_dates)
+
+    if num_unique_dates < 2:
+        if N == 0:
+            final_weights = np.ones(M, dtype=np.float64) / float(M)
+            weights_fitted = False
+        else:
+            final_weights = _fit_mode(member_preds, targets, dates_str)
+            weights_fitted = True
+        in_sample_blended, _ = blend_aligned_quantiles(
             member_preds=member_preds,
-            weights=list(final_w),
+            weights=list(final_weights),
             member_milestones=member_milestones,
             target_milestones=milestones,
         )
-        oos_m = {}
-        if compute_quantile_metrics is not None:
-            try:
-                oos_m = compute_quantile_metrics(
-                    y_pred=blended,
-                    y_true=targets,
-                    quantiles=quantiles,
-                    milestones=milestones,
-                    dates=dates,
-                    backtest_top_k=top_k,
-                )
-            except Exception:
-                pass
         return {
-            "weights": [round(float(v), 5) for v in final_w],
+            "weights": [round(float(x), 5) for x in final_weights],
             "equal_weights": equal_weights,
             "mode": mode,
-            "oos_metrics": oos_m,
-            "fold_weights": [[round(float(v), 5) for v in final_w]],
+            "oos_metrics": {},
+            "fold_weights": [],
+            "oof_blended": in_sample_blended,
+            "oof_row_weights": np.tile(np.asarray(final_weights, dtype=np.float64), (N, 1)),
+            "oof_valid_mask": np.zeros(N, dtype=bool),
+            "weights_are_fitted": weights_fitted,
+            "oof_is_strictly_oos": False,
         }
 
-    # Purged K-Fold Cross-Validation across unique sorted dates
-    dates_str = np.array([str(d)[:10] for d in dates])
-    unique_dates = np.unique(dates_str)
-    unique_dates = np.sort(unique_dates)
-    num_unique_dates = len(unique_dates)
-
     embargo = max(1, max(milestones))
-    actual_folds = min(max(2, n_folds), max(2, num_unique_dates // max(1, embargo + 2)))
+    actual_folds = min(
+        num_unique_dates,
+        min(max(2, n_folds), max(2, num_unique_dates // max(1, embargo + 2))),
+    )
 
+    oof_blended = np.full((N, len(milestones), Q), np.nan, dtype=np.float64)
+    oof_row_weights = np.zeros((N, M), dtype=np.float64)
+    oof_valid_mask = np.zeros(N, dtype=bool)
     fold_weights: List[List[float]] = []
-    oos_preds_list: List[np.ndarray] = []
-    oos_targets_list: List[np.ndarray] = []
-    oos_dates_list: List[np.ndarray] = []
 
-    date_splits = np.array_split(unique_dates, actual_folds)
+    date_splits = [sp for sp in np.array_split(unique_dates, actual_folds) if len(sp) > 0]
 
-    for k in range(actual_folds):
-        val_d_set = set(date_splits[k])
-        val_start_date = date_splits[k][0]
-        val_end_date = date_splits[k][-1]
+    for sp in date_splits:
+        val_d_set = set(sp)
+        val_start_date = sp[0]
+        val_end_date = sp[-1]
 
         val_start_pos = int(np.where(unique_dates == val_start_date)[0][0])
         val_end_pos = int(np.where(unique_dates == val_end_date)[0][0])
@@ -1589,31 +1945,18 @@ def optimize_ensemble_weights(
         val_mask = np.array([d in val_d_set for d in dates_str])
 
         if np.sum(train_mask) < 20 or np.sum(val_mask) < 5:
-            # Fallback if split has too few samples
+            # Fallback if split has too few samples (leak-free equal weights)
             fold_w = np.ones(M, dtype=np.float64) / M
         else:
-            train_member_preds = [p[train_mask] for p in member_preds]
-            train_targets = targets[train_mask]
-            train_dates = dates_str[train_mask]
-
-            fold_w = _fit_simplex_weights(
-                member_preds=train_member_preds,
-                targets=train_targets,
-                dates=train_dates,
-                quantiles=quantiles,
-                milestones=milestones,
-                mode=mode,
-                shrinkage_lambda=shrinkage_lambda,
-                top_k=top_k,
-                member_milestones=member_milestones,
-                long_k=long_k,
-                short_k=short_k,
-                short_borrow_rate=short_borrow_rate,
+            fold_w = _fit_mode(
+                [p[train_mask] for p in member_preds],
+                targets[train_mask],
+                dates_str[train_mask],
             )
 
         fold_weights.append([round(float(x), 5) for x in fold_w])
 
-        # Generate out-of-fold blended predictions on validation fold k
+        # Generate out-of-fold blended predictions on validation fold
         if np.any(val_mask):
             val_member_preds = [p[val_mask] for p in member_preds]
             blended_val, _ = blend_aligned_quantiles(
@@ -1622,43 +1965,27 @@ def optimize_ensemble_weights(
                 member_milestones=member_milestones,
                 target_milestones=milestones,
             )
-            oos_preds_list.append(blended_val)
-            oos_targets_list.append(targets[val_mask])
-            oos_dates_list.append(dates_str[val_mask])
+            oof_blended[val_mask] = blended_val
+            oof_row_weights[val_mask] = fold_w
+            oof_valid_mask[val_mask] = True
 
-    # Compute honest OOS metrics on concatenated out-of-fold predictions
+    # Compute honest OOS metrics on row-aligned out-of-fold predictions
     oos_metrics: Dict[str, Any] = {}
-    if oos_preds_list and compute_quantile_metrics is not None:
+    if np.any(oof_valid_mask) and compute_quantile_metrics is not None:
         try:
-            concat_oos_p = np.concatenate(oos_preds_list, axis=0)
-            concat_oos_y = np.concatenate(oos_targets_list, axis=0)
-            concat_oos_d = np.concatenate(oos_dates_list, axis=0)
             oos_metrics = compute_quantile_metrics(
-                y_pred=concat_oos_p,
-                y_true=concat_oos_y,
+                y_pred=oof_blended[oof_valid_mask],
+                y_true=targets[oof_valid_mask],
                 quantiles=quantiles,
                 milestones=milestones,
-                dates=concat_oos_d,
+                dates=dates_str[oof_valid_mask],
                 backtest_top_k=top_k,
             )
         except Exception as exc:
             logger.debug("Failed computing full OOS metrics: %s", exc)
 
     # Fit final production weights on full dates dataset
-    final_weights = _fit_simplex_weights(
-        member_preds=member_preds,
-        targets=targets,
-        dates=dates_str,
-        quantiles=quantiles,
-        milestones=milestones,
-        mode=mode,
-        shrinkage_lambda=shrinkage_lambda,
-        top_k=top_k,
-        member_milestones=member_milestones,
-        long_k=long_k,
-        short_k=short_k,
-        short_borrow_rate=short_borrow_rate,
-    )
+    final_weights = _fit_mode(member_preds, targets, dates_str)
 
     return {
         "weights": [round(float(x), 5) for x in final_weights],
@@ -1666,4 +1993,9 @@ def optimize_ensemble_weights(
         "mode": mode,
         "oos_metrics": oos_metrics,
         "fold_weights": fold_weights,
+        "oof_blended": oof_blended,
+        "oof_row_weights": oof_row_weights,
+        "oof_valid_mask": oof_valid_mask,
+        "weights_are_fitted": True,
+        "oof_is_strictly_oos": bool(oof_valid_mask.all()),
     }

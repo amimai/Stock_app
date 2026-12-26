@@ -6,6 +6,7 @@ and ensembles over the latest trading_days = 63 realized trading dates with disk
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 from datetime import datetime, timezone
 import copy
@@ -15,9 +16,11 @@ import inspect
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -42,8 +45,12 @@ from stock_app.optimizer import (
     compute_backtest_ranking_scores,
     compute_portfolio_curve_and_risk,
     normalize_book_sizing,
+    normalize_ranking_mode,
     optimize_ensemble_weights,
+    realign_daily_batch_to_intraday,
+    resolve_common_quantile_grid,
 )
+from stock_app.inference import _resolve_model_device, sync_screener_device
 from stock_app.serialization import safe_json_dumps, sanitize_for_json
 
 if str(ML_STOCK_DIR) not in sys.path:
@@ -95,6 +102,44 @@ def _sanitize_slug(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-\.]", "_", str(name)).strip("_")
 
 
+def _atomic_savez_compressed(path: Path, **arrays: Any) -> None:
+    """Atomically writes a compressed .npz archive via same-dir temp file + fsync + os.replace."""
+    target = Path(path)
+    if target.suffix != ".npz":
+        target = target.with_name(target.name + ".npz")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp.npz",
+            delete=False,
+        ) as tmp_f:
+            tmp_path = Path(tmp_f.name)
+            np.savez_compressed(tmp_f, **arrays)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+        try:
+            dir_fd = os.open(target.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 class RollingBacktester:
     """Standardized 63-Day Rolling Validation Backtester with Disk Cache."""
 
@@ -121,6 +166,7 @@ class RollingBacktester:
         self._shared_store_key: Optional[str] = None
         self._calendar_cache: Optional[List[str]] = None
         self._spy_series_cache: Optional[Tuple[List[str], np.ndarray]] = None
+        self._spy_h1_anchor_cache: Optional[Dict[str, float]] = None
         self._store_views: Dict[Any, Any] = {}
 
     def invalidate_cache(self) -> None:
@@ -130,9 +176,59 @@ class RollingBacktester:
             self._shared_store_key = None
             self._calendar_cache = None
             self._spy_series_cache = None
+            self._spy_h1_anchor_cache = None
             self._store_views.clear()
 
-    def get_spy_forward_returns(self, milestones: List[int]) -> Dict[int, Dict[str, float]]:
+    def _get_spy_h1_anchor_closes(self) -> Dict[str, float]:
+        """Loads SPY's first hourly bar close P_{t,1h} per UTC date (matches dual_1d_1h anchors)."""
+        with self._lock:
+            cached = self._spy_h1_anchor_cache
+        if cached is not None:
+            return cached
+
+        h1_map: Dict[str, float] = {}
+        spy_1h_df: Optional[pd.DataFrame] = None
+        loader = getattr(getattr(self, "market_data", None), "loader", None)
+        if loader is not None:
+            try:
+                spy_1h_df = loader.load("SPY", interval="1h", auto_fetch=False)
+            except Exception:
+                spy_1h_df = None
+        if spy_1h_df is None or spy_1h_df.empty:
+            p_dir = Path(getattr(self.market_data, "data_dir", ML_STOCK_DATA_DIR))
+            cand = p_dir / "1h" / "SPY.parquet"
+            if cand.exists():
+                try:
+                    spy_1h_df = pd.read_parquet(cand)
+                except Exception:
+                    spy_1h_df = None
+
+        if spy_1h_df is not None and not spy_1h_df.empty:
+            close_col = "Close" if "Close" in spy_1h_df.columns else next(
+                (c for c in spy_1h_df.columns if str(c).lower() == "close"), None
+            )
+            if close_col is not None:
+                s_close = pd.to_numeric(spy_1h_df[close_col], errors="coerce")
+                idx_utc = pd.to_datetime(spy_1h_df.index, utc=True)
+                best_ts_for_day: Dict[str, pd.Timestamp] = {}
+                for ts, val in zip(idx_utc, s_close.values):
+                    if pd.isna(ts) or not np.isfinite(val) or float(val) <= 0.0:
+                        continue
+                    d_str = ts.strftime("%Y-%m-%d")
+                    prev_ts = best_ts_for_day.get(d_str)
+                    if prev_ts is None or ts < prev_ts:
+                        best_ts_for_day[d_str] = ts
+                        h1_map[d_str] = float(val)
+
+        with self._lock:
+            self._spy_h1_anchor_cache = h1_map
+        return h1_map
+
+    def get_spy_forward_returns(
+        self,
+        milestones: List[int],
+        intraday_anchor: bool = False,
+    ) -> Dict[int, Dict[str, float]]:
         """Loads SPY daily closes and builds exact m-step forward simple return maps."""
         with self._lock:
             cached = self._spy_series_cache
@@ -168,7 +264,13 @@ class RollingBacktester:
         dates_s, closes_s = cached
         if not dates_s or len(closes_s) == 0:
             return {}
-        return build_spy_forward_returns(dates_s, closes_s, milestones)
+        anchor_map = self._get_spy_h1_anchor_closes() if intraday_anchor else None
+        return build_spy_forward_returns(
+            dates_s,
+            closes_s,
+            milestones,
+            spy_anchor_closes=anchor_map or None,
+        )
 
     # =====================================================================
     # Window & Calendar Determination
@@ -229,6 +331,8 @@ class RollingBacktester:
         100% of targets have realized forward returns.
         window_start = 63 trading days ending at window_end.
         """
+        trading_days = max(1, int(trading_days))
+        max_milestone = max(0, int(max_milestone))
         calendar = self.get_trading_calendar()
         T = len(calendar)
         req_total = trading_days + max_milestone
@@ -454,6 +558,7 @@ class RollingBacktester:
         num_passes: int = 1,
         cohort_fraction: float = 1.0,
         is_dual: bool = False,
+        top_k: int = 5,
     ) -> Path:
         """Computes cache file path keyed by evaluation and multi-pass sampling parameters."""
         safe_id = _sanitize_slug(run_id)
@@ -461,11 +566,14 @@ class RollingBacktester:
         u_flag = 1 if full_universe else 0
         eff_p = max(1, int(num_passes))
         cf_pct = int(round(max(0.05, min(1.0, float(cohort_fraction))) * 100))
+        eff_k = max(1, int(top_k or 5))
         dual_tag = "_open1h" if is_dual else ""
         if eff_p == 1 and cf_pct == 100:
             fname = f"{safe_id}_{mtime_int}_{window_start}_{window_end}_{queries_per_date}_{u_flag}{dual_tag}.npz"
-        else:
+        elif eff_p == 1:
             fname = f"{safe_id}_{mtime_int}_{window_start}_{window_end}_{queries_per_date}_{u_flag}{dual_tag}_mpv2_p{eff_p}_c{cf_pct}.npz"
+        else:
+            fname = f"{safe_id}_{mtime_int}_{window_start}_{window_end}_{queries_per_date}_{u_flag}{dual_tag}_mpv2_p{eff_p}_c{cf_pct}_k{eff_k}.npz"
         return self.eval_cache_dir / fname
 
     @staticmethod
@@ -576,6 +684,11 @@ class RollingBacktester:
             return torch.amp.autocast(device_type="cuda", dtype=amp_dtype, enabled=True)
         return contextlib.nullcontext()
 
+    def _get_inference_lock(self) -> Any:
+        """Returns the InferenceEngine's inference_lock or a no-op context manager."""
+        lock = getattr(self.inference_engine, "inference_lock", None)
+        return lock if lock is not None else contextlib.nullcontext()
+
     def _compute_raw_predictions_1d(
         self,
         screener: Any,
@@ -589,6 +702,7 @@ class RollingBacktester:
         seed: int = 42,
         date_batch_size: int = 1,
         query_chunk_size: Optional[int] = None,
+        force_device: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Runs VRAM-efficient forward passes through MultiQueryMarketDataset.
 
@@ -633,45 +747,62 @@ class RollingBacktester:
         all_tickers: List[np.ndarray] = []
 
         total_batches = len(loader)
-        meta_lut = self._build_ckpt_meta_lut(
-            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), dev
+        meta_lut_cpu = self._build_ckpt_meta_lut(
+            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), torch.device("cpu")
         )
-        model.eval()
-        with torch.inference_mode():
-            for b_idx, batch in enumerate(loader):
-                if job_ctx is not None:
-                    if hasattr(job_ctx, "check_cancelled"):
-                        job_ctx.check_cancelled()
-                    if hasattr(job_ctx, "update") and (b_idx % max(1, total_batches // 12) == 0):
-                        job_ctx.update(
-                            progress=0.50 + (b_idx / max(1, total_batches)) * 0.30,
-                            message=f"Evaluating date {b_idx + 1}/{total_batches}...",
-                        )
-                # Slice required feature columns on CPU BEFORE transferring to GPU
-                x_m_cpu = batch["x_market"][..., col_indices]
-                x_q_cpu = batch["x_queries"][..., col_indices]
-                y_cpu = batch["y"]
-                B, M, H = y_cpu.shape
+        meta_lut_dev: Optional[torch.Tensor] = None
 
-                mask_cpu = batch.get("key_padding_mask")
-                mask = mask_cpu.to(dev, non_blocking=True) if mask_cpu is not None else None
-                q_mask_cpu = batch.get("query_padding_mask")
-                meta_m_cpu = batch.get("meta_market")
-                meta_m = meta_m_cpu.to(dev, non_blocking=True) if meta_m_cpu is not None else None
-                meta_q_cpu = batch.get("meta_queries")
+        for b_idx, batch in enumerate(loader):
+            if job_ctx is not None:
+                if hasattr(job_ctx, "check_cancelled"):
+                    job_ctx.check_cancelled()
+                if hasattr(job_ctx, "update") and (b_idx % max(1, total_batches // 12) == 0):
+                    job_ctx.update(
+                        progress=0.50 + (b_idx / max(1, total_batches)) * 0.30,
+                        message=f"Evaluating date {b_idx + 1}/{total_batches}...",
+                    )
+            # Slice required feature columns on CPU BEFORE transferring to GPU
+            x_m_cpu = batch["x_market"][..., col_indices]
+            x_q_cpu = batch["x_queries"][..., col_indices]
+            y_cpu = batch["y"]
+            B, M, H = y_cpu.shape
 
-                if meta_lut is not None and meta_m is not None:
-                    m_tid = meta_m[..., 0].clamp(0, meta_lut.shape[0] - 1)
-                    meta_m = meta_lut[m_tid]
+            mask_cpu = batch.get("key_padding_mask")
+            q_mask_cpu = batch.get("query_padding_mask")
+            meta_m_cpu = batch.get("meta_market")
+            meta_q_cpu = batch.get("meta_queries")
+
+            batch_dates = [str(d)[:10] for d in batch["date"]]
+            expanded_dates = np.repeat(np.array(batch_dates, dtype=object), M)
+            if meta_q_cpu is not None:
+                tick_syms = self._ticker_symbols_from_meta(store, meta_q_cpu[..., 0].numpy())
+            else:
+                tick_syms = np.array([f"slot{j}" for _ in range(B) for j in range(M)], dtype=object)
+
+            with self._get_inference_lock():
+                model = screener.model
+                if force_device:
+                    actual_dev = _resolve_model_device(model, dev)
+                    if actual_dev != dev and hasattr(model, "to"):
+                        model = model.to(dev)
+                        screener.model = model
+                    if hasattr(screener, "device"):
+                        screener.device = dev
+                    exec_dev = dev
+                else:
+                    exec_dev = sync_screener_device(screener, dev) or dev
+
+                if meta_lut_cpu is not None and (meta_lut_dev is None or meta_lut_dev.device != exec_dev):
+                    meta_lut_dev = meta_lut_cpu.to(exec_dev)
+
+                mask = mask_cpu.to(exec_dev, non_blocking=True) if mask_cpu is not None else None
+                meta_m = meta_m_cpu.to(exec_dev, non_blocking=True) if meta_m_cpu is not None else None
+
+                if meta_lut_dev is not None and meta_m is not None:
+                    m_tid = meta_m[..., 0].clamp(0, meta_lut_dev.shape[0] - 1)
+                    meta_m = meta_lut_dev[m_tid]
                     if mask is not None:
                         meta_m = meta_m.masked_fill(mask.unsqueeze(-1), 0)
-
-                batch_dates = [str(d)[:10] for d in batch["date"]]
-                expanded_dates = np.repeat(np.array(batch_dates, dtype=object), M)
-                if meta_q_cpu is not None:
-                    tick_syms = self._ticker_symbols_from_meta(store, meta_q_cpu[..., 0].numpy())
-                else:
-                    tick_syms = np.array([f"slot{j}" for _ in range(B) for j in range(M)], dtype=object)
 
                 q_chunk = (
                     int(query_chunk_size)
@@ -679,21 +810,22 @@ class RollingBacktester:
                     else self._default_query_chunk_size(model, M)
                 )
 
-                with self._autocast_context(dev):
+                model.eval()
+                with torch.inference_mode(), self._autocast_context(exec_dev):
                     if hasattr(model, "encode_market"):
-                        x_m = x_m_cpu.to(dev, non_blocking=True)
+                        x_m = x_m_cpu.to(exec_dev, non_blocking=True)
                         h_m = model.encode_market(x_m, key_padding_mask=mask, meta_market=meta_m)
                         del x_m
                         chunk_preds: List[np.ndarray] = []
                         for s, e in self._build_query_chunk_ranges(M, q_chunk):
-                            xq_c = x_q_cpu[:, s:e].to(dev, non_blocking=True)
-                            qm_c = q_mask_cpu[:, s:e].to(dev, non_blocking=True) if q_mask_cpu is not None else None
+                            xq_c = x_q_cpu[:, s:e].to(exec_dev, non_blocking=True)
+                            qm_c = q_mask_cpu[:, s:e].to(exec_dev, non_blocking=True) if q_mask_cpu is not None else None
                             mq_c = None
                             if meta_q_cpu is not None:
-                                mq_c = meta_q_cpu[:, s:e].to(dev, non_blocking=True)
-                                if meta_lut is not None:
-                                    q_tid = mq_c[..., 0].clamp(0, meta_lut.shape[0] - 1)
-                                    mq_c = meta_lut[q_tid]
+                                mq_c = meta_q_cpu[:, s:e].to(exec_dev, non_blocking=True)
+                                if meta_lut_dev is not None:
+                                    q_tid = mq_c[..., 0].clamp(0, meta_lut_dev.shape[0] - 1)
+                                    mq_c = meta_lut_dev[q_tid]
                                     if qm_c is not None:
                                         mq_c = mq_c.masked_fill(qm_c.unsqueeze(-1), 0)
                             p_c = model.forward_with_market_state(
@@ -705,27 +837,28 @@ class RollingBacktester:
                             )
                             chunk_preds.append(p_c.float().cpu().numpy())
                             del xq_c, qm_c, mq_c, p_c
-                        del h_m
+                        del h_m, mask, meta_m
                         p_flat = np.concatenate(chunk_preds, axis=1).reshape(B * M, H, -1)
                     else:
+                        del mask, meta_m
                         xq_all = x_q_cpu.reshape(B * M, x_q_cpu.shape[2], x_q_cpu.shape[3])
                         chunk_preds = []
                         for s, e in self._build_query_chunk_ranges(B * M, q_chunk):
-                            xq_c = xq_all[s:e].to(dev, non_blocking=True)
+                            xq_c = xq_all[s:e].to(exec_dev, non_blocking=True)
                             p_c = model(xq_c)
                             chunk_preds.append(p_c.reshape(e - s, H, -1).float().cpu().numpy())
                             del xq_c, p_c
                         p_flat = np.concatenate(chunk_preds, axis=0)
 
-                y_flat = y_cpu.reshape(B * M, H).float().numpy()
-                if q_mask_cpu is not None and q_mask_cpu.any():
-                    valid_np = (~q_mask_cpu.reshape(-1)).numpy()
-                else:
-                    valid_np = np.ones(B * M, dtype=bool)
-                all_preds.append(p_flat[valid_np])
-                all_targets.append(y_flat[valid_np])
-                all_dates.append(expanded_dates[valid_np])
-                all_tickers.append(tick_syms[valid_np])
+            y_flat = y_cpu.reshape(B * M, H).float().numpy()
+            if q_mask_cpu is not None and q_mask_cpu.any():
+                valid_np = (~q_mask_cpu.reshape(-1)).numpy()
+            else:
+                valid_np = np.ones(B * M, dtype=bool)
+            all_preds.append(p_flat[valid_np])
+            all_targets.append(y_flat[valid_np])
+            all_dates.append(expanded_dates[valid_np])
+            all_tickers.append(tick_syms[valid_np])
 
         if not all_preds:
             raise RuntimeError("Evaluation produced 0 valid samples across the rolling window.")
@@ -757,9 +890,9 @@ class RollingBacktester:
         from src.features import HOURLY_FEATURE_COLUMNS, HourlyFeatureExtractor  # noqa: WPS433
 
         hp = screener.hp
-        daily_cols = list(hp.get("daily_feature_cols", hp.get("feature_cols", FEATURE_COLUMNS)))
-        hourly_cols = list(hp.get("hourly_feature_cols", HOURLY_FEATURE_COLUMNS))
-        milestones = [int(m) for m in hp.get("milestones", [0, 1, 2, 3, 5])]
+        daily_cols = list(hp.get("daily_feature_cols") or hp.get("feature_cols") or FEATURE_COLUMNS)
+        hourly_cols = list(hp.get("hourly_feature_cols") or HOURLY_FEATURE_COLUMNS)
+        milestones = [int(m) for m in (hp.get("milestones") or [0, 1, 2, 3, 5])]
         key = ("dual", tuple(daily_cols), tuple(hourly_cols), tuple(milestones), max_tickers)
         with self._lock:
             cached = self._store_views.get(key)
@@ -867,8 +1000,9 @@ class RollingBacktester:
         seed: int = 42,
         date_batch_size: int = 1,
         query_chunk_size: Optional[int] = None,
+        force_device: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluates a dual_1d_1h checkpoint at the EOD closing hourly bar with micro-chunked queries."""
+        """Evaluates a dual_1d_1h checkpoint at the first hourly bar (min UTC tau) with micro-chunked queries."""
         dev = device if isinstance(device, torch.device) else torch.device(str(device))
         hp = screener.hp
         model = screener.model
@@ -891,7 +1025,7 @@ class RollingBacktester:
             seed=int(seed),
             is_train=False,
         )
-        # Keep only the EOD closing timestamp (max UTC tau) per (date, region)
+        # Keep only the first hourly bar (min UTC tau) per (date, region)
         ds._sample_buckets = self._filter_dual_eod_buckets(ds._sample_buckets)
         if len(ds) == 0:
             raise RuntimeError("Dual-resolution rolling evaluation dataset is empty.")
@@ -899,31 +1033,50 @@ class RollingBacktester:
         eff_bs = max(1, int(date_batch_size))
         loader = DataLoader(ds, batch_size=eff_bs, shuffle=False, num_workers=0)
         sym_of = {int(meta[0]): store.tickers[i] for i, meta in enumerate(store.ticker_meta)}
-        meta_lut = self._build_ckpt_meta_lut(
-            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), dev
+        meta_lut_cpu = self._build_ckpt_meta_lut(
+            store, hp, getattr(self.market_data, "config_dir", ML_STOCK_CONFIG_DIR), torch.device("cpu")
         )
+        meta_lut_dev: Optional[torch.Tensor] = None
         P, T, D, K = [], [], [], []
-        model.eval()
-        with torch.inference_mode():
-            for batch in loader:
-                if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
-                    job_ctx.check_cancelled()
-                mask_d = batch["key_padding_mask"].to(dev, non_blocking=True)
-                mm_d = batch["meta_market"].to(dev, non_blocking=True)
-                if meta_lut is not None:
-                    mm_d = meta_lut[mm_d[..., 0].clamp(0, meta_lut.shape[0] - 1)].masked_fill(mask_d.unsqueeze(-1), 0)
+        for batch in loader:
+            if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
+                job_ctx.check_cancelled()
 
-                M_q = int(batch["x_queries_daily"].shape[1])
+            M_q = int(batch["x_queries_daily"].shape[1])
+            with self._get_inference_lock():
+                model = screener.model
+                if force_device:
+                    actual_dev = _resolve_model_device(model, dev)
+                    if actual_dev != dev and hasattr(model, "to"):
+                        model = model.to(dev)
+                        screener.model = model
+                    if hasattr(screener, "device"):
+                        screener.device = dev
+                    exec_dev = dev
+                else:
+                    exec_dev = sync_screener_device(screener, dev) or dev
+
+                if meta_lut_cpu is not None and (meta_lut_dev is None or meta_lut_dev.device != exec_dev):
+                    meta_lut_dev = meta_lut_cpu.to(exec_dev)
+
+                mask_d = batch["key_padding_mask"].to(exec_dev, non_blocking=True)
+                mm_d = batch["meta_market"].to(exec_dev, non_blocking=True)
+                if meta_lut_dev is not None:
+                    mm_d = meta_lut_dev[mm_d[..., 0].clamp(0, meta_lut_dev.shape[0] - 1)].masked_fill(
+                        mask_d.unsqueeze(-1), 0
+                    )
+
                 q_chunk = (
                     int(query_chunk_size)
                     if (query_chunk_size is not None and int(query_chunk_size) > 0)
                     else self._default_query_chunk_size(model, M_q)
                 )
 
-                with self._autocast_context(dev):
-                    xmd = batch["x_market_daily"].to(dev, non_blocking=True)
-                    xmh = batch["x_market_hourly"].to(dev, non_blocking=True)
-                    sm = batch["session_market"].to(dev, non_blocking=True)
+                model.eval()
+                with torch.inference_mode(), self._autocast_context(exec_dev):
+                    xmd = batch["x_market_daily"].to(exec_dev, non_blocking=True)
+                    xmh = batch["x_market_hourly"].to(exec_dev, non_blocking=True)
+                    sm = batch["session_market"].to(exec_dev, non_blocking=True)
                     h_m = model.encode_market(
                         xmd,
                         xmh,
@@ -936,14 +1089,14 @@ class RollingBacktester:
                     chunk_preds: List[np.ndarray] = []
                     rem_all = batch["rem_session_frac"]
                     for s, e in self._build_query_chunk_ranges(M_q, q_chunk):
-                        xqd_c = batch["x_queries_daily"][:, s:e].to(dev, non_blocking=True)
-                        xqh_c = batch["x_queries_hourly"][:, s:e].to(dev, non_blocking=True)
-                        sq_c = batch["session_queries"][:, s:e].to(dev, non_blocking=True)
-                        rem_c = (rem_all[:, s:e] if rem_all.ndim >= 2 else rem_all).to(dev, non_blocking=True)
-                        qm_c = batch["query_padding_mask"][:, s:e].to(dev, non_blocking=True)
-                        mq_c = batch["meta_queries"][:, s:e].to(dev, non_blocking=True)
-                        if meta_lut is not None:
-                            mq_c = meta_lut[mq_c[..., 0].clamp(0, meta_lut.shape[0] - 1)].masked_fill(
+                        xqd_c = batch["x_queries_daily"][:, s:e].to(exec_dev, non_blocking=True)
+                        xqh_c = batch["x_queries_hourly"][:, s:e].to(exec_dev, non_blocking=True)
+                        sq_c = batch["session_queries"][:, s:e].to(exec_dev, non_blocking=True)
+                        rem_c = (rem_all[:, s:e] if rem_all.ndim >= 2 else rem_all).to(exec_dev, non_blocking=True)
+                        qm_c = batch["query_padding_mask"][:, s:e].to(exec_dev, non_blocking=True)
+                        mq_c = batch["meta_queries"][:, s:e].to(exec_dev, non_blocking=True)
+                        if meta_lut_dev is not None:
+                            mq_c = meta_lut_dev[mq_c[..., 0].clamp(0, meta_lut_dev.shape[0] - 1)].masked_fill(
                                 qm_c.unsqueeze(-1), 0
                             )
                         p_c = model.forward_with_market_state(
@@ -960,18 +1113,18 @@ class RollingBacktester:
                         del xqd_c, xqh_c, sq_c, rem_c, qm_c, mq_c, p_c
                     del h_m, mask_d
 
-                preds_np = np.concatenate(chunk_preds, axis=1)
-                B, M, H, Qn = preds_np.shape
-                valid = (~batch["query_padding_mask"].reshape(-1)).numpy()
-                dates_b = np.repeat(np.array([str(x)[:10] for x in batch["date"]], dtype=object), M)
-                ticks = np.array(
-                    [sym_of.get(int(t), f"id{int(t)}") for t in batch["meta_queries"][..., 0].reshape(-1).numpy()],
-                    dtype=object,
-                )
-                P.append(preds_np.reshape(B * M, H, Qn)[valid])
-                T.append(batch["y"].reshape(B * M, H).float().numpy()[valid])
-                D.append(dates_b[valid])
-                K.append(ticks[valid])
+            preds_np = np.concatenate(chunk_preds, axis=1)
+            B, M, H, Qn = preds_np.shape
+            valid = (~batch["query_padding_mask"].reshape(-1)).numpy()
+            dates_b = np.repeat(np.array([str(x)[:10] for x in batch["date"]], dtype=object), M)
+            ticks = np.array(
+                [sym_of.get(int(t), f"id{int(t)}") for t in batch["meta_queries"][..., 0].reshape(-1).numpy()],
+                dtype=object,
+            )
+            P.append(preds_np.reshape(B * M, H, Qn)[valid])
+            T.append(batch["y"].reshape(B * M, H).float().numpy()[valid])
+            D.append(dates_b[valid])
+            K.append(ticks[valid])
         p_cat = np.sort(np.concatenate(P, axis=0), axis=-1)
         return p_cat.astype(np.float32), np.concatenate(T).astype(np.float32), np.concatenate(D), np.concatenate(K)
 
@@ -1001,13 +1154,15 @@ class RollingBacktester:
             except Exception:
                 pass
 
-        raw_dev = getattr(screener, "device", torch.device("cpu"))
-        dev = raw_dev if isinstance(raw_dev, torch.device) else torch.device(str(raw_dev))
+        with self._get_inference_lock():
+            raw_dev = getattr(screener, "device", torch.device("cpu"))
+            dev = raw_dev if isinstance(raw_dev, torch.device) else torch.device(str(raw_dev))
 
         def _invoke(
             target_dev: torch.device,
             d_bs: Optional[int] = None,
             q_cs: Optional[int] = None,
+            force_device: bool = False,
         ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             fn = self._compute_raw_predictions_dual if is_dual else self._compute_raw_predictions_1d
             base_kwargs: Dict[str, Any] = {
@@ -1022,7 +1177,7 @@ class RollingBacktester:
             }
             if not is_dual:
                 base_kwargs["store"] = store
-            if d_bs is not None or q_cs is not None:
+            if d_bs is not None or q_cs is not None or force_device:
                 try:
                     sig_params = inspect.signature(fn).parameters
                 except Exception:
@@ -1031,6 +1186,8 @@ class RollingBacktester:
                     base_kwargs["date_batch_size"] = d_bs
                 if q_cs is not None and "query_chunk_size" in sig_params:
                     base_kwargs["query_chunk_size"] = q_cs
+                if force_device and "force_device" in sig_params:
+                    base_kwargs["force_device"] = True
             return fn(**base_kwargs)
 
         try:
@@ -1047,12 +1204,13 @@ class RollingBacktester:
                     trim_fn(keep_path=ckpt_p, force=True)
                 except Exception:
                     pass
-            gc.collect()
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
+            with self._get_inference_lock():
+                gc.collect()
+                if torch.cuda.is_available():
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
 
             try:
                 return _invoke(dev, d_bs=1, q_cs=32)
@@ -1063,26 +1221,59 @@ class RollingBacktester:
                     "CUDA OOM persisted at micro-chunk=32 (%s); falling back to CPU for this backtest pass.",
                     exc2,
                 )
+                orig_dev = dev
                 cpu_dev = torch.device("cpu")
-                if hasattr(screener, "model") and screener.model is not None:
-                    screener.model = screener.model.to(cpu_dev)
-                if hasattr(screener, "device"):
-                    screener.device = cpu_dev
-                gc.collect()
-                if torch.cuda.is_available():
-                    try:
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                with self._get_inference_lock():
+                    if hasattr(screener, "model") and screener.model is not None:
+                        screener.model = screener.model.to(cpu_dev)
+                    if hasattr(screener, "device"):
+                        screener.device = cpu_dev
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
                 if job_ctx is not None and hasattr(job_ctx, "update"):
                     job_ctx.update(
                         progress=0.50,
                         message="GPU memory busy (external process); completing backtest pass on CPU...",
                     )
-                return _invoke(cpu_dev, d_bs=2, q_cs=128)
+                try:
+                    return _invoke(cpu_dev, d_bs=2, q_cs=128, force_device=True)
+                finally:
+                    if orig_dev.type == "cuda" and torch.cuda.is_available():
+                        with self._get_inference_lock():
+                            engine_dev = getattr(self.inference_engine, "device", orig_dev)
+                            if (
+                                getattr(engine_dev, "type", "cpu") == "cuda"
+                                and hasattr(screener, "model")
+                                and screener.model is not None
+                            ):
+                                try:
+                                    screener.model = screener.model.to(orig_dev)
+                                    if hasattr(screener, "device"):
+                                        screener.device = _resolve_model_device(screener.model, orig_dev)
+                                except Exception as restore_exc:
+                                    if self._is_oom_error(restore_exc):
+                                        logger.warning(
+                                            "GPU VRAM still constrained after CPU backtest pass; leaving screener on CPU."
+                                        )
+                                        screener.model = screener.model.to(cpu_dev)
+                                        if hasattr(screener, "device"):
+                                            screener.device = cpu_dev
+                                        if torch.cuda.is_available():
+                                            try:
+                                                torch.cuda.empty_cache()
+                                            except Exception:
+                                                pass
+                                    else:
+                                        raise
 
     _CURVE_ARRAY_KEYS = (
         "portfolio_nav",
+        "long_leg_nav",
+        "short_leg_nav",
         "benchmark_nav",
         "spy_nav",
         "universe_nav",
@@ -1115,9 +1306,7 @@ class RollingBacktester:
         if cf_val > 1.0 and cf_val <= 100.0:
             cf_val = cf_val / 100.0
         eff_cf = max(0.05, min(1.0, cf_val))
-        rm_raw = str(ranking_mode or "q50").strip().lower()
-        if rm_raw not in ("q50", "median", "cone_sharpe", "sharpe", "win_prob", "prob_positive", "convexity", "conviction", "consensus"):
-            rm_raw = "q50"
+        rm_raw = normalize_ranking_mode(ranking_mode)
         rf_val = float(risk_free_rate if risk_free_rate is not None else DEFAULT_RISK_FREE_RATE)
         if rf_val > 1.0:  # Allow percentage input like 4.0 -> 0.04
             rf_val = rf_val / 100.0
@@ -1159,6 +1348,7 @@ class RollingBacktester:
         hit_rates: Optional[np.ndarray] = None,
         sign_consistency: Optional[np.ndarray] = None,
         short_hit_rates: Optional[np.ndarray] = None,
+        allow_empty: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
         """Filters out macro context-only and index (^...) symbols before Top-K portfolio simulation."""
         if tickers is None or len(tickers) != len(dates) or len(dates) == 0:
@@ -1174,7 +1364,7 @@ class RollingBacktester:
             if cls._is_context_only_symbol(sym):
                 keep[idx] = False
 
-        if not real_symbol_seen or not np.any(keep) or np.all(keep):
+        if not real_symbol_seen or np.all(keep) or (not allow_empty and not np.any(keep)):
             return preds, targets, dates, tickers, hit_rates, sign_consistency, short_hit_rates
 
         return (
@@ -1249,6 +1439,7 @@ class RollingBacktester:
         else:
             pass_q = max(16, int(round(queries_per_date * cf_use)))
 
+        eff_top_k = max(1, int(top_k or 5))
         q_arr = np.asarray(quantiles, dtype=np.float64)
         med_idx = int(np.argmin(np.abs(q_arr - 0.5))) if len(q_arr) else 0
         H = len(milestones)
@@ -1303,6 +1494,12 @@ class RollingBacktester:
             if len(d_arr) == 0:
                 continue
 
+            p_arr, t_arr, d_arr, k_arr, _, _, _ = self._filter_tradable_equities(
+                p_arr, t_arr, d_arr, k_arr, allow_empty=True
+            )
+            if len(d_arr) == 0:
+                continue
+
             date_strs = np.array([str(x)[:10] for x in d_arr], dtype=object)
             sym_strs = np.array([str(x) for x in k_arr], dtype=object)
             med_preds = p_arr[:, :, med_idx]  # [Np, H]
@@ -1321,7 +1518,7 @@ class RollingBacktester:
                     if np.any(pos_mask):
                         pos_rows = idx_np[pos_mask]
                         pos_scores = scores_h[pos_mask]
-                        k_take = min(top_k, len(pos_rows))
+                        k_take = min(eff_top_k, len(pos_rows))
                         if len(pos_rows) > k_take:
                             order = np.argsort(pos_scores)[::-1][:k_take]
                             winners = pos_rows[order]
@@ -1333,7 +1530,7 @@ class RollingBacktester:
                     if np.any(neg_mask):
                         neg_rows = idx_np[neg_mask]
                         neg_scores = -scores_h[neg_mask]
-                        k_short_take = min(top_k, len(neg_rows))
+                        k_short_take = min(eff_top_k, len(neg_rows))
                         if len(neg_rows) > k_short_take:
                             s_order = np.argsort(neg_scores)[::-1][:k_short_take]
                             s_winners = neg_rows[s_order]
@@ -1553,6 +1750,7 @@ class RollingBacktester:
             num_passes=num_passes,
             cohort_fraction=cohort_fraction,
             is_dual=is_dual,
+            top_k=top_k,
         )
         loaded_from_cache = False
         raw_preds: Optional[np.ndarray] = None
@@ -1622,7 +1820,7 @@ class RollingBacktester:
                     save_kwargs["sign_consistency"] = sign_consistency
                 if short_hit_rates is not None:
                     save_kwargs["short_hit_rates"] = short_hit_rates
-                np.savez_compressed(cache_path, **save_kwargs)
+                _atomic_savez_compressed(cache_path, **save_kwargs)
             except Exception as e:
                 logger.warning("Could not save evaluation cache to %s: %s", cache_path, e)
 
@@ -1735,7 +1933,11 @@ class RollingBacktester:
         trad_preds, trad_targets, trad_dates, _, trad_hits, trad_signs, trad_short_hits = self._filter_tradable_equities(
             raw_preds, raw_targets, sample_dates, sample_tickers, hit_rates, sign_consistency, short_hit_rates
         )
-        spy_fwd = self.get_spy_forward_returns(milestones)
+        spy_fwd = (
+            self.get_spy_forward_returns(milestones, intraday_anchor=True)
+            if is_dual
+            else self.get_spy_forward_returns(milestones)
+        )
 
         # Compute comprehensive metrics for configured book (primary) and expanded Top-10 reference
         metrics_top5 = compute_quantile_metrics(
@@ -1963,6 +2165,7 @@ class RollingBacktester:
             "run_id": resolved_id,
             "checkpoint_path": str(ckpt_path),
             "ckpt_mtime": ckpt_mtime,
+            "is_dual": bool(is_dual),
             "window_start": window_start,
             "window_end": window_end,
             "trading_days": trading_days,
@@ -1978,6 +2181,7 @@ class RollingBacktester:
             "position_mode": position_mode,
             "long_k": eff_long_k,
             "short_k": eff_short_k,
+            "hit_rate_top_k": eff_top_k_hits,
             "long_weight": round(long_w, 4),
             "short_weight": round(short_w, 4),
             "short_borrow_rate": eff_borrow,
@@ -2120,6 +2324,87 @@ class RollingBacktester:
 
         return expanded, (weight_accum if use_weights else None)
 
+    def _resolve_intraday_anchor_prices(
+        self,
+        common_dual_keys: List[Tuple[str, str]],
+        prev_date_map: Dict[Tuple[str, str], str],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Resolves (C_{t-1}, P_{t,1h}, C_t) anchor prices for mixed 1d + dual_1d_1h alignment."""
+        n = len(common_dual_keys)
+        prior_closes = np.full(n, np.nan, dtype=np.float64)
+        h1_closes = np.full(n, np.nan, dtype=np.float64)
+        eod_closes = np.full(n, np.nan, dtype=np.float64)
+        valid_mask = np.zeros(n, dtype=bool)
+        if n == 0:
+            return prior_closes, h1_closes, eod_closes, valid_mask
+
+        loader = getattr(getattr(self, "market_data", None), "loader", None)
+        if loader is None:
+            return prior_closes, h1_closes, eod_closes, valid_mask
+
+        unique_syms = sorted({sym for _, sym in common_dual_keys})
+        daily_close_by_sym: Dict[str, Dict[str, float]] = {}
+        h1_first_close_by_sym: Dict[str, Dict[str, float]] = {}
+
+        def _extract_close_series(df: Any) -> Optional[pd.Series]:
+            if df is None or not hasattr(df, "columns") or len(df) == 0:
+                return None
+            if "Close" in df.columns:
+                return pd.to_numeric(df["Close"], errors="coerce")
+            for c in df.columns:
+                if str(c).lower() == "close":
+                    return pd.to_numeric(df[c], errors="coerce")
+            return None
+
+        for sym in unique_syms:
+            d_map: Dict[str, float] = {}
+            h_map: Dict[str, float] = {}
+            try:
+                df_1d = loader.load(sym, interval="1d", auto_fetch=False)
+                s_1d = _extract_close_series(df_1d)
+                if s_1d is not None:
+                    for ts, val in zip(df_1d.index, s_1d.values):
+                        if np.isfinite(val) and float(val) > 0.0:
+                            d_map[str(ts)[:10]] = float(val)
+            except Exception:
+                pass
+
+            try:
+                df_1h = loader.load(sym, interval="1h", auto_fetch=False)
+                s_1h = _extract_close_series(df_1h)
+                if s_1h is not None:
+                    idx_utc = pd.to_datetime(df_1h.index, utc=True)
+                    best_ts_for_day: Dict[str, pd.Timestamp] = {}
+                    for ts, val in zip(idx_utc, s_1h.values):
+                        if pd.isna(ts) or not np.isfinite(val) or float(val) <= 0.0:
+                            continue
+                        d_str = ts.strftime("%Y-%m-%d")
+                        prev_ts = best_ts_for_day.get(d_str)
+                        if prev_ts is None or ts < prev_ts:
+                            best_ts_for_day[d_str] = ts
+                            h_map[d_str] = float(val)
+            except Exception:
+                pass
+
+            daily_close_by_sym[sym] = d_map
+            h1_first_close_by_sym[sym] = h_map
+
+        for i, (d_str, sym) in enumerate(common_dual_keys):
+            d_map = daily_close_by_sym.get(sym, {})
+            h_map = h1_first_close_by_sym.get(sym, {})
+            t_prev = prev_date_map.get((d_str, sym))
+            c_prev = d_map.get(t_prev, np.nan) if t_prev is not None else np.nan
+            c_h1 = h_map.get(d_str, np.nan)
+            c_eod = d_map.get(d_str, np.nan)
+            prior_closes[i] = c_prev
+            h1_closes[i] = c_h1
+            eod_closes[i] = c_eod
+            valid_mask[i] = bool(
+                np.isfinite(c_prev) and c_prev > 0.0 and np.isfinite(c_h1) and c_h1 > 0.0
+            )
+
+        return prior_closes, h1_closes, eod_closes, valid_mask
+
     def preview_or_evaluate_ensemble(
         self,
         db: Any,
@@ -2160,6 +2445,7 @@ class RollingBacktester:
             top_k=top_k,
             short_borrow_rate=short_borrow_rate,
         )
+        eff_top_k_hits = max(eff_long_k, eff_short_k, int(top_k or 5))
 
         orig_member_ids = list(member_run_ids)
         orig_manual_weights = manual_weights
@@ -2180,6 +2466,11 @@ class RollingBacktester:
                 cached_ev is not None
                 and int(cached_ev.get("num_passes", 1)) == eff_passes
                 and abs(float(cached_ev.get("cohort_fraction", 1.0)) - eff_cf) < 1e-3
+                and (
+                    eff_passes <= 1
+                    or cached_ev.get("hit_rate_top_k") is None
+                    or int(cached_ev.get("hit_rate_top_k")) == eff_top_k_hits
+                )
             ):
                 ev = cached_ev
             else:
@@ -2213,7 +2504,8 @@ class RollingBacktester:
         short_hit_raw_list = [ev.get("_short_hit_rates") for ev in member_evals]
         sign_raw_list = [ev.get("_sign_consistency") for ev in member_evals]
         member_ms = [ev["milestones"] for ev in member_evals]
-        quantiles = member_evals[0]["quantiles"]
+        member_quantiles = [[float(q) for q in ev["quantiles"]] for ev in member_evals]
+        quantiles = resolve_common_quantile_grid(member_quantiles)
 
         # Target milestones: superset of all member milestones
         all_ms = set()
@@ -2222,6 +2514,13 @@ class RollingBacktester:
         target_milestones = sorted(all_ms)
 
         # Align on common (date, ticker) pairs across members
+        member_is_dual = [
+            bool(ev.get("is_dual", 0 in (ev.get("milestones") or [])))
+            for ev in member_evals
+        ]
+        is_mixed_dual = any(member_is_dual) and not all(member_is_dual)
+        effective_member_ms: List[List[int]] = [list(ms) for ms in member_ms]
+
         key_maps: List[Dict[Tuple[str, str], int]] = []
         for ev in member_evals:
             d_arr = ev["_dates"]
@@ -2235,47 +2534,201 @@ class RollingBacktester:
                     k_arr.append(f"slot{counters[d]}")
             key_maps.append({(str(d)[:10], str(k)): i for i, (d, k) in enumerate(zip(d_arr, k_arr))})
 
-        common_keys = set(key_maps[0].keys())
-        for km in key_maps[1:]:
-            common_keys &= set(km.keys())
-        common_sorted = sorted(common_keys)
-        if not common_sorted:
-            raise RuntimeError("No overlapping (date, ticker) samples found across ensemble members.")
+        if is_mixed_dual:
+            dual_indices = [i for i in range(M) if member_is_dual[i]]
+            daily_indices = [i for i in range(M) if not member_is_dual[i]]
 
-        # Filter out macro context-only / index tickers from common_sorted
-        filtered_common = [
-            (ds, sym)
-            for (ds, sym) in common_sorted
-            if sym.startswith("slot")
-            or sym.startswith("id")
-            or not self._is_context_only_symbol(sym)
-        ]
-        if filtered_common:
-            common_sorted = filtered_common
+            dual_common_keys = set(key_maps[dual_indices[0]].keys())
+            for i in dual_indices[1:]:
+                dual_common_keys &= set(key_maps[i].keys())
+            dual_common_sorted = sorted(dual_common_keys)
+            if not dual_common_sorted:
+                raise RuntimeError("No overlapping (date, ticker) samples found across dual ensemble members.")
 
-        idx_per_member = [np.array([km[k] for k in common_sorted], dtype=np.int64) for km in key_maps]
-        aligned_p = [p_raw_list[i][idx_per_member[i]] for i in range(M)]
-        aligned_hits = [
-            hit_raw_list[i][idx_per_member[i]] if hit_raw_list[i] is not None else None
-            for i in range(M)
-        ]
-        aligned_short_hits = [
-            short_hit_raw_list[i][idx_per_member[i]] if short_hit_raw_list[i] is not None else None
-            for i in range(M)
-        ]
-        aligned_signs = [
-            sign_raw_list[i][idx_per_member[i]] if sign_raw_list[i] is not None else None
-            for i in range(M)
-        ]
-        aligned_dates = np.array([k[0] for k in common_sorted], dtype=object)
+            filtered_dual = [
+                (ds, sym)
+                for (ds, sym) in dual_common_sorted
+                if sym.startswith("slot")
+                or sym.startswith("id")
+                or not self._is_context_only_symbol(sym)
+            ]
+            if filtered_dual:
+                dual_common_sorted = filtered_dual
 
-        # Targets on the superset milestone grid
-        aligned_targets = np.full((len(common_sorted), len(target_milestones)), np.nan, dtype=np.float32)
-        for j, m in enumerate(target_milestones):
-            for i in range(M):
-                if m in member_ms[i]:
-                    aligned_targets[:, j] = t_raw_list[i][idx_per_member[i], member_ms[i].index(m)]
+            # Build per-ticker sorted date lists common to all 1d members (strictly preceding t_prev < t)
+            daily_ticker_date_sets: List[Dict[str, set[str]]] = []
+            for i in daily_indices:
+                t_map: Dict[str, set[str]] = {}
+                for d_str, sym in key_maps[i].keys():
+                    t_map.setdefault(sym, set()).add(d_str)
+                daily_ticker_date_sets.append(t_map)
+
+            common_1d_dates_by_sym: Dict[str, List[str]] = {}
+            all_1d_syms = set(daily_ticker_date_sets[0].keys())
+            for t_map in daily_ticker_date_sets[1:]:
+                all_1d_syms &= set(t_map.keys())
+            for sym in all_1d_syms:
+                d_inter = set(daily_ticker_date_sets[0][sym])
+                for t_map in daily_ticker_date_sets[1:]:
+                    d_inter &= t_map[sym]
+                if d_inter:
+                    common_1d_dates_by_sym[sym] = sorted(d_inter)
+
+            matched_dual_keys: List[Tuple[str, str]] = []
+            prev_date_map: Dict[Tuple[str, str], str] = {}
+            for t_str, sym in dual_common_sorted:
+                d_list = common_1d_dates_by_sym.get(sym)
+                if not d_list:
+                    continue
+                pos = bisect.bisect_left(d_list, t_str) - 1
+                if pos < 0:
+                    continue
+                t_prev = d_list[pos]
+                try:
+                    gap_days = (
+                        datetime.strptime(t_str, "%Y-%m-%d")
+                        - datetime.strptime(t_prev, "%Y-%m-%d")
+                    ).days
+                except ValueError:
+                    continue
+                if gap_days <= 0 or gap_days > 10:
+                    continue
+                matched_dual_keys.append((t_str, sym))
+                prev_date_map[(t_str, sym)] = t_prev
+
+            if not matched_dual_keys:
+                raise RuntimeError(
+                    "No zero-lookahead overlapping (date, ticker) samples found across mixed 1d + dual ensemble members."
+                )
+
+            prior_c, h1_c, eod_c, anchor_ok = self._resolve_intraday_anchor_prices(
+                matched_dual_keys, prev_date_map
+            )
+            if not anchor_ok.any():
+                raise RuntimeError(
+                    "Unable to resolve intraday anchor prices (C_{t-1}, P_{t,1h}) for mixed 1d + dual ensemble."
+                )
+
+            common_sorted = [k for k, ok in zip(matched_dual_keys, anchor_ok) if ok]
+            prior_c = prior_c[anchor_ok]
+            h1_c = h1_c[anchor_ok]
+            eod_c = eod_c[anchor_ok]
+
+            idx_per_member = [
+                np.array(
+                    [
+                        key_maps[i][k] if member_is_dual[i] else key_maps[i][(prev_date_map[k], k[1])]
+                        for k in common_sorted
+                    ],
+                    dtype=np.int64,
+                )
+                for i in range(M)
+            ]
+            aligned_p = [p_raw_list[i][idx_per_member[i]] for i in range(M)]
+            aligned_hits = [
+                hit_raw_list[i][idx_per_member[i]] if hit_raw_list[i] is not None else None
+                for i in range(M)
+            ]
+            aligned_short_hits = [
+                short_hit_raw_list[i][idx_per_member[i]] if short_hit_raw_list[i] is not None else None
+                for i in range(M)
+            ]
+            aligned_signs = [
+                sign_raw_list[i][idx_per_member[i]] if sign_raw_list[i] is not None else None
+                for i in range(M)
+            ]
+            aligned_dates = np.array([k[0] for k in common_sorted], dtype=object)
+
+            # Re-base 1d predictions from C_{t-1} to dual intraday anchor P_{t,1h}
+            for i in daily_indices:
+                orig_ms = [int(m) for m in member_ms[i]]
+                max_orig = max(orig_ms)
+                rebased_ms = [int(m) for m in target_milestones if int(m) <= max_orig]
+                aligned_p[i] = realign_daily_batch_to_intraday(
+                    daily_preds_batch=aligned_p[i],
+                    daily_milestones=orig_ms,
+                    prior_closes=prior_c,
+                    live_closes=h1_c,
+                    target_eod_milestones=rebased_ms,
+                )
+                effective_member_ms[i] = rebased_ms
+
+            # Targets on the superset milestone grid: always prefer dual members first (order-invariant)
+            aligned_targets = np.full((len(common_sorted), len(target_milestones)), np.nan, dtype=np.float32)
+            log_eod_over_h1 = np.where(
+                np.isfinite(eod_c) & (eod_c > 0.0),
+                np.log(eod_c / h1_c),
+                np.nan,
+            )
+            dual_m0_target: Optional[np.ndarray] = None
+            for i in dual_indices:
+                if 0 in member_ms[i]:
+                    dual_m0_target = t_raw_list[i][idx_per_member[i], member_ms[i].index(0)].astype(np.float64)
                     break
+            if dual_m0_target is not None:
+                log_eod_over_h1 = np.where(np.isfinite(log_eod_over_h1), log_eod_over_h1, dual_m0_target)
+
+            for j, m in enumerate(target_milestones):
+                filled = False
+                for i in dual_indices:
+                    if m in member_ms[i]:
+                        aligned_targets[:, j] = t_raw_list[i][idx_per_member[i], member_ms[i].index(m)]
+                        filled = True
+                        break
+                if not filled:
+                    # 1d-only milestone: re-anchor realized target at (t, k) via log(C_{t+m}/C_t) + log(C_t/P_{t,1h})
+                    for i in daily_indices:
+                        if m in member_ms[i]:
+                            m_col = member_ms[i].index(m)
+                            y_1d_t = np.full(len(common_sorted), np.nan, dtype=np.float64)
+                            for row_idx, key_tk in enumerate(common_sorted):
+                                pos_tk = key_maps[i].get(key_tk)
+                                if pos_tk is not None:
+                                    y_1d_t[row_idx] = float(t_raw_list[i][pos_tk, m_col])
+                            aligned_targets[:, j] = (y_1d_t + log_eod_over_h1).astype(np.float32)
+                            break
+        else:
+            common_keys = set(key_maps[0].keys())
+            for km in key_maps[1:]:
+                common_keys &= set(km.keys())
+            common_sorted = sorted(common_keys)
+            if not common_sorted:
+                raise RuntimeError("No overlapping (date, ticker) samples found across ensemble members.")
+
+            # Filter out macro context-only / index tickers from common_sorted
+            filtered_common = [
+                (ds, sym)
+                for (ds, sym) in common_sorted
+                if sym.startswith("slot")
+                or sym.startswith("id")
+                or not self._is_context_only_symbol(sym)
+            ]
+            if filtered_common:
+                common_sorted = filtered_common
+
+            idx_per_member = [np.array([km[k] for k in common_sorted], dtype=np.int64) for km in key_maps]
+            aligned_p = [p_raw_list[i][idx_per_member[i]] for i in range(M)]
+            aligned_hits = [
+                hit_raw_list[i][idx_per_member[i]] if hit_raw_list[i] is not None else None
+                for i in range(M)
+            ]
+            aligned_short_hits = [
+                short_hit_raw_list[i][idx_per_member[i]] if short_hit_raw_list[i] is not None else None
+                for i in range(M)
+            ]
+            aligned_signs = [
+                sign_raw_list[i][idx_per_member[i]] if sign_raw_list[i] is not None else None
+                for i in range(M)
+            ]
+            aligned_dates = np.array([k[0] for k in common_sorted], dtype=object)
+
+            # Targets on the superset milestone grid
+            aligned_targets = np.full((len(common_sorted), len(target_milestones)), np.nan, dtype=np.float32)
+            for j, m in enumerate(target_milestones):
+                for i in range(M):
+                    if m in member_ms[i]:
+                        aligned_targets[:, j] = t_raw_list[i][idx_per_member[i], member_ms[i].index(m)]
+                        break
         valid_rows = ~np.isnan(aligned_targets).any(axis=1)
         if not valid_rows.all():
             aligned_p = [p[valid_rows] for p in aligned_p]
@@ -2286,6 +2739,11 @@ class RollingBacktester:
             aligned_dates = aligned_dates[valid_rows]
         if len(aligned_dates) == 0:
             raise RuntimeError("No realized targets available across ensemble members' common samples.")
+
+        aligned_unique_dates = sorted({str(d)[:10] for d in aligned_dates})
+        effective_window_start = aligned_unique_dates[0]
+        effective_window_end = aligned_unique_dates[-1]
+        effective_trading_days = len(aligned_unique_dates)
 
         # Run Purged Walk-Forward Optimizer
         if job_ctx and hasattr(job_ctx, "update"):
@@ -2310,7 +2768,8 @@ class RollingBacktester:
             mode=optimizer_mode,
             manual_weights=norm_manual_weights,
             top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
-            member_milestones=member_ms,
+            member_milestones=effective_member_ms,
+            member_quantiles=member_quantiles,
             long_k=eff_long_k,
             short_k=eff_short_k,
             short_borrow_rate=eff_borrow,
@@ -2319,57 +2778,78 @@ class RollingBacktester:
         weights = opt_result["weights"]
         equal_weights = opt_result["equal_weights"]
 
-        # Blend with optimized weights
-        blended_opt, _ = blend_aligned_quantiles(
-            member_preds=aligned_p,
-            weights=weights,
-            member_milestones=member_ms,
-            target_milestones=target_milestones,
-        )
+        # Evaluate headline metrics/curves on strictly out-of-fold blended predictions
+        blended_eval = opt_result.get("oof_blended")
+        if blended_eval is None:
+            blended_eval, _ = blend_aligned_quantiles(
+                member_preds=aligned_p,
+                weights=weights,
+                member_milestones=effective_member_ms,
+                target_milestones=target_milestones,
+                member_quantiles=member_quantiles,
+                target_quantiles=quantiles,
+            )
 
         # Blend with equal weights
         blended_eq, _ = blend_aligned_quantiles(
             member_preds=aligned_p,
             weights=equal_weights,
-            member_milestones=member_ms,
+            member_milestones=effective_member_ms,
             target_milestones=target_milestones,
+            member_quantiles=member_quantiles,
+            target_quantiles=quantiles,
         )
 
         def _blend_consensus_matrix(
-            mats: List[Optional[np.ndarray]], w_vec: List[float]
+            mats: List[Optional[np.ndarray]], w_spec: Union[List[float], np.ndarray]
         ) -> Optional[np.ndarray]:
             if not any(m_arr is not None for m_arr in mats):
                 return None
             N_s = len(aligned_dates)
             H_t = len(target_milestones)
+            w_arr = np.asarray(w_spec, dtype=np.float64)
+            if w_arr.ndim == 1:
+                w_2d = np.broadcast_to(w_arr.reshape(1, M), (N_s, M))
+            else:
+                w_2d = w_arr
             out_m = np.zeros((N_s, H_t), dtype=np.float64)
-            w_sum = np.zeros(H_t, dtype=np.float64)
+            w_sum = np.zeros((N_s, H_t), dtype=np.float64)
             for m_i in range(M):
                 arr = mats[m_i]
                 if arr is None:
                     continue
+                w_col = w_2d[:, m_i]
                 for h_j, m_val in enumerate(target_milestones):
-                    if m_val in member_ms[m_i]:
-                        src_col = member_ms[m_i].index(m_val)
-                        out_m[:, h_j] += float(w_vec[m_i]) * arr[:, src_col].astype(np.float64)
-                        w_sum[h_j] += float(w_vec[m_i])
-            for h_j in range(H_t):
-                if w_sum[h_j] > 0:
-                    out_m[:, h_j] /= w_sum[h_j]
+                    src_m = (int(m_val) + 1) if (is_mixed_dual and not member_is_dual[m_i]) else int(m_val)
+                    if src_m in member_ms[m_i]:
+                        src_col = member_ms[m_i].index(src_m)
+                        out_m[:, h_j] += w_col * arr[:, src_col].astype(np.float64)
+                        w_sum[:, h_j] += w_col
+            mask = w_sum > 1e-12
+            out_m[mask] /= w_sum[mask]
             return out_m.astype(np.float32)
 
-        blended_hits_opt = _blend_consensus_matrix(aligned_hits, weights)
-        blended_short_hits_opt = _blend_consensus_matrix(aligned_short_hits, weights)
-        blended_signs_opt = _blend_consensus_matrix(aligned_signs, weights)
+        eval_w_spec = opt_result.get("oof_row_weights")
+        if eval_w_spec is None:
+            eval_w_spec = weights
+
+        blended_hits_eval = _blend_consensus_matrix(aligned_hits, eval_w_spec)
+        blended_short_hits_eval = _blend_consensus_matrix(aligned_short_hits, eval_w_spec)
+        blended_signs_eval = _blend_consensus_matrix(aligned_signs, eval_w_spec)
         blended_hits_eq = _blend_consensus_matrix(aligned_hits, equal_weights)
         blended_short_hits_eq = _blend_consensus_matrix(aligned_short_hits, equal_weights)
         blended_signs_eq = _blend_consensus_matrix(aligned_signs, equal_weights)
 
-        spy_fwd = self.get_spy_forward_returns(target_milestones)
+        any_dual = any(member_is_dual)
+        spy_fwd = (
+            self.get_spy_forward_returns(target_milestones, intraday_anchor=True)
+            if any_dual
+            else self.get_spy_forward_returns(target_milestones)
+        )
 
         # Evaluate ensemble metrics
         ens_metrics_top5 = compute_quantile_metrics(
-            y_pred=blended_opt,
+            y_pred=blended_eval,
             y_true=aligned_targets,
             quantiles=quantiles,
             milestones=target_milestones,
@@ -2378,7 +2858,7 @@ class RollingBacktester:
         ) if compute_quantile_metrics is not None else {}
 
         ens_curves_top5 = compute_portfolio_curve_and_risk(
-            y_pred=blended_opt,
+            y_pred=blended_eval,
             y_true=aligned_targets,
             dates=aligned_dates,
             quantiles=quantiles,
@@ -2387,16 +2867,16 @@ class RollingBacktester:
             spy_forward_returns=spy_fwd,
             risk_free_rate=eff_rf,
             ranking_mode=eff_ranking,
-            hit_rates=blended_hits_opt,
-            sign_consistency=blended_signs_opt,
+            hit_rates=blended_hits_eval,
+            sign_consistency=blended_signs_eval,
             long_k=eff_long_k,
             short_k=eff_short_k,
             short_borrow_rate=eff_borrow,
-            short_hit_rates=blended_short_hits_opt,
+            short_hit_rates=blended_short_hits_eval,
         )
 
         ens_metrics_top10 = compute_quantile_metrics(
-            y_pred=blended_opt,
+            y_pred=blended_eval,
             y_true=aligned_targets,
             quantiles=quantiles,
             milestones=target_milestones,
@@ -2405,7 +2885,7 @@ class RollingBacktester:
         ) if compute_quantile_metrics is not None else {}
 
         ens_curves_top10 = compute_portfolio_curve_and_risk(
-            y_pred=blended_opt,
+            y_pred=blended_eval,
             y_true=aligned_targets,
             dates=aligned_dates,
             quantiles=quantiles,
@@ -2414,12 +2894,12 @@ class RollingBacktester:
             spy_forward_returns=spy_fwd,
             risk_free_rate=eff_rf,
             ranking_mode=eff_ranking,
-            hit_rates=blended_hits_opt,
-            sign_consistency=blended_signs_opt,
+            hit_rates=blended_hits_eval,
+            sign_consistency=blended_signs_eval,
             long_k=10 if eff_long_k > 0 else 0,
             short_k=10 if eff_short_k > 0 else 0,
             short_borrow_rate=eff_borrow,
-            short_hit_rates=blended_short_hits_opt,
+            short_hit_rates=blended_short_hits_eval,
         )
 
         eq_metrics_top5 = compute_quantile_metrics(
@@ -2453,36 +2933,58 @@ class RollingBacktester:
 
         # Score every constituent on the SAME aligned samples (apples-to-apples lifts & curves)
         t_index = {m: j for j, m in enumerate(target_milestones)}
-        common_ms = [m for m in target_milestones if all(m in ms for ms in member_ms)] or list(target_milestones)
+        common_ms = [m for m in target_milestones if all(m in ms for ms in effective_member_ms)] or list(target_milestones)
         primary_h = "2d" if 2 in common_ms else f"{common_ms[0]}d"
         constituents: List[Dict[str, Any]] = []
         member_curves: Dict[str, Any] = {}
         member_common_ic: List[float] = []
         member_primary_alpha: List[float] = []
         member_primary_capm_alpha: List[float] = []
+
+        def _remap_member_consensus(
+            arr: Optional[np.ndarray], orig_ms: List[int], eff_ms: List[int], shift_1d: bool
+        ) -> Optional[np.ndarray]:
+            if arr is None:
+                return None
+            if not shift_1d and orig_ms == eff_ms:
+                return arr
+            out = np.zeros((arr.shape[0], len(eff_ms)), dtype=arr.dtype)
+            for h_j, m_val in enumerate(eff_ms):
+                src_m = (int(m_val) + 1) if shift_1d else int(m_val)
+                if src_m in orig_ms:
+                    out[:, h_j] = arr[:, orig_ms.index(src_m)]
+            return out
+
+        eff_backtest_k = max(1, eff_long_k if eff_long_k > 0 else eff_short_k)
         for i, ev in enumerate(member_evals):
-            cols = [t_index[m] for m in member_ms[i]]
+            eff_ms_i = effective_member_ms[i]
+            shift_1d_i = is_mixed_dual and not member_is_dual[i]
+            cols = [t_index[m] for m in eff_ms_i]
             m_targets = aligned_targets[:, cols]
             m_met = compute_quantile_metrics(
-                y_pred=aligned_p[i], y_true=m_targets, quantiles=quantiles,
-                milestones=member_ms[i], dates=aligned_dates, backtest_top_k=5,
+                y_pred=aligned_p[i], y_true=m_targets, quantiles=member_quantiles[i],
+                milestones=eff_ms_i, dates=aligned_dates, backtest_top_k=eff_backtest_k,
             ) if compute_quantile_metrics is not None else {}
             m_curves = compute_portfolio_curve_and_risk(
                 y_pred=aligned_p[i], y_true=m_targets, dates=aligned_dates,
-                quantiles=quantiles, milestones=member_ms[i], top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
+                quantiles=member_quantiles[i], milestones=eff_ms_i, top_k=max(1, eff_long_k if eff_long_k > 0 else 5),
                 spy_forward_returns=spy_fwd, risk_free_rate=eff_rf,
-                ranking_mode=eff_ranking, hit_rates=aligned_hits[i], sign_consistency=aligned_signs[i],
+                ranking_mode=eff_ranking,
+                hit_rates=_remap_member_consensus(aligned_hits[i], member_ms[i], eff_ms_i, shift_1d_i),
+                sign_consistency=_remap_member_consensus(aligned_signs[i], member_ms[i], eff_ms_i, shift_1d_i),
                 long_k=eff_long_k, short_k=eff_short_k, short_borrow_rate=eff_borrow,
-                short_hit_rates=aligned_short_hits[i],
+                short_hit_rates=_remap_member_consensus(aligned_short_hits[i], member_ms[i], eff_ms_i, shift_1d_i),
             )
-            ic_common = float(np.mean([m_met.get(f"ic_h{member_ms[i].index(m) + 1}", 0.0) for m in common_ms]))
-            m_prim = m_curves.get(primary_h, {})
+            ic_vals = [m_met.get(f"ic_h{eff_ms_i.index(m) + 1}", 0.0) for m in common_ms if m in eff_ms_i]
+            ic_common = float(np.mean(ic_vals)) if ic_vals else float(m_met.get("ic_median", 0.0))
+            mh = primary_h if primary_h in m_curves else (f"{eff_ms_i[0]}d" if eff_ms_i else primary_h)
+            m_prim = m_curves.get(mh, {})
             alpha_primary = float(m_prim.get("excess_return", 0.0))
             capm_alpha_primary = float(m_prim.get("alpha", 0.0))
             member_common_ic.append(ic_common)
             member_primary_alpha.append(alpha_primary)
             member_primary_capm_alpha.append(capm_alpha_primary)
-            res_tag = "dual_1d_1h" if 0 in member_ms[i] else "1d"
+            res_tag = "dual_1d_1h" if member_is_dual[i] else "1d"
             constituents.append({
                 "run_id": ev["run_id"],
                 "weight": weights[i],
@@ -2506,7 +3008,6 @@ class RollingBacktester:
                 "max_drawdown": float(m_prim.get("max_drawdown", 0.0)),
                 "own_window_ic_median": float(ev["metrics_top5"].get("ic_median", 0.0)),
             })
-            mh = primary_h if primary_h in m_curves else f"{member_ms[i][0]}d"
             m_curve_obj = m_curves.get(mh, {})
             member_curves[ev["run_id"]] = {
                 "name": ev["run_id"],
@@ -2577,7 +3078,7 @@ class RollingBacktester:
         if compare_long_short and eff_short_k > 0 and not _is_comparison_subrun:
             lo_k = eff_long_k if eff_long_k > 0 else eff_short_k
             lo_ens_curves = compute_portfolio_curve_and_risk(
-                y_pred=blended_opt,
+                y_pred=blended_eval,
                 y_true=aligned_targets,
                 dates=aligned_dates,
                 quantiles=quantiles,
@@ -2586,8 +3087,8 @@ class RollingBacktester:
                 spy_forward_returns=spy_fwd,
                 risk_free_rate=eff_rf,
                 ranking_mode=eff_ranking,
-                hit_rates=blended_hits_opt,
-                sign_consistency=blended_signs_opt,
+                hit_rates=blended_hits_eval,
+                sign_consistency=blended_signs_eval,
                 long_k=lo_k,
                 short_k=0,
                 short_borrow_rate=0.0,
@@ -2717,8 +3218,18 @@ class RollingBacktester:
                 "delta_max_drawdown": round(float(m_prim.get("max_drawdown", 0.0)) - float(s_prim.get("max_drawdown", 0.0)), 6),
             }
 
-        # Check OOS status
-        all_oos = all(ev["is_strictly_oos"] for ev in member_evals)
+        # Check OOS status honestly (both constituent evaluations and ensemble weight evaluation)
+        members_all_oos = all(bool(ev.get("is_strictly_oos", False)) for ev in member_evals)
+        weights_are_fitted = bool(
+            opt_result.get("weights_are_fitted", optimizer_mode not in ("equal", "manual") and M > 1)
+        )
+        eval_oof_valid = bool(opt_result.get("oof_is_strictly_oos", not weights_are_fitted))
+        is_strictly_oos = bool(members_all_oos and eval_oof_valid)
+        weight_eval_method = (
+            "fixed"
+            if not weights_are_fitted
+            else ("purged_cv_oof" if eval_oof_valid else "in_sample_fallback")
+        )
         weights_map = {ev["run_id"]: weights[i] for i, ev in enumerate(member_evals)}
 
         raw_oos = dict(opt_result.get("oos_metrics") or {})
@@ -2782,9 +3293,10 @@ class RollingBacktester:
             "weights": weights,
             "weights_map": weights_map,
             "equal_weights": equal_weights,
-            "window_start": member_evals[0]["window_start"],
-            "window_end": member_evals[0]["window_end"],
+            "window_start": effective_window_start,
+            "window_end": effective_window_end,
             "trading_days": trading_days,
+            "effective_trading_days": effective_trading_days,
             "queries_per_date": queries_per_date,
             "screen_mode": eff_mode,
             "num_passes": eff_passes,
@@ -2794,13 +3306,16 @@ class RollingBacktester:
             "position_mode": position_mode,
             "long_k": eff_long_k,
             "short_k": eff_short_k,
+            "hit_rate_top_k": eff_top_k_hits,
             "long_weight": round(long_w, 4),
             "short_weight": round(short_w, 4),
             "short_borrow_rate": eff_borrow,
             "eval_source": "rolling_backtest",
             "n_aligned_samples": int(len(aligned_dates)),
             "primary_horizon": primary_h,
-            "is_strictly_oos": all_oos,
+            "is_strictly_oos": is_strictly_oos,
+            "weight_eval_method": weight_eval_method,
+            "weights_are_fitted": weights_are_fitted,
             "milestones": target_milestones,
             "quantiles": quantiles,
             "ensemble_metrics": ensemble_metrics_flat,
@@ -3004,6 +3519,7 @@ class RollingBacktester:
                     "oos_metrics": ens["oos_metrics"],
                     "fold_weights": ens["fold_weights"],
                     "weights": ens["weights"],
+                    "weight_eval_method": ens.get("weight_eval_method", "fixed"),
                     "screen_mode": ens.get("screen_mode", "single"),
                     "num_passes": ens.get("num_passes", 1),
                     "cohort_fraction": ens.get("cohort_fraction", 1.0),

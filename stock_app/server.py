@@ -9,17 +9,24 @@ from __future__ import annotations
 import argparse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import logging
 import mimetypes
 from pathlib import Path
 import re
+import threading
 import time
-import traceback
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
+from stock_app.cones import parse_target_horizon
 from stock_app.config import DB_PATH, HOST, PORT, STATIC_DIR
+from stock_app.market_data import (
+    validate_interval,
+    validate_ticker,
+    validate_universe_name,
+)
 from stock_app.serialization import safe_json_bytes, sanitize_for_json
 
 if TYPE_CHECKING:
@@ -32,6 +39,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger("stock_app")
 
+ALLOWED_ENSEMBLE_RESOLUTIONS = frozenset({"1d", "1h", "dual_1d_1h"})
+ALLOWED_HORIZON_UNITS = frozenset({"d", "h"})
+ENSEMBLE_CONFIG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+OPTIMIZER_MODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+MAX_ENSEMBLE_NAME_LEN = 120
+MAX_ENSEMBLE_NOTES_LEN = 2000
+MAX_JSON_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds MAX_JSON_BODY_BYTES."""
+
+_default_context_lock = threading.Lock()
 _default_context: Tuple[Optional[Any], Optional[Any]] = (None, None)
 
 
@@ -39,16 +59,80 @@ def get_default_context() -> Tuple[Any, Any]:
     """Returns singleton (StockAppDatabase, MLStockBridge) initialized on first call."""
     global _default_context
     db, bridge = _default_context
-    if db is None:
-        from stock_app.db import StockAppDatabase
+    if db is not None and bridge is not None:
+        return db, bridge
+    with _default_context_lock:
+        db, bridge = _default_context
+        if db is None:
+            from stock_app.db import StockAppDatabase
 
-        db = StockAppDatabase(DB_PATH)
-    if bridge is None:
-        from stock_app.bridge import MLStockBridge
+            db = StockAppDatabase(DB_PATH)
+        if bridge is None:
+            from stock_app.bridge import MLStockBridge
 
-        bridge = MLStockBridge(db)
-    _default_context = (db, bridge)
-    return db, bridge
+            bridge = MLStockBridge(db)
+        _default_context = (db, bridge)
+        return db, bridge
+
+
+def _filter_supported_kwargs(
+    fn: Callable[..., Any],
+    kwargs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Filters kwargs to those accepted by `fn` using inspect.signature.
+
+    Preserves compatibility with legacy/stub bridge callables that omit newer
+    optional parameters, without wrapping the invocation in `except TypeError`
+    (which would swallow real internal bugs and re-run expensive backtests).
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+
+    params = sig.parameters.values()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return kwargs
+
+    accepted = {
+        name
+        for name, p in sig.parameters.items()
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    dropped = [k for k in kwargs if k not in accepted]
+    if dropped:
+        logger.debug(
+            "Filtering unsupported kwargs %s for %r",
+            dropped,
+            getattr(fn, "__qualname__", repr(fn)),
+        )
+    return {k: v for k, v in kwargs.items() if k in accepted}
+
+
+def _parse_host_header(host_hdr: str) -> Optional[Tuple[str, Optional[int]]]:
+    """Parses an RFC 3986 Host header (IPv4, hostname, or bracketed IPv6) into (hostname, port)."""
+    raw = host_hdr.strip()
+    if not raw or any(ch.isspace() for ch in raw) or raw.endswith(":"):
+        return None
+    try:
+        parsed = urlsplit(f"//{raw}")
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        not hostname
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return hostname.lower(), port
 
 
 # Backward compatibility alias for tests referencing _sanitize_json_value
@@ -82,6 +166,16 @@ class StockAppHTTPServer(ThreadingHTTPServer):
         self.db = db
         self.bridge = bridge
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
+
+    def server_close(self) -> None:
+        try:
+            jobs = getattr(getattr(self, "bridge", None), "jobs", None)
+            if jobs is not None and callable(getattr(jobs, "shutdown", None)):
+                jobs.shutdown(wait=False)
+        except Exception:
+            logger.warning("Failed shutting down bridge job manager", exc_info=True)
+        finally:
+            super().server_close()
 
 
 def create_server(
@@ -159,15 +253,38 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
         self._send_json(payload, status=status)
 
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length <= 0:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header.") from exc
+        if length < 0:
+            raise ValueError("Invalid Content-Length header.")
+        if length == 0:
             return {}
+        if length > MAX_JSON_BODY_BYTES:
+            raise PayloadTooLargeError(
+                f"Request body exceeds maximum allowed size of {MAX_JSON_BODY_BYTES} bytes."
+            )
         raw = self.rfile.read(length).decode("utf-8")
-        return json.loads(raw) if raw.strip() else {}
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("JSON request body must be a JSON object.")
+        return data
 
     def _serve_static(self, rel_path: str) -> None:
-        target = (self.static_dir / rel_path).resolve()
-        if not str(target).startswith(str(self.static_dir.resolve())) or not target.is_file():
+        if not rel_path or "\x00" in rel_path or rel_path.startswith(("/", "\\")):
+            self._send_error_json("Not found", status=HTTPStatus.NOT_FOUND)
+            return
+        static_root = self.static_dir.resolve()
+        try:
+            target = (static_root / rel_path).resolve()
+        except (ValueError, OSError):
+            self._send_error_json("Not found", status=HTTPStatus.NOT_FOUND)
+            return
+        if not target.is_relative_to(static_root) or not target.is_file():
             self._send_error_json("Not found", status=HTTPStatus.NOT_FOUND)
             return
 
@@ -182,32 +299,51 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
 
     def _validate_csrf(self) -> bool:
         """Validates Origin or Host header on state-changing requests to mitigate CSRF."""
-        origin = self.headers.get("Origin")
+        origin = (self.headers.get("Origin") or "").strip()
         if not origin:
             return True
-        if origin == "null":
+        if origin.lower() == "null":
             return False
 
-        parsed_origin = urlparse(origin)
-        origin_host = parsed_origin.netloc.lower()
-        if not origin_host:
+        try:
+            parsed_origin = urlsplit(origin)
+            origin_scheme = parsed_origin.scheme.lower()
+            origin_hostname = parsed_origin.hostname.lower() if parsed_origin.hostname else ""
+            origin_port = parsed_origin.port
+        except ValueError:
             return False
 
-        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if (
+            origin_scheme not in ("http", "https")
+            or not origin_hostname
+            or parsed_origin.netloc.endswith(":")
+            or parsed_origin.username is not None
+            or parsed_origin.password is not None
+            or parsed_origin.path not in ("", "/")
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            return False
+
+        host_hdr = (self.headers.get("Host") or "").strip()
         if not host_hdr:
             return True
 
-        if origin_host == host_hdr:
-            return True
+        parsed_host = _parse_host_header(host_hdr)
+        if parsed_host is None:
+            return False
+        host_hostname, host_port = parsed_host
 
-        origin_hostname = parsed_origin.hostname.lower() if parsed_origin.hostname else ""
-        host_hostname = host_hdr.split(":")[0].lower()
-        origin_port = parsed_origin.port
-        host_port = int(host_hdr.split(":")[1]) if ":" in host_hdr else None
+        default_port = 443 if origin_scheme == "https" else 80
+        eff_origin_port = origin_port if origin_port is not None else default_port
+        eff_host_port = host_port if host_port is not None else default_port
+
+        if origin_hostname == host_hostname and eff_origin_port == eff_host_port:
+            return True
 
         loopbacks = {"127.0.0.1", "localhost", "::1"}
         if origin_hostname in loopbacks and host_hostname in loopbacks:
-            if origin_port == host_port or (origin_port is None and host_port in (80, 443)):
+            if eff_origin_port == eff_host_port:
                 return True
 
         return False
@@ -242,11 +378,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     else []
                 )
 
+                status = self.bridge.get_system_status()
                 return self._send_json(
                     {
                         "ok": True,
-                        "status": self.bridge.get_system_status(),
-                        "active_run_id": self.bridge.active_run_id,
+                        "status": status,
+                        "active_run_id": status.get("active_run_id", self.bridge.active_run_id),
                         "tracked_stocks": self.db.get_tracked_stocks(
                             model_run=model_run, resolution=resolution
                         ),
@@ -361,18 +498,18 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 q = qs.get("q", [""])[0]
                 universe = qs.get("universe", ["all"])[0]
                 limit = int(qs.get("limit", ["150"])[0])
-                interval = qs.get("interval", ["1d"])[0]
+                interval = validate_interval(qs.get("interval", ["1d"])[0])
                 items = self.bridge.search_parquet_tickers(
                     query=q, universe=universe, limit=limit, interval=interval
                 )
                 return self._send_json({"ok": True, "tickers": items, "count": len(items)})
 
             if path.startswith("/api/stock/"):
-                ticker = unquote(path[len("/api/stock/") :]).strip().upper()
+                ticker = validate_ticker(unquote(path[len("/api/stock/") :]))
                 bars_limit = int(qs.get("bars", ["360"])[0])
                 auto_fetch = qs.get("auto_fetch", ["0"])[0] in ("1", "true", "yes")
                 model_run = qs.get("model_run", ["all"])[0]
-                interval = qs.get("interval", ["1d"])[0]
+                interval = validate_interval(qs.get("interval", ["1d"])[0])
                 detail = self.bridge.get_stock_detail(
                     ticker=ticker,
                     bars_limit=bars_limit,
@@ -409,12 +546,14 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "prediction": pred})
 
             self._send_error_json(f"Unknown endpoint: {path}", status=HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            logger.error("GET %s failed: %s", path, exc)
+        except ValueError as exc:
+            logger.warning("GET %s bad request: %s", path, exc)
+            self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+        except Exception:
+            logger.exception("GET %s failed", path)
             self._send_error_json(
-                str(exc),
+                "Internal server error",
                 status=HTTPStatus.INTERNAL_SERVER_ERROR,
-                details=traceback.format_exc(),
             )
 
     def do_POST(self) -> None:
@@ -476,7 +615,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 async_job = bool(body.get("async_job", False))
 
                 def _invoke_preview(j_ctx: Any = None) -> Dict[str, Any]:
-                    base_kw: Dict[str, Any] = {
+                    call_kw: Dict[str, Any] = {
                         "member_run_ids": member_run_ids,
                         "optimizer_mode": optimizer_mode,
                         "manual_weights": manual_weights,
@@ -486,11 +625,6 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         "top_k": top_k,
                         "save_config": save_config,
                         "force_recompute": force_recompute,
-                    }
-                    if j_ctx is not None:
-                        base_kw["job_ctx"] = j_ctx
-                    ext_kw = {
-                        **base_kw,
                         "screen_mode": screen_mode,
                         "num_passes": num_passes,
                         "cohort_fraction": cohort_fraction,
@@ -502,10 +636,10 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         "short_borrow_rate": short_borrow_rate,
                         "compare_long_short": compare_long_short,
                     }
-                    try:
-                        return self.bridge.preview_ensemble(**ext_kw)
-                    except TypeError:
-                        return self.bridge.preview_ensemble(**base_kw)
+                    if j_ctx is not None:
+                        call_kw["job_ctx"] = j_ctx
+                    fn = self.bridge.preview_ensemble
+                    return fn(**_filter_supported_kwargs(fn, call_kw))
 
                 if async_job:
                     if not hasattr(self.bridge, "jobs") or not hasattr(
@@ -529,6 +663,10 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 name = str(body.get("name", "")).strip()
                 if not name:
                     return self._send_error_json("Field 'name' is required.")
+                if len(name) > MAX_ENSEMBLE_NAME_LEN or any(ord(c) < 32 for c in name):
+                    return self._send_error_json(
+                        f"Field 'name' must be <= {MAX_ENSEMBLE_NAME_LEN} chars without control characters."
+                    )
 
                 eval_res = body.get("evaluation_result") or {}
                 members = body.get("members") or []
@@ -551,29 +689,85 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     return self._send_error_json(
                         "Field 'members' (or 'member_run_ids') must be a non-empty list."
                     )
+                if not all(isinstance(m, dict) for m in members):
+                    return self._send_error_json(
+                        "Each entry in 'members' must be an object."
+                    )
 
                 config_id = body.get("config_id")
-                if config_id:
+                if config_id is not None and str(config_id).strip():
                     config_id = str(config_id).strip()
+                    if ".." in config_id or not ENSEMBLE_CONFIG_ID_RE.match(config_id):
+                        return self._send_error_json(
+                            "Field 'config_id' contains invalid characters."
+                        )
                 else:
                     slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ens"
                     ts = time.strftime("%Y%m%d_%H%M%S")
-                    config_id = f"ens_{ts}_{slug}"
+                    config_id = f"ens_{ts}_{slug}"[:128]
 
                 optimizer_mode = str(
                     body.get("optimizer_mode") or eval_res.get("optimizer_mode") or "composite_ic_calib"
-                ).strip()
+                ).strip().lower()
+                if not OPTIMIZER_MODE_RE.match(optimizer_mode):
+                    return self._send_error_json(
+                        f"Invalid optimizer_mode: '{optimizer_mode}'."
+                    )
                 any_dual = any(
                     "dual" in str(m.get("run_id", "")).lower() or m.get("resolution") == "dual_1d_1h"
                     for m in members
                 )
                 resolution = str(
                     body.get("resolution") or ("dual_1d_1h" if any_dual else "1d")
-                ).strip()
-                horizon_unit = str(body.get("horizon_unit", "d")).strip()
-                milestones = body.get("milestones") or eval_res.get("milestones")
+                ).strip().lower()
+                if resolution not in ALLOWED_ENSEMBLE_RESOLUTIONS:
+                    return self._send_error_json(
+                        f"Invalid resolution '{resolution}'. Allowed values: {sorted(ALLOWED_ENSEMBLE_RESOLUTIONS)}."
+                    )
+                horizon_unit = str(body.get("horizon_unit", "d")).strip().lower()
+                if horizon_unit not in ALLOWED_HORIZON_UNITS:
+                    return self._send_error_json(
+                        f"Invalid horizon_unit '{horizon_unit}'. Allowed values: {sorted(ALLOWED_HORIZON_UNITS)}."
+                    )
+                raw_milestones = (
+                    body["milestones"]
+                    if "milestones" in body and body["milestones"] is not None
+                    else eval_res.get("milestones")
+                )
+                milestones: Optional[List[int]] = None
+                if raw_milestones is not None:
+                    if not isinstance(raw_milestones, list) or len(raw_milestones) == 0:
+                        return self._send_error_json(
+                            "Field 'milestones' must be a non-empty list of integers in [0, 365]."
+                        )
+                    parsed_ms: List[int] = []
+                    for item in raw_milestones:
+                        if isinstance(item, bool):
+                            return self._send_error_json(
+                                "Field 'milestones' must contain integers in [0, 365], not booleans."
+                            )
+                        if isinstance(item, int):
+                            m_val = item
+                        elif isinstance(item, str) and item.strip().isdigit():
+                            m_val = int(item.strip())
+                        elif isinstance(item, float) and item.is_integer():
+                            m_val = int(item)
+                        else:
+                            return self._send_error_json(
+                                f"Invalid milestone value: {item!r}. Must be an integer in [0, 365]."
+                            )
+                        if m_val < 0 or m_val > 365:
+                            return self._send_error_json(
+                                f"Milestone {m_val} out of allowed range [0, 365]."
+                            )
+                        parsed_ms.append(m_val)
+                    milestones = parsed_ms
                 quantiles = body.get("quantiles") or eval_res.get("quantiles")
                 notes = str(body.get("notes", "")).strip()
+                if len(notes) > MAX_ENSEMBLE_NOTES_LEN:
+                    return self._send_error_json(
+                        f"Field 'notes' must be <= {MAX_ENSEMBLE_NOTES_LEN} characters."
+                    )
                 is_pinned = bool(body.get("is_pinned", False))
                 activate = bool(body.get("activate", False))
 
@@ -634,6 +828,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             "oos_metrics": eval_res.get("oos_metrics"),
                             "weights": eval_res.get("weights"),
                         }
+                        raw_top_k = eval_res.get("top_k")
+                        if raw_top_k is None:
+                            raw_top_k = eval_res.get("long_k")
+                        eval_top_k = int(raw_top_k) if raw_top_k is not None else 5
+                        raw_long_k = eval_res.get("long_k")
+                        eval_long_k = int(raw_long_k) if raw_long_k is not None else eval_top_k
                         self.db.save_model_evaluation(
                             config_id=cfg["config_id"],
                             kind="ensemble",
@@ -641,7 +841,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             window_end=str(eval_res.get("window_end", eval_res["window_start"])),
                             trading_days=int(eval_res.get("trading_days", 63)),
                             queries_per_date=int(eval_res.get("queries_per_date", 256)),
-                            top_k=5,
+                            top_k=eval_top_k,
                             is_strictly_oos=bool(eval_res.get("is_strictly_oos", True)),
                             metrics=metrics_payload,
                             equity_curves=eval_res.get("equity_curves") or {},
@@ -653,7 +853,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             risk_free_rate=float(eval_res.get("risk_free_rate", 0.04)),
                             eval_source=str(eval_res.get("eval_source", "rolling_backtest")),
                             position_mode=str(eval_res.get("position_mode", "long_only")),
-                            long_k=int(eval_res.get("long_k", 5)),
+                            long_k=eval_long_k,
                             short_k=int(eval_res.get("short_k", 0)),
                             short_borrow_rate=float(eval_res.get("short_borrow_rate", 0.005)),
                         )
@@ -690,18 +890,13 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 async_job = bool(body.get("async_job", False))
 
                 def _invoke_eval(j_ctx: Any = None) -> Dict[str, Any]:
-                    base_kw: Dict[str, Any] = {
+                    call_kw: Dict[str, Any] = {
                         "run_ids": run_ids,
                         "trading_days": trading_days,
                         "queries_per_date": queries_per_date,
                         "full_universe": full_universe,
                         "top_k": top_k,
                         "force_recompute": force_recompute,
-                    }
-                    if j_ctx is not None:
-                        base_kw["job_ctx"] = j_ctx
-                    ext_kw = {
-                        **base_kw,
                         "screen_mode": screen_mode,
                         "num_passes": num_passes,
                         "cohort_fraction": cohort_fraction,
@@ -713,10 +908,10 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         "short_borrow_rate": short_borrow_rate,
                         "compare_long_short": compare_long_short,
                     }
-                    try:
-                        return self.bridge.evaluate_models(**ext_kw)
-                    except TypeError:
-                        return self.bridge.evaluate_models(**base_kw)
+                    if j_ctx is not None:
+                        call_kw["job_ctx"] = j_ctx
+                    fn = self.bridge.evaluate_models
+                    return fn(**_filter_supported_kwargs(fn, call_kw))
 
                 mode_badge = f"{num_passes}x multi-pass" if (screen_mode == "multi_pass" or num_passes > 1) else "1-pass"
                 if async_job:
@@ -761,17 +956,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     async_job = bool(async_job_val)
 
                 def _invoke_retest(j_ctx: Any = None) -> Dict[str, Any]:
-                    base_kw: Dict[str, Any] = {
+                    call_kw: Dict[str, Any] = {
                         "trading_days": trading_days,
                         "queries_per_date": queries_per_date,
                         "full_universe": full_universe,
                         "top_k": top_k,
                         "force_recompute": force_recompute,
-                    }
-                    if j_ctx is not None:
-                        base_kw["job_ctx"] = j_ctx
-                    ext_kw = {
-                        **base_kw,
                         "screen_mode": screen_mode,
                         "num_passes": num_passes,
                         "cohort_fraction": cohort_fraction,
@@ -783,10 +973,10 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         "short_borrow_rate": short_borrow_rate,
                         "compare_long_short": compare_long_short,
                     }
-                    try:
-                        return self.bridge.retest_all_configurations(**ext_kw)
-                    except TypeError:
-                        return self.bridge.retest_all_configurations(**base_kw)
+                    if j_ctx is not None:
+                        call_kw["job_ctx"] = j_ctx
+                    fn = self.bridge.retest_all_configurations
+                    return fn(**_filter_supported_kwargs(fn, call_kw))
 
                 mode_badge = f"{num_passes}x multi-pass" if (screen_mode == "multi_pass" or num_passes > 1) else "1-pass"
                 if async_job:
@@ -819,9 +1009,10 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "cancelled": ok})
 
             if path == "/api/shortlist":
-                ticker = str(body.get("ticker", "")).strip().upper()
-                if not ticker:
+                raw_ticker = str(body.get("ticker", "")).strip()
+                if not raw_ticker:
                     return self._send_error_json("Field 'ticker' is required.")
+                ticker = validate_ticker(raw_ticker)
                 name = body.get("name")
                 sector = body.get("sector")
                 universe = body.get("universe")
@@ -832,8 +1023,15 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     except (ValueError, TypeError):
                         anchor_price = None
                 source_config_id = body.get("source_config_id")
-                note = str(body.get("note", "")).strip()
-                tags = body.get("tags") or []
+                raw_note = body.get("note")
+                note = str(raw_note).strip() if raw_note is not None else None
+                raw_tags = body.get("tags")
+                if raw_tags is not None and not isinstance(raw_tags, list):
+                    return self._send_error_json(
+                        "Field 'tags' must be a list.",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                tags = raw_tags
 
                 # Auto-populate name, sector, universe if omitted
                 if not name or not sector or not universe:
@@ -869,9 +1067,10 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "item": item})
 
             if path == "/api/predict":
-                ticker = str(body.get("ticker", "")).strip().upper()
-                if not ticker:
+                raw_ticker = str(body.get("ticker", "")).strip()
+                if not raw_ticker:
                     return self._send_error_json("Field 'ticker' is required.")
+                ticker = validate_ticker(raw_ticker)
                 as_of_date = body.get("as_of_date") or None
                 if as_of_date:
                     as_of_date = str(as_of_date).strip()[:32]
@@ -882,7 +1081,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 model_run = body.get("model_run")
                 if model_run:
                     model_run = str(model_run).strip()
-                interval = str(body.get("interval", "1d")).strip()
+                interval = validate_interval(body.get("interval", "1d"))
                 ensemble_members = body.get("ensemble_members")
 
                 pred = self.bridge.run_stock_prediction(
@@ -902,6 +1101,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 universes = body.get("universes")
                 if universes is None:
                     universes = str(body.get("universe", "all")).strip().lower()
+                if isinstance(universes, str):
+                    universes = validate_universe_name(universes)
+                elif isinstance(universes, list):
+                    universes = [validate_universe_name(u) for u in universes]
+                else:
+                    raise ValueError("Field 'universes' must be a string or list of strings.")
                 top_n = int(body.get("top_n", 10))
                 min_price = float(body.get("min_price", 5.0))
                 min_adv_usd = float(body.get("min_adv_usd", 0.0))
@@ -911,16 +1116,11 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 if model_run:
                     model_run = str(model_run).strip()
                 ensemble_members = body.get("ensemble_members")
-                interval = str(body.get("interval", "1d")).strip()
+                interval = validate_interval(body.get("interval", "1d"), allow_auto=True)
                 num_passes = int(body.get("num_passes", 1))
                 cohort_fraction = float(body.get("cohort_fraction", 0.5))
                 ranking_mode = str(body.get("ranking_mode", "q50")).strip()
-                target_horizon = body.get("target_horizon")
-                if target_horizon is not None:
-                    try:
-                        target_horizon = int(target_horizon)
-                    except (ValueError, TypeError):
-                        target_horizon = None
+                target_horizon = parse_target_horizon(body.get("target_horizon"))
                 require_term_alignment = bool(body.get("require_term_alignment", False))
                 max_per_sector = int(body.get("max_per_sector", 0))
                 allow_partial_daily = bool(body.get("allow_partial_daily", False))
@@ -992,26 +1192,31 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 tickers = body.get("tickers") or []
                 if isinstance(tickers, str):
                     tickers = [t.strip() for t in tickers.split(",") if t.strip()]
+                if not isinstance(tickers, list):
+                    raise ValueError("Field 'tickers' must be a list of ticker symbols.")
+                tickers = [validate_ticker(t) for t in tickers]
                 force_refresh = bool(body.get("force_refresh", False))
-                interval = str(body.get("interval", "1d")).strip()
+                interval = validate_interval(body.get("interval", "1d"), allow_both=True)
                 res = self.bridge.update_cached_data(
                     tickers=tickers, interval=interval, force_refresh=force_refresh
                 )
                 return self._send_json({"ok": True, "result": res})
 
             self._send_error_json(f"Unknown POST endpoint: {path}", status=HTTPStatus.NOT_FOUND)
+        except PayloadTooLargeError as exc:
+            logger.warning("POST %s payload too large: %s", path, exc)
+            self._send_error_json(str(exc), status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         except FileNotFoundError as exc:
             logger.error("POST %s not found: %s", path, exc)
             self._send_error_json(str(exc), status=HTTPStatus.NOT_FOUND)
         except ValueError as exc:
             logger.error("POST %s bad request: %s", path, exc)
             self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
-        except Exception as exc:
-            logger.error("POST %s failed: %s", path, exc)
+        except Exception:
+            logger.exception("POST %s failed", path)
             self._send_error_json(
-                str(exc),
+                "Internal server error",
                 status=HTTPStatus.INTERNAL_SERVER_ERROR,
-                details=traceback.format_exc(),
             )
 
     def do_DELETE(self) -> None:
@@ -1052,21 +1257,26 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 return self._send_json({"ok": True, "deleted": deleted})
 
             if path.startswith("/api/shortlist/"):
-                ticker = unquote(path[len("/api/shortlist/") :]).strip().upper()
-                if not ticker:
+                raw_ticker = unquote(path[len("/api/shortlist/") :]).strip()
+                if not raw_ticker:
                     return self._send_error_json(
                         "Ticker cannot be empty", status=HTTPStatus.BAD_REQUEST
                     )
+                ticker = validate_ticker(raw_ticker)
                 deleted = False
                 if hasattr(self.db, "remove_shortlist_item"):
                     deleted = self.db.remove_shortlist_item(ticker)
                 return self._send_json({"ok": True, "deleted": deleted})
 
             self._send_error_json(f"Unknown DELETE endpoint: {path}", status=HTTPStatus.NOT_FOUND)
-        except ValueError:
-            self._send_error_json("Invalid ID format", status=HTTPStatus.BAD_REQUEST)
-        except Exception as exc:
-            self._send_error_json(str(exc), status=HTTPStatus.INTERNAL_SERVER_ERROR)
+        except ValueError as exc:
+            self._send_error_json(str(exc), status=HTTPStatus.BAD_REQUEST)
+        except Exception:
+            logger.exception("DELETE %s failed", path)
+            self._send_error_json(
+                "Internal server error",
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
 
 
 def main() -> None:
@@ -1085,6 +1295,7 @@ def main() -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down Stock_app server...")
+    finally:
         server.server_close()
 
 

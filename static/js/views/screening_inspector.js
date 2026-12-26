@@ -74,7 +74,7 @@ export function renderUniversePresetsAndCheckboxes() {
       return `
         <label class="universe-chk-label">
           <input type="checkbox" name="screen_univ" value="${escapeHtml(uId)}" ${isShortlistActive ? "" : "checked"} />
-          ${escapeHtml(uLabel)}${countStr}
+          ${escapeHtml(uLabel)}${escapeHtml(countStr)}
         </label>
       `;
     })
@@ -126,7 +126,7 @@ export function applyUniversePreset(presetKey) {
   }
 
   if (wasShortlist) {
-    if (univSelect) univSelect.value = presetKey === "indexes" ? "indexes" : "all";
+    if (univSelect) univSelect.value = "all";
     const minPriceEl = document.getElementById("modalScreenMinPrice");
     const minAdvEl = document.getElementById("modalScreenMinAdv");
     const maxSecEl = document.getElementById("modalScreenMaxSector");
@@ -159,8 +159,8 @@ export function applyUniversePreset(presetKey) {
     targetUniverses = ["ftse100", "dax40", "cac40", "stoxx50"];
   } else if (presetKey === "asia") {
     targetUniverses = ["nikkei225", "kospi200", "hsi"];
-  } else if (presetKey === "indexes") {
-    targetUniverses = ["indexes"];
+  } else if (presetKey === "etfs_and_indexes" || presetKey === "indexes") {
+    targetUniverses = ["etf_proxies", "indexes"];
   }
 
   checkboxes.forEach((cb) => {
@@ -204,14 +204,39 @@ export function updateRankingPreviewBox() {
   `;
 }
 
+let _inspectRequestSeq = 0;
+let _inspectAbortController = null;
+
+export function cancelPendingScreenInspection() {
+  _inspectRequestSeq += 1;
+  if (_inspectAbortController) {
+    _inspectAbortController.abort();
+    _inspectAbortController = null;
+  }
+}
+
 export async function inspectScreeningRun(runId) {
+  const reqSeq = ++_inspectRequestSeq;
+  if (_inspectAbortController) {
+    _inspectAbortController.abort();
+  }
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  _inspectAbortController = controller;
+
   try {
-    const data = await apiFetch(`/api/screen/${runId}`);
+    const fetchOpts = controller ? { signal: controller.signal } : {};
+    const data = await apiFetch(`/api/screen/${encodeURIComponent(runId)}`, fetchOpts);
+    if (reqSeq !== _inspectRequestSeq) return;
     AppState.activeScreenRun = data.screening_run;
     renderScreeningHistory();
     renderScreenRunInspector();
   } catch (err) {
+    if (reqSeq !== _inspectRequestSeq || err?.name === "AbortError") return;
     showToast("Could not load screening run: " + err.message, true);
+  } finally {
+    if (_inspectAbortController === controller) {
+      _inspectAbortController = null;
+    }
   }
 }
 
@@ -224,7 +249,7 @@ export function renderScreenRunInspector() {
   }
   panel.classList.remove("hidden");
   const res = run.results || {};
-  const tab = AppState.activeScreenTab || "bullish";
+  let tab = AppState.activeScreenTab || "bullish";
 
   // Check if macro assets present to toggle the Macro subtab
   const macroSubtab = document.getElementById("subtabScreenMacro");
@@ -235,6 +260,13 @@ export function renderScreenRunInspector() {
   if (macroSubtab) {
     macroSubtab.classList.toggle("hidden", !hasMacro);
   }
+  if (!hasMacro && tab === "macro") {
+    tab = "bullish";
+    AppState.activeScreenTab = "bullish";
+  }
+  panel.querySelectorAll(".subtab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.screentab === tab);
+  });
 
   const rows =
     tab === "bullish"
@@ -261,6 +293,7 @@ export function renderScreenRunInspector() {
       ? [1, 2, 3, 5]
       : [1, 2, 5, 20];
   const unit = run.horizon_unit || res.horizon_unit || "d";
+  const safeUnit = escapeHtml(unit);
 
   const numPasses = Number(run.num_passes || res.num_passes || 1);
   const isMultiPass = numPasses > 1;
@@ -273,7 +306,8 @@ export function renderScreenRunInspector() {
 
   const metaEl = document.getElementById("screenInspectorMeta");
   if (metaEl) {
-    const objectiveStr = run.ranking_mode ? ` • Objective: ${run.ranking_mode.toUpperCase()}` : "";
+    const rankingMode = run.ranking_mode || res.ranking_mode;
+    const objectiveStr = rankingMode ? ` • Objective: ${String(rankingMode).toUpperCase()}` : "";
     metaEl.textContent = `Executed ${formatDate(run.created_at)} • Milestones: ${milestones.join(", ")}${unit}${objectiveStr} • Screened ${run.total_screened || 0}/${run.total_candidates || 0} instruments in ${run.duration_sec || 0}s`;
   }
 
@@ -288,7 +322,7 @@ export function renderScreenRunInspector() {
         <th>Ticker</th>
         <th>Name</th>
         <th>Last Px</th>
-        <th>${spreadStep}${unit} Spread</th>
+        <th>${escapeHtml(spreadStep)}${safeUnit} Spread</th>
         <th>Downside (10%)</th>
         <th>Median (50%)</th>
         <th>Upside (90%)</th>
@@ -321,7 +355,7 @@ export function renderScreenRunInspector() {
 
         return `
         <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}">
-          <td class="col-nowrap" style="text-align:center;">${renderShortlistStar(safeTicker, isPinned)}</td>
+          <td class="col-nowrap" style="text-align:center;">${renderShortlistStar(r.ticker, isPinned)}</td>
           <td class="col-nowrap"><strong>${safeTicker}</strong></td>
           <td class="col-truncate" title="${safeName}">${safeName}</td>
           <td class="col-nowrap">$${Number(r.last_close || 0).toFixed(2)}</td>
@@ -342,7 +376,7 @@ export function renderScreenRunInspector() {
     // Dynamic Milestone + Multi-Pass Consensus Columns
     if (theadRow) {
       const milestoneColsHtml = milestones
-        .map((m) => `<th>${m === 0 ? "T+0 (Close)" : `${m}${unit} (50%)`}</th>`)
+        .map((m) => `<th>${m === 0 ? "T+0 (Close)" : `${escapeHtml(m)}${safeUnit} (50%)`}</th>`)
         .join("");
 
       theadRow.innerHTML = `
@@ -406,7 +440,7 @@ export function renderScreenRunInspector() {
           r.hit_rate !== undefined && r.hit_rate !== null
             ? `${Math.round(Number(r.hit_rate) * 100)}%`
             : r.hits && r.appearances
-            ? `${r.hits}/${r.appearances}`
+            ? `${escapeHtml(r.hits)}/${escapeHtml(r.appearances)}`
             : "--";
 
         // Sector Alpha badge
@@ -418,7 +452,7 @@ export function renderScreenRunInspector() {
 
         return `
         <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}">
-          <td class="col-nowrap" style="text-align:center;">${renderShortlistStar(safeTicker, isPinned)}</td>
+          <td class="col-nowrap" style="text-align:center;">${renderShortlistStar(r.ticker, isPinned)}</td>
           <td class="col-nowrap"><strong>${safeTicker}</strong></td>
           <td class="col-truncate" title="${safeName}">${safeName}</td>
           <td class="col-nowrap">$${Number(r.last_close || 0).toFixed(2)}</td>
@@ -427,7 +461,7 @@ export function renderScreenRunInspector() {
           ${isMultiPass ? `<td class="col-nowrap font-mono">${hitRateStr}</td>` : ""}
           <td class="col-nowrap">${fmtWinProb(r.win_probability ?? r.win_prob)}</td>
           <td class="col-nowrap">${fmtConeSharpe(r.cone_sharpe ?? r.sharpe_cone)}</td>
-          <td class="col-nowrap">${fmtTermStructure(r.is_term_aligned ?? r.term_aligned)}</td>
+          <td class="col-nowrap">${fmtTermStructure(r.term_aligned ?? r.is_term_aligned ?? r.aligned)}</td>
           <td class="col-nowrap">${sectorAlphaHtml}</td>
           <td class="text-muted col-nowrap range-span font-mono">${p10Str}–${p90Str}</td>
           <td class="col-nowrap">
@@ -464,7 +498,8 @@ export async function submitScreenModal() {
   const minPrice = parseFloat(document.getElementById("modalScreenMinPrice")?.value || "5.0");
   const minAdv = parseFloat(document.getElementById("modalScreenMinAdv")?.value || "5.0");
   const rankingMode = document.getElementById("modalScreenRankingMode")?.value || "cone_sharpe";
-  const targetHorizon = document.getElementById("modalScreenHorizon")?.value || "auto";
+  const rawTargetHorizon = document.getElementById("modalScreenHorizon")?.value || "auto";
+  const targetHorizon = rawTargetHorizon === "auto" ? null : rawTargetHorizon;
   const numPasses = parseInt(document.getElementById("modalScreenNumPasses")?.value || "6", 10);
   const cohortFraction = parseFloat(document.getElementById("modalScreenCohortFraction")?.value || "0.50");
   const maxPerSector = parseInt(document.getElementById("modalScreenMaxSector")?.value || "3", 10);
@@ -503,30 +538,21 @@ export async function submitScreenModal() {
       body: JSON.stringify(payload),
     });
 
-    const res = await runTrackedJob(startPromise, {
-      onComplete: async (resultData) => {
-        const runData = resultData.screening_run || resultData;
-        if (runData && runData.id) {
-          AppState.activeScreenRun = runData;
-          showToast(
-            `Screening Call #${runData.id} completed (${runData.total_screened || 0} instruments in ${runData.duration_sec || 0}s)`
-          );
-          await loadOverview();
-          renderScreenRunInspector();
-        }
-      },
-      onError: (err) => {
-        showToast("Screening error: " + err.message, true);
-      },
-    });
-
-    if (res && res.screening_run) {
-      AppState.activeScreenRun = res.screening_run;
+    const res = await runTrackedJob(startPromise, { suppressErrorToast: true });
+    const runData = res?.screening_run || res;
+    if (runData && runData.id) {
+      cancelPendingScreenInspection();
+      AppState.activeScreenRun = runData;
+      showToast(
+        `Screening Call #${runData.id} completed (${runData.total_screened || 0} instruments in ${runData.duration_sec || 0}s)`
+      );
       await loadOverview();
       renderScreenRunInspector();
     }
   } catch (err) {
-    showToast("Screening error: " + err.message, true);
+    if (err?.code !== "JOB_SUPERSEDED" && err?.code !== "JOB_CANCELLED") {
+      showToast("Screening error: " + err.message, true);
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = "Run Screening Call";

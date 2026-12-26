@@ -7,11 +7,41 @@ Supports multi-horizon forecasting (daily 'd', hourly 'h', T+0 intraday mileston
 
 from __future__ import annotations
 
+import datetime
 import math
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+
+_MAX_ABS_LOG_RETURN: float = 10.0
+
+
+def _safe_exp_price(
+    anchor_close: float,
+    log_ret: float,
+    max_abs_log_ret: float = _MAX_ABS_LOG_RETURN,
+) -> float:
+    """Computes anchor_close * exp(clamped_log_ret) safely without OverflowError or inf."""
+    base = float(anchor_close) if (anchor_close is not None and math.isfinite(float(anchor_close))) else 0.0
+    r = float(log_ret) if (log_ret is not None and math.isfinite(float(log_ret))) else 0.0
+    clamped_r = max(-max_abs_log_ret, min(max_abs_log_ret, r))
+    price = base * math.exp(clamped_r)
+    if not math.isfinite(price):
+        return 0.0
+    return round(price, 4)
+
+
+def _finite_float_or(raw: Any, default: float) -> float:
+    """Returns float(raw) if finite, otherwise default."""
+    if raw is None or not pd.notna(raw):
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else default
+    except (ValueError, TypeError):
+        return default
 
 
 def to_yyyy_mm_dd(val: Any) -> str:
@@ -40,6 +70,47 @@ def to_iso_timestamp(val: Any) -> str:
 def format_horizon_key(step: int, horizon_unit: str = "d") -> str:
     """Formats a horizon step and unit into a standard key, e.g. '1d', '5d', '1h', '0d'."""
     return f"{int(step)}{horizon_unit}"
+
+
+_HORIZON_SPEC_RE = re.compile(r"^(\d+)([dh])?$")
+
+
+def parse_horizon_spec(raw: Any) -> Tuple[Optional[int], Optional[str]]:
+    """Parses a target_horizon value into (step, unit).
+
+    Accepts:
+      - None, "", "auto", "none", "null" -> (None, None)
+      - Non-negative int / np.integer (excluding bool) -> (int(raw), None)
+      - Strings like "0", "5", "0d", "1d", "5d", "20d", "1h", "4H" -> (step, unit)
+
+    Raises ValueError on booleans, negative values, floats, or malformed strings.
+    """
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid target_horizon: {raw!r} (boolean not allowed)")
+    if isinstance(raw, (int, np.integer)):
+        step = int(raw)
+        if step < 0:
+            raise ValueError(f"Invalid target_horizon: {raw!r} (must be >= 0)")
+        return step, None
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("", "auto", "none", "null"):
+            return None, None
+        m = _HORIZON_SPEC_RE.match(s)
+        if not m:
+            raise ValueError(
+                f"Invalid target_horizon: {raw!r}. Expected 'auto', a non-negative integer, or '<int>d'/'<int>h'."
+            )
+        return int(m.group(1)), m.group(2)
+    raise ValueError(f"Invalid target_horizon type: {type(raw).__name__}")
+
+
+def parse_target_horizon(raw: Any) -> Optional[int]:
+    """Parses a target_horizon value into a non-negative integer step or None."""
+    step, _ = parse_horizon_spec(raw)
+    return step
 
 
 def resolve_quantile_indices(quantiles: List[float]) -> Dict[str, Optional[int]]:
@@ -211,17 +282,28 @@ def build_cone_and_summary(
 
         # Compute price map from sorted returns
         for k in q_order:
-            q_price_map[k] = round(float(anchor_close * math.exp(q_ret_map[k])), 4)
+            q_price_map[k] = _safe_exp_price(anchor_close, q_ret_map[k])
+
+        # Ensure core quantiles (q50, q10, q90) exist in q_std_map
+        if "q50" not in q_std_map:
+            if q_std_map:
+                q_std_map["q50"] = round(float(np.median(list(q_std_map.values()))), 6)
+            else:
+                q_std_map["q50"] = 0.0
+        if "q10" not in q_std_map:
+            q_std_map["q10"] = q_std_map.get("q05", q_std_map.get("q25", q_std_map["q50"]))
+        if "q90" not in q_std_map:
+            q_std_map["q90"] = q_std_map.get("q95", q_std_map.get("q75", q_std_map["q50"]))
 
         # Synthesize missing standard deviations if needed
         if "q25" not in q_std_map:
-            q_std_map["q25"] = round(0.5 * (q_std_map.get("q10", 0.0) + q_std_map.get("q50", 0.0)), 6)
+            q_std_map["q25"] = round(0.5 * (q_std_map["q10"] + q_std_map["q50"]), 6)
         if "q75" not in q_std_map:
-            q_std_map["q75"] = round(0.5 * (q_std_map.get("q50", 0.0) + q_std_map.get("q90", 0.0)), 6)
+            q_std_map["q75"] = round(0.5 * (q_std_map["q50"] + q_std_map["q90"]), 6)
         if "q05" not in q_std_map:
-            q_std_map["q05"] = q_std_map.get("q10", 0.0)
+            q_std_map["q05"] = q_std_map["q10"]
         if "q95" not in q_std_map:
-            q_std_map["q95"] = q_std_map.get("q90", 0.0)
+            q_std_map["q95"] = q_std_map["q90"]
 
         r10 = q_ret_map["q10"]
         r50 = q_ret_map["q50"]
@@ -423,6 +505,70 @@ def _normalize_ts_for_compare(ts: Any) -> pd.Timestamp:
     return t
 
 
+def _project_future_hourly_timestamps(last_ts: pd.Timestamp, count: int) -> List[pd.Timestamp]:
+    """Projects `count` future hourly timestamps respecting US regular trading hours (Mon-Fri).
+
+    When `last_ts` is timezone-aware, stepping is performed in `America/New_York` and converted
+    back to `last_ts.tz` on output. When timezone-naive, stepping is performed in naive local
+    market time. Preserves top-of-hour (:00 -> 10:00-16:00) vs half-hour (:30 -> 09:30-15:30).
+    """
+    if count <= 0:
+        return []
+
+    orig_tz = last_ts.tz
+    if orig_tz is not None:
+        cur = last_ts.tz_convert("America/New_York")
+    else:
+        cur = last_ts
+
+    if cur.minute == 0:
+        session_start = datetime.time(10, 0)
+        session_end = datetime.time(16, 0)
+    else:
+        session_start = datetime.time(9, 30)
+        session_end = datetime.time(15, 30)
+
+    out: List[pd.Timestamp] = []
+    for _ in range(count):
+        cur = cur + pd.Timedelta(hours=1)
+        if cur.weekday() >= 5 or cur.time() > session_end:
+            next_day = cur.normalize() + pd.Timedelta(days=1)
+            while next_day.weekday() >= 5:
+                next_day = next_day + pd.Timedelta(days=1)
+            cur = pd.Timestamp(
+                year=next_day.year,
+                month=next_day.month,
+                day=next_day.day,
+                hour=session_start.hour,
+                minute=session_start.minute,
+                tz=cur.tz,
+            )
+        elif cur.time() < session_start:
+            cur = pd.Timestamp(
+                year=cur.year,
+                month=cur.month,
+                day=cur.day,
+                hour=session_start.hour,
+                minute=session_start.minute,
+                tz=cur.tz,
+            )
+        out.append(cur.tz_convert(orig_tz) if orig_tz is not None else cur)
+    return out
+
+
+def _resolve_effective_anchor_close(
+    df: pd.DataFrame,
+    close_col: str,
+    anchor_idx: int,
+    stored_anchor_close: float,
+) -> float:
+    """Returns the split-adjusted anchor close from df[close_col] at anchor_idx if finite and > 0,
+    otherwise falls back to stored_anchor_close.
+    """
+    df_anchor_close = _finite_float_or(df[close_col].iloc[anchor_idx], 0.0)
+    return df_anchor_close if df_anchor_close > 0 else stored_anchor_close
+
+
 def enrich_prediction_with_realized(
     pred: Dict[str, Any],
     df: pd.DataFrame,
@@ -456,10 +602,16 @@ def enrich_prediction_with_realized(
     if df.empty:
         enriched["realized"] = {"has_data": False, "elapsed_trading_days": 0}
         return enriched
+    close_num = pd.to_numeric(df[close_col], errors="coerce")
+    finite_close_mask = np.isfinite(close_num.to_numpy(dtype=np.float64, na_value=np.nan))
+    if not bool(finite_close_mask.any()):
+        enriched["realized"] = {"has_data": False, "elapsed_trading_days": 0}
+        return enriched
 
     total_bars = len(df)
     date_strs = [to_yyyy_mm_dd(ts) for ts in df.index]
     ts_strs = [to_iso_timestamp(ts) for ts in df.index]
+    include_ts = (horizon_unit == "h")
     open_col = "Open" if "Open" in df.columns else close_col
     high_col = "High" if "High" in df.columns else close_col
     low_col = "Low" if "Low" in df.columns else close_col
@@ -491,6 +643,8 @@ def enrich_prediction_with_realized(
         enriched["realized"] = {"has_data": False, "elapsed_trading_days": 0}
         return enriched
 
+    effective_anchor_close = _resolve_effective_anchor_close(df, close_col, anchor_idx, anchor_close)
+
     elapsed_steps = max(0, (total_bars - 1) - anchor_idx)
     milestone_steps = [int(m.get("step", m.get("horizon_days", 0))) for m in milestone_list]
     max_horizon = max(milestone_steps) if milestone_steps else 0
@@ -505,14 +659,22 @@ def enrich_prediction_with_realized(
         bdr = pd.bdate_range(start=last_df_date + pd.Timedelta(days=1), periods=needed_future_steps + 5)
         future_bdates = [to_yyyy_mm_dd(d) for d in bdr]
 
+    future_hourly_ts: List[pd.Timestamp] = []
+    if horizon_unit == "h" and needed_future_steps > 0:
+        future_hourly_ts = _project_future_hourly_timestamps(pd.to_datetime(last_df_idx_val), needed_future_steps)
+
     def get_trading_point_for_step(step: int) -> tuple[str, str, bool, Optional[int]]:
         target_idx = anchor_idx + step
         if target_idx < total_bars:
             return date_strs[target_idx], ts_strs[target_idx], True, target_idx
         future_offset = target_idx - total_bars
         if horizon_unit == "h":
-            last_ts = pd.to_datetime(last_df_idx_val)
-            future_ts = last_ts + pd.Timedelta(hours=future_offset + 1)
+            if future_offset < len(future_hourly_ts):
+                future_ts = future_hourly_ts[future_offset]
+            else:
+                last_ts = pd.to_datetime(last_df_idx_val)
+                projected = _project_future_hourly_timestamps(last_ts, future_offset + 1)
+                future_ts = projected[-1]
             return to_yyyy_mm_dd(future_ts), to_iso_timestamp(future_ts), False, None
         else:
             if future_offset < len(future_bdates):
@@ -572,7 +734,7 @@ def enrich_prediction_with_realized(
         for k in q_keys:
             interp_r = float(np.interp(step, keyframes_steps, keyframes_rets[k]))
             step_rets[k] = round(interp_r, 6)
-            step_prices[k] = round(float(anchor_close * np.exp(interp_r)), 4)
+            step_prices[k] = _safe_exp_price(effective_anchor_close, interp_r)
 
         actual_close = None
         actual_high = None
@@ -581,39 +743,46 @@ def enrich_prediction_with_realized(
         actual_log_ret = None
         if is_realized and df_idx is not None:
             c_raw = df[close_col].iloc[df_idx]
-            actual_close = round(float(c_raw), 4)
+            c_val_f: Optional[float] = None
+            if pd.notna(c_raw):
+                try:
+                    f_c = float(c_raw)
+                    if math.isfinite(f_c):
+                        c_val_f = f_c
+                except (ValueError, TypeError):
+                    c_val_f = None
 
-            o_raw = df[open_col].iloc[df_idx]
-            o_val = float(o_raw) if (pd.notna(o_raw) and math.isfinite(float(o_raw))) else actual_close
-            actual_open = round(float(o_val), 4)
+            if c_val_f is not None:
+                actual_close = round(c_val_f, 4)
 
-            h_raw = df[high_col].iloc[df_idx]
-            h_val = float(h_raw) if (pd.notna(h_raw) and math.isfinite(float(h_raw))) else max(o_val, actual_close)
-            actual_high = round(float(h_val), 4)
+                o_val = _finite_float_or(df[open_col].iloc[df_idx], actual_close)
+                actual_open = round(o_val, 4)
 
-            l_raw = df[low_col].iloc[df_idx]
-            l_val = float(l_raw) if (pd.notna(l_raw) and math.isfinite(float(l_raw))) else min(o_val, actual_close)
-            actual_low = round(float(l_val), 4)
+                h_val = _finite_float_or(df[high_col].iloc[df_idx], max(o_val, actual_close))
+                actual_high = round(h_val, 4)
 
-            if anchor_close > 0 and actual_close > 0:
-                actual_log_ret = round(float(np.log(actual_close / anchor_close)), 6)
+                l_val = _finite_float_or(df[low_col].iloc[df_idx], min(o_val, actual_close))
+                actual_low = round(l_val, 4)
 
-        daily_cone.append(
-            {
-                "step": step,
-                "date": d_str,
-                "timestamp": ts_str,
-                "is_milestone": step in milestone_step_set,
-                "is_realized": is_realized,
-                "prices": step_prices,
-                "returns": step_rets,
-                "actual_close": actual_close,
-                "actual_open": actual_open,
-                "actual_high": actual_high,
-                "actual_low": actual_low,
-                "actual_return": actual_log_ret,
-            }
-        )
+                if effective_anchor_close > 0 and actual_close > 0:
+                    actual_log_ret = round(float(np.log(actual_close / effective_anchor_close)), 6)
+
+        cone_pt: Dict[str, Any] = {
+            "step": step,
+            "date": d_str,
+            "is_milestone": step in milestone_step_set,
+            "is_realized": is_realized,
+            "prices": step_prices,
+            "returns": step_rets,
+            "actual_close": actual_close,
+            "actual_open": actual_open,
+            "actual_high": actual_high,
+            "actual_low": actual_low,
+            "actual_return": actual_log_ret,
+        }
+        if include_ts:
+            cone_pt["timestamp"] = ts_str
+        daily_cone.append(cone_pt)
 
     # Evaluate milestone outcomes
     milestone_outcomes: List[Dict[str, Any]] = []
@@ -625,7 +794,7 @@ def enrich_prediction_with_realized(
         outcome: Dict[str, Any] = {
             **m,
             "target_date": d_str,
-            "target_timestamp": ts_str,
+            "target_timestamp": ts_str if include_ts else None,
             "is_realized": is_realized,
             "actual_close": None,
             "actual_return": None,
@@ -647,17 +816,28 @@ def enrich_prediction_with_realized(
                     act_c = None
 
             act_r: Optional[float] = None
-            if act_c is not None and anchor_close > 0 and act_c > 0:
-                act_r = float(np.log(act_c / anchor_close))
+            if act_c is not None and effective_anchor_close > 0 and act_c > 0:
+                act_r = float(np.log(act_c / effective_anchor_close))
 
-            p_q50 = p_map.get("q50")
-            pred_c50 = float(p_q50) if (p_q50 is not None and pd.notna(p_q50)) else float(anchor_close)
+            scale = (effective_anchor_close / anchor_close) if (anchor_close > 0 and effective_anchor_close > 0) else 1.0
+
+            def _adj_pred_price(q_key: str) -> Optional[float]:
+                r_val = _finite_float_or(r_map.get(q_key), float("nan"))
+                if math.isfinite(r_val) and effective_anchor_close > 0:
+                    return _safe_exp_price(effective_anchor_close, r_val)
+                p_val = _finite_float_or(p_map.get(q_key), float("nan"))
+                if math.isfinite(p_val):
+                    return round(p_val * scale, 4)
+                return None
+
+            adj_c50 = _adj_pred_price("q50")
+            pred_c50 = adj_c50 if adj_c50 is not None else float(effective_anchor_close)
             r_q50 = r_map.get("q50")
             pred_r50 = float(r_q50) if (r_q50 is not None and pd.notna(r_q50)) else 0.0
 
             error_pct = None
-            if act_c is not None and anchor_close > 0:
-                error_pct = round((act_c - pred_c50) / anchor_close, 6)
+            if act_c is not None and effective_anchor_close > 0:
+                error_pct = round((act_c - pred_c50) / effective_anchor_close, 6)
 
             direction_correct = None
             if act_r is not None and pred_r50 is not None:
@@ -668,9 +848,9 @@ def enrich_prediction_with_realized(
                     "actual_close": round(act_c, 4) if act_c is not None else None,
                     "actual_return": round(act_r, 6) if act_r is not None else None,
                     "error_pct": error_pct,
-                    "in_50_band": _check_in_band(p_map.get("q25"), act_c, p_map.get("q75")),
-                    "in_80_band": _check_in_band(p_map.get("q10"), act_c, p_map.get("q90")),
-                    "in_90_band": _check_in_band(p_map.get("q05"), act_c, p_map.get("q95")),
+                    "in_50_band": _check_in_band(_adj_pred_price("q25"), act_c, _adj_pred_price("q75")),
+                    "in_80_band": _check_in_band(_adj_pred_price("q10"), act_c, _adj_pred_price("q90")),
+                    "in_90_band": _check_in_band(_adj_pred_price("q05"), act_c, _adj_pred_price("q95")),
                     "direction_correct": direction_correct,
                 }
             )
@@ -683,33 +863,40 @@ def enrich_prediction_with_realized(
         end_ctx = min(total_bars, anchor_idx + max_horizon + context_after_extra + 1)
         for i in range(start_ctx, end_ctx):
             c_raw = df[close_col].iloc[i]
-            c_val = float(c_raw)
+            c_val_f: Optional[float] = None
+            if pd.notna(c_raw):
+                try:
+                    f_c = float(c_raw)
+                    if math.isfinite(f_c):
+                        c_val_f = f_c
+                except (ValueError, TypeError):
+                    c_val_f = None
+            if c_val_f is None:
+                continue
 
-            o_raw = df[open_col].iloc[i]
-            o_val = float(o_raw) if (pd.notna(o_raw) and math.isfinite(float(o_raw))) else c_val
+            o_val = _finite_float_or(df[open_col].iloc[i], c_val_f)
+            h_val = _finite_float_or(df[high_col].iloc[i], max(o_val, c_val_f))
+            l_val = _finite_float_or(df[low_col].iloc[i], min(o_val, c_val_f))
 
-            h_raw = df[high_col].iloc[i]
-            h_val = float(h_raw) if (pd.notna(h_raw) and math.isfinite(float(h_raw))) else max(o_val, c_val)
+            ctx_bar: Dict[str, Any] = {
+                "date": date_strs[i],
+                "open": round(o_val, 4),
+                "high": round(h_val, 4),
+                "low": round(l_val, 4),
+                "close": round(c_val_f, 4),
+                "rel_step": int(i - anchor_idx),
+            }
+            if include_ts:
+                ctx_bar["timestamp"] = ts_strs[i]
+            context_bars.append(ctx_bar)
 
-            l_raw = df[low_col].iloc[i]
-            l_val = float(l_raw) if (pd.notna(l_raw) and math.isfinite(float(l_raw))) else min(o_val, c_val)
+    finite_closes = df[close_col].to_numpy(dtype=float)
+    finite_closes = finite_closes[np.isfinite(finite_closes)]
+    c_last = float(finite_closes[-1]) if len(finite_closes) > 0 else float(effective_anchor_close)
+    latest_close = _finite_float_or(c_last, float(effective_anchor_close))
+    latest_ret = float(np.log(latest_close / effective_anchor_close)) if effective_anchor_close > 0 and latest_close > 0 else 0.0
 
-            context_bars.append(
-                {
-                    "date": date_strs[i],
-                    "timestamp": ts_strs[i],
-                    "open": round(float(o_val), 4),
-                    "high": round(float(h_val), 4),
-                    "low": round(float(l_val), 4),
-                    "close": round(float(c_val), 4),
-                    "rel_step": int(i - anchor_idx),
-                }
-            )
-
-    c_last = df[close_col].iloc[-1]
-    latest_close = float(c_last) if (pd.notna(c_last) and math.isfinite(float(c_last))) else float(anchor_close)
-    latest_ret = float(np.log(latest_close / anchor_close)) if anchor_close > 0 and latest_close > 0 else 0.0
-
+    cone["effective_anchor_close"] = round(effective_anchor_close, 4)
     cone["milestones"] = milestone_outcomes
     cone["daily_cone"] = daily_cone
     enriched["cone"] = cone

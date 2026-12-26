@@ -141,7 +141,7 @@ export const STRATEGY_TOOLTIPS = {
   },
   conviction_score: {
     title: "Composite Conviction Score (0–100)",
-    formula: "Conviction = 0.40 * HitRate + 0.30 * P(r>0) + 0.30 * Scaled(ConeSharpe)",
+    formula: "Conviction = 35·HitRate + 25·(2·|P(r>0) - 0.5|) + min(20, 10·|ConeSharpe|) + 10·PassSignConsist + 10·EnsAgree (indexes/macros rescaled ×100/65)",
     strategy: [
       "Filter for Conviction ≥ 75 for primary trade book; 60–74 for secondary watchlist.",
       "Provides unified rank combining stability, win probability, and reward-to-risk."
@@ -294,6 +294,7 @@ export function infoBadgeHtml(key, extraClass = "") {
 let tooltipContainer = null;
 let activeTargetBtn = null;
 let hideTimer = null;
+let isPinned = false;
 
 function ensureTooltipElement() {
   if (tooltipContainer) return tooltipContainer;
@@ -309,20 +310,25 @@ function ensureTooltipElement() {
       clearTimeout(hideTimer);
     });
     tooltipContainer.addEventListener("mouseleave", () => {
-      hideTooltip();
+      if (!isPinned) hideTooltip();
     });
   }
   return tooltipContainer;
 }
 
-export function showTooltipForButton(btn) {
+export function showTooltipForButton(btn, { pinned = false } = {}) {
   clearTimeout(hideTimer);
   const key = btn?.dataset?.tooltipKey;
   const tip = STRATEGY_TOOLTIPS[key];
   if (!tip) return;
 
   const card = ensureTooltipElement();
+  if (activeTargetBtn === btn && !card.classList.contains("hidden")) {
+    if (pinned) isPinned = true;
+    return;
+  }
   activeTargetBtn = btn;
+  isPinned = Boolean(pinned);
 
   const stratListHtml = Array.isArray(tip.strategy)
     ? tip.strategy.map((s) => `<li>${escapeHtml(s)}</li>`).join("")
@@ -393,35 +399,49 @@ export function hideTooltip() {
     tooltipContainer.classList.add("hidden");
   }
   activeTargetBtn = null;
+  isPinned = false;
 }
 
+const initializedTooltipDocs = new WeakSet();
+
 export function initTooltips() {
+  if (typeof document !== "undefined") {
+    if (initializedTooltipDocs.has(document)) return;
+    initializedTooltipDocs.add(document);
+  }
   ensureTooltipElement();
 
   document.addEventListener("mouseover", (e) => {
-    const btn = e.target.closest(".info-tip-badge");
-    if (btn) {
-      showTooltipForButton(btn);
-    }
+    const btn = e.target?.closest?.(".info-tip-badge");
+    if (!btn) return;
+    if (isPinned && activeTargetBtn && activeTargetBtn !== btn) return;
+    showTooltipForButton(btn, { pinned: false });
   });
 
   document.addEventListener("mouseout", (e) => {
-    const btn = e.target.closest(".info-tip-badge");
-    if (btn) {
+    const btn = e.target?.closest?.(".info-tip-badge");
+    if (btn && !isPinned) {
+      clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        hideTooltip();
+        if (!isPinned) hideTooltip();
       }, 250);
     }
   });
 
   document.addEventListener("click", (e) => {
-    const btn = e.target.closest(".info-tip-badge");
+    const btn = e.target?.closest?.(".info-tip-badge");
     if (btn) {
       e.stopPropagation();
-      if (activeTargetBtn === btn && !tooltipContainer.classList.contains("hidden")) {
-        hideTooltip();
+      const isVisible = tooltipContainer && !tooltipContainer.classList.contains("hidden");
+      if (activeTargetBtn === btn && isVisible) {
+        if (isPinned) {
+          hideTooltip();
+        } else {
+          clearTimeout(hideTimer);
+          isPinned = true;
+        }
       } else {
-        showTooltipForButton(btn);
+        showTooltipForButton(btn, { pinned: true });
       }
       return;
     }

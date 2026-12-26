@@ -146,6 +146,7 @@ export function setupDateInputWrappers() {
 
 export function showView(viewName) {
   AppState.view = viewName;
+  AppState.navigationSeq += 1;
   const dashView = document.getElementById("dashboardView");
   const runsView = document.getElementById("modelRunsView");
   const stockView = document.getElementById("stockDetailView");
@@ -623,13 +624,21 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // ==================== EVENT DELEGATION ====================
 
+  async function handleShortlistToggle(ticker) {
+    if (!ticker) return;
+    await toggleShortlist(ticker);
+    if (AppState.shortlistFilterActive) {
+      renderTrackedStocksTable();
+    }
+  }
+
   // Tracked Stocks Table Delegation
   document.getElementById("trackedStocksTbody")?.addEventListener("click", (e) => {
     const starBtn = e.target.closest('[data-action="toggle-shortlist"]');
     if (starBtn) {
       e.stopPropagation();
       const ticker = starBtn.dataset.ticker;
-      if (ticker) toggleShortlist(ticker);
+      if (ticker) handleShortlistToggle(ticker);
       return;
     }
     const resetBtn = e.target.closest('[data-action="reset-filters"]');
@@ -707,7 +716,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     if (starBtn) {
       e.stopPropagation();
       const ticker = starBtn.dataset.ticker;
-      if (ticker) toggleShortlist(ticker);
+      if (ticker) handleShortlistToggle(ticker);
       return;
     }
     const row = e.target.closest('[data-action="open-stock"]');

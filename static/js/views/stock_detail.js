@@ -3,13 +3,14 @@
  * Predictions Sidemenu, and Prediction Run / Cache Actions.
  */
 
-import { AppState, apiFetch, showToast, isShortlisted, toggleShortlist } from "../state.js";
+import { AppState, apiFetch, showToast, isShortlisted, toggleShortlist, syncShortlistButtonStates } from "../state.js";
 import {
   escapeHtml,
   formatDate,
   formatTimestamp,
   fmtPct,
   fmtRetBadge,
+  isFiniteNumeric,
   renderModelBadge,
   renderCategoryBadges,
   renderShortlistStar,
@@ -18,18 +19,61 @@ import { loadOverview } from "./dashboard.js";
 
 let stockDetailRequestSeq = 0;
 
+function fmtUsd(val, fallback = "--") {
+  return isFiniteNumeric(val) ? `$${Number(val).toFixed(2)}` : fallback;
+}
+
+function syncTimeframeControls(interval, { resetRange = false } = {}) {
+  document.getElementById("btnTimeframe1D")?.classList.toggle("active", interval === "1d");
+  document.getElementById("btnTimeframe1H")?.classList.toggle("active", interval === "1h");
+
+  const rangeGroup = document.getElementById("marketRangeButtonsGroup");
+  if (!rangeGroup || !resetRange) return;
+
+  if (interval === "1h") {
+    rangeGroup.innerHTML = `
+      <button class="btn btn-xs" data-range="35">5D</button>
+      <button class="btn btn-xs active" data-range="140">1M</button>
+      <button class="btn btn-xs" data-range="420">3M</button>
+    `;
+    AppState.chartRange = 140;
+  } else {
+    rangeGroup.innerHTML = `
+      <button class="btn btn-xs" data-range="90">3M</button>
+      <button class="btn btn-xs active" data-range="180">6M</button>
+      <button class="btn btn-xs" data-range="320">1Y+</button>
+    `;
+    AppState.chartRange = 180;
+  }
+
+  rangeGroup.querySelectorAll("[data-range]").forEach((btn) => {
+    btn.onclick = () => {
+      rangeGroup.querySelectorAll("[data-range]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      AppState.chartRange = parseInt(btn.dataset.range, 10);
+      renderStockChartsAndMilestones();
+    };
+  });
+}
+
 export async function openStockDetail(ticker, preferredPredId = null, interval = null) {
-  if (!ticker) return;
+  if (!ticker) return false;
   const sym = ticker.trim().toUpperCase();
   const seq = ++stockDetailRequestSeq;
+  const navSeq = AppState.navigationSeq;
   const targetInterval = interval || AppState.activeInterval || "1d";
-  AppState.activeInterval = targetInterval;
 
   try {
     const data = await apiFetch(`/api/stock/${encodeURIComponent(sym)}?bars=360&interval=${encodeURIComponent(targetInterval)}&auto_fetch=1`);
-    if (seq !== stockDetailRequestSeq) return;
+    if (seq !== stockDetailRequestSeq || navSeq !== AppState.navigationSeq) return false;
+    const prevInterval = AppState.activeInterval;
+    const committedInterval = data.stock?.interval || targetInterval;
+    AppState.activeInterval = committedInterval;
     AppState.currentStock = data.stock;
     AppState.view = "stock";
+    if (committedInterval !== prevInterval) {
+      syncTimeframeControls(committedInterval, { resetRange: true });
+    }
 
     // Synchronize navigation index if list is available
     if (Array.isArray(AppState.activeNavigationList) && AppState.activeNavigationList.length) {
@@ -51,10 +95,14 @@ export async function openStockDetail(ticker, preferredPredId = null, interval =
     document.getElementById("dashboardView")?.classList.add("hidden");
     document.getElementById("modelRunsView")?.classList.add("hidden");
     document.getElementById("stockDetailView")?.classList.remove("hidden");
+    document.getElementById("btnNavDashboard")?.classList.remove("active");
+    document.getElementById("btnNavModelRuns")?.classList.remove("active");
     renderStockDetailView();
+    return true;
   } catch (err) {
-    if (seq !== stockDetailRequestSeq) return;
+    if (seq !== stockDetailRequestSeq || navSeq !== AppState.navigationSeq) return false;
     showToast(`Failed loading stock ${sym}: ` + err.message, true);
+    return false;
   }
 }
 
@@ -85,55 +133,22 @@ export async function toggleCurrentStockShortlist() {
     anchor_price: lastClose,
     source_config_id: AppState.activeModelRunId,
   });
-  renderStockDetailView();
 }
 
 export async function switchStockTimeframe(interval) {
   if (interval === AppState.activeInterval && AppState.currentStock) return;
-  AppState.activeInterval = interval;
-
-  // Toggle active button state
-  document.getElementById("btnTimeframe1D")?.classList.toggle("active", interval === "1d");
-  document.getElementById("btnTimeframe1H")?.classList.toggle("active", interval === "1h");
-
-  // Switch range buttons
-  const rangeGroup = document.getElementById("marketRangeButtonsGroup");
-  if (rangeGroup) {
-    if (interval === "1h") {
-      rangeGroup.innerHTML = `
-        <button class="btn btn-xs" data-range="35">5D</button>
-        <button class="btn btn-xs active" data-range="140">1M</button>
-        <button class="btn btn-xs" data-range="420">3M</button>
-      `;
-      AppState.chartRange = 140;
-    } else {
-      rangeGroup.innerHTML = `
-        <button class="btn btn-xs" data-range="90">3M</button>
-        <button class="btn btn-xs active" data-range="180">6M</button>
-        <button class="btn btn-xs" data-range="320">1Y+</button>
-      `;
-      AppState.chartRange = 180;
-    }
-
-    // Re-bind click handlers on newly rendered range buttons
-    rangeGroup.querySelectorAll("[data-range]").forEach((btn) => {
-      btn.onclick = () => {
-        rangeGroup.querySelectorAll("[data-range]").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        AppState.chartRange = parseInt(btn.dataset.range, 10);
-        renderStockChartsAndMilestones();
-      };
-    });
-  }
-
   if (AppState.currentStock?.ticker) {
     await openStockDetail(AppState.currentStock.ticker, AppState.selectedPredictionId, interval);
+    return;
   }
+  AppState.activeInterval = interval;
+  syncTimeframeControls(interval, { resetRange: true });
 }
 
 export async function refreshDualStockCache() {
   const st = AppState.currentStock;
   if (!st) return;
+  const navSeq = AppState.navigationSeq;
   const btn = document.getElementById("btnRefreshDualCache");
   if (btn) {
     btn.disabled = true;
@@ -144,8 +159,10 @@ export async function refreshDualStockCache() {
       method: "POST",
       body: JSON.stringify({ tickers: [st.ticker], interval: "both", force_refresh: true }),
     });
-    showToast(`Updated 1d & 1h cache for ${st.ticker} (${res.result?.rows || "ok"})`);
-    await openStockDetail(st.ticker, AppState.selectedPredictionId);
+    showToast(`Updated 1d & 1h cache for ${st.ticker} (${res?.result?.rows ?? "ok"})`);
+    if (navSeq === AppState.navigationSeq) {
+      await openStockDetail(st.ticker, AppState.selectedPredictionId);
+    }
   } catch (err) {
     showToast(`Dual cache refresh failed: ${err.message}`, true);
   } finally {
@@ -160,6 +177,45 @@ export function getSelectedPrediction() {
   const st = AppState.currentStock;
   if (!st || !st.predictions) return null;
   return st.predictions.find((p) => p.id === AppState.selectedPredictionId) || null;
+}
+
+export function renderDetailSessionInfoPill() {
+  const sessPill = document.getElementById("detailSessionInfoPill");
+  if (!sessPill) return;
+
+  const st = AppState.currentStock;
+  const activePred = getSelectedPrediction() || (st?.predictions && st.predictions[0]) || null;
+  const sess = activePred?.session_info || activePred?.summary?.session_info || activePred?.cone?.session_info || {};
+  const ensAgr =
+    activePred?.ensemble_agreement ??
+    activePred?.ensemble_sign_agreement ??
+    activePred?.summary?.ensemble_sign_agreement ??
+    activePred?.cone?.ensemble_sign_agreement ??
+    activePred?.ensemble_info?.agreement;
+  const remFracVal = sess.remaining_session_fraction ?? sess.rem_session_frac;
+  const sessRem =
+    remFracVal !== undefined && remFracVal !== null
+      ? `${Math.round(Number(remFracVal) * 100)}%`
+      : null;
+
+  const parts = [];
+  if (ensAgr !== undefined && ensAgr !== null) {
+    parts.push(`Ensemble Agreement: ${Math.round(Number(ensAgr) * 100)}%`);
+  }
+  if (sessRem) {
+    parts.push(`Remaining Session: ${sessRem}`);
+  }
+  if (sess.intraday_progress) {
+    parts.push(`Session: ${sess.intraday_progress}`);
+  }
+
+  if (parts.length) {
+    sessPill.textContent = parts.join(" • ");
+    sessPill.classList.remove("hidden");
+  } else {
+    sessPill.textContent = "";
+    sessPill.classList.add("hidden");
+  }
 }
 
 export function renderStockDetailView() {
@@ -179,73 +235,55 @@ export function renderStockDetailView() {
   if (companyEl) companyEl.textContent = st.name || st.ticker;
 
   // Update shortlist toggle button state
-  const isPinned = isShortlisted(st.ticker);
-  const shortlistStarEl = document.getElementById("detailShortlistStar");
-  const shortlistToggleBtn = document.getElementById("btnDetailShortlistToggle");
-  if (shortlistStarEl) shortlistStarEl.textContent = isPinned ? "★" : "☆";
-  if (shortlistToggleBtn) {
-    shortlistToggleBtn.classList.toggle("is-shortlisted", isPinned);
-    shortlistToggleBtn.title = isPinned ? `Remove ${st.ticker} from Shortlist` : `Add ${st.ticker} to Shortlist`;
-  }
+  syncShortlistButtonStates(st.ticker);
 
   // Update active timeframe buttons
   document.getElementById("btnTimeframe1D")?.classList.toggle("active", AppState.activeInterval === "1d");
   document.getElementById("btnTimeframe1H")?.classList.toggle("active", AppState.activeInterval === "1h");
 
-  if (st.latest_bar) {
-    const pxEl = document.getElementById("detailLatestPrice");
-    if (pxEl) pxEl.textContent = "$" + Number(st.latest_bar.close).toFixed(2);
+  const pxEl = document.getElementById("detailLatestPrice");
+  const dateEl = document.getElementById("detailLatestDate");
+  const chgEl = document.getElementById("detailLatestChange");
+  const interval = st.interval || AppState.activeInterval || "1d";
+  const intervalLabel = interval.toUpperCase();
 
-    const dateEl = document.getElementById("detailLatestDate");
-    if (dateEl) {
-      const barTimeStr = formatTimestamp(st.latest_bar.timestamp || st.latest_bar.date);
-      dateEl.textContent = `Last bar: ${barTimeStr} (${(st.bars || []).length} bars loaded, ${AppState.activeInterval.toUpperCase()})`;
+  if (st.latest_bar) {
+    if (pxEl) {
+      pxEl.textContent = fmtUsd(st.latest_bar.close, "—");
     }
 
-    const chgEl = document.getElementById("detailLatestChange");
+    if (dateEl) {
+      const barTimeStr = formatTimestamp(st.latest_bar.timestamp || st.latest_bar.date);
+      dateEl.textContent = `Last bar: ${barTimeStr} (${(st.bars || []).length} bars loaded, ${intervalLabel})`;
+    }
+
     if (chgEl) {
-      if (st.day_change_pct !== null && st.day_change_pct !== undefined) {
-        const pct = st.day_change_pct * 100;
+      const hasBarChange = st.bar_change_pct !== null && st.bar_change_pct !== undefined;
+      const hasDayChange = st.day_change_pct !== null && st.day_change_pct !== undefined;
+      const changeVal = interval === "1d"
+        ? (hasDayChange ? st.day_change_pct : (hasBarChange ? st.bar_change_pct : null))
+        : (hasBarChange ? st.bar_change_pct : (hasDayChange ? st.day_change_pct : null));
+      const changeLabel = (interval !== "1d" && hasBarChange) ? interval : "1d";
+      if (changeVal !== null && changeVal !== undefined) {
+        const pct = changeVal * 100;
         chgEl.className = "stock-latest-change " + (pct >= 0 ? "text-bull" : "text-bear");
-        chgEl.textContent = (pct >= 0 ? "+" : "") + pct.toFixed(2) + "% (1d)";
+        chgEl.textContent = (pct >= 0 ? "+" : "") + pct.toFixed(2) + `% (${changeLabel})`;
       } else {
-        chgEl.textContent = "";
+        chgEl.className = "stock-latest-change";
+        chgEl.textContent = "—";
       }
+    }
+  } else {
+    if (pxEl) pxEl.textContent = "—";
+    if (dateEl) dateEl.textContent = `Last bar: — (${(st.bars || []).length} bars loaded, ${intervalLabel})`;
+    if (chgEl) {
+      chgEl.className = "stock-latest-change";
+      chgEl.textContent = "—";
     }
   }
 
   // Update session info pill
-  const activePred = getSelectedPrediction() || (st.predictions && st.predictions[0]) || null;
-  const sessPill = document.getElementById("detailSessionInfoPill");
-  if (sessPill) {
-    const sess = activePred?.session_info || activePred?.summary?.session_info || activePred?.cone?.session_info || {};
-    const ensAgr =
-      activePred?.ensemble_agreement ??
-      activePred?.ensemble_sign_agreement ??
-      activePred?.summary?.ensemble_sign_agreement ??
-      activePred?.cone?.ensemble_sign_agreement ??
-      activePred?.ensemble_info?.agreement;
-    const remFracVal = sess.remaining_session_fraction ?? sess.rem_session_frac;
-    const sessRem = remFracVal !== undefined && remFracVal !== null
-      ? `${Math.round(Number(remFracVal) * 100)}%`
-      : null;
-    const parts = [];
-    if (ensAgr !== undefined && ensAgr !== null) {
-      parts.push(`Ensemble Agreement: ${Math.round(Number(ensAgr) * 100)}%`);
-    }
-    if (sessRem) {
-      parts.push(`Remaining Session: ${sessRem}`);
-    }
-    if (sess.intraday_progress) {
-      parts.push(`Session: ${sess.intraday_progress}`);
-    }
-    if (parts.length) {
-      sessPill.textContent = parts.join(" • ");
-      sessPill.classList.remove("hidden");
-    } else {
-      sessPill.classList.add("hidden");
-    }
-  }
+  renderDetailSessionInfoPill();
 
   renderStockPredictionsSideMenu();
   renderStockChartsAndMilestones();
@@ -324,7 +362,7 @@ export function renderStockPredictionsSideMenu() {
             </div>
           </div>
           <div class="text-muted" style="font-size:11px;">
-            Run #${p.id} • ${formatDate(p.created_at)} • Anchor Px: $${Number(p.anchor_close).toFixed(2)}
+            Run #${p.id} • ${formatDate(p.created_at)} • Anchor Px: ${fmtUsd(p.anchor_close)}
           </div>
           <div class="pred-item-metrics">
             ${horizonGridHtml}
@@ -339,6 +377,7 @@ export function renderStockPredictionsSideMenu() {
 
 export function selectStockPrediction(predId) {
   AppState.selectedPredictionId = Number(predId);
+  renderDetailSessionInfoPill();
   renderStockPredictionsSideMenu();
   renderStockChartsAndMilestones();
 }
@@ -352,6 +391,7 @@ export function renderStockChartsAndMilestones() {
   if (window.StockAppCharts && mCanvas) {
     window.StockAppCharts.renderMarketOverlayChart(mCanvas, {
       bars: st.bars || [],
+      interval: AppState.activeInterval || st.interval || "1d",
       rangeLimit: AppState.chartRange,
       chartMode: AppState.chartMode,
       activePrediction: activePred,
@@ -382,12 +422,12 @@ export function renderStockChartsAndMilestones() {
   const unit = activePred.horizon_unit || activePred.cone?.horizon_unit || "d";
 
   if (mSub) {
-    mSub.textContent = `Overlaying Prediction #${activePred.id} (Anchor Date: ${anchorStr} @ $${Number(activePred.anchor_close).toFixed(2)}) onto ${st.ticker} market price chart.`;
+    mSub.textContent = `Overlaying Prediction #${activePred.id} (Anchor Date: ${anchorStr} @ ${fmtUsd(activePred.anchor_close)}) onto ${st.ticker} market price chart.`;
   }
   if (cSub) {
     const elapsed = activePred.realized?.elapsed_trading_days || 0;
     const unitText = unit === "h" ? "trading hours" : "trading days";
-    cSub.textContent = `Point-in-Time Probability Cone made on ${anchorStr} ($${Number(activePred.anchor_close).toFixed(2)}) vs. actual ${st.ticker} price performance (${elapsed} ${unitText} elapsed).`;
+    cSub.textContent = `Point-in-Time Probability Cone made on ${anchorStr} (${fmtUsd(activePred.anchor_close)}) vs. actual ${st.ticker} price performance (${elapsed} ${unitText} elapsed).`;
   }
 
   const milestones = (activePred.cone && activePred.cone.milestones) || [];
@@ -419,28 +459,28 @@ export function renderStockChartsAndMilestones() {
       }
 
       // 50% Core [25%-75%]
-      const c25Price = p.q25 !== undefined ? `$${Number(p.q25).toFixed(2)}` : "--";
-      const c75Price = p.q75 !== undefined ? `$${Number(p.q75).toFixed(2)}` : "--";
+      const c25Price = fmtUsd(p.q25);
+      const c75Price = fmtUsd(p.q75);
       const c25Ret = fmtPct(r.q25);
       const c75Ret = fmtPct(r.q75);
-      const coreSpread = (r.q25 !== undefined && r.q75 !== undefined)
+      const coreSpread = (isFiniteNumeric(r.q25) && isFiniteNumeric(r.q75))
         ? (Math.exp(Number(r.q75)) - Math.exp(Number(r.q25))) * 100
-        : (m.spread_50 ? Number(m.spread_50) * 100 : null);
+        : (isFiniteNumeric(m.spread_50) ? Number(m.spread_50) * 100 : null);
       const coreSpreadStr = coreSpread !== null ? `${coreSpread.toFixed(2)}% spd` : "";
 
       // 80% Std [10%-90%]
-      const s10Price = p.q10 !== undefined ? `$${Number(p.q10).toFixed(2)}` : "--";
-      const s90Price = p.q90 !== undefined ? `$${Number(p.q90).toFixed(2)}` : "--";
+      const s10Price = fmtUsd(p.q10);
+      const s90Price = fmtUsd(p.q90);
       const s10Ret = fmtPct(r.q10);
       const s90Ret = fmtPct(r.q90);
-      const stdSpread = (r.q10 !== undefined && r.q90 !== undefined)
+      const stdSpread = (isFiniteNumeric(r.q10) && isFiniteNumeric(r.q90))
         ? (Math.exp(Number(r.q90)) - Math.exp(Number(r.q10))) * 100
-        : (m.spread_80 ? Number(m.spread_80) * 100 : null);
+        : (isFiniteNumeric(m.spread_80) ? Number(m.spread_80) * 100 : null);
       const stdSpreadStr = stdSpread !== null ? `${stdSpread.toFixed(2)}% spd` : "";
 
       // 90% Tail [5%-95%]
-      const t05Price = p.q05 !== undefined ? `$${Number(p.q05).toFixed(2)}` : "--";
-      const t95Price = p.q95 !== undefined ? `$${Number(p.q95).toFixed(2)}` : "--";
+      const t05Price = fmtUsd(p.q05);
+      const t95Price = fmtUsd(p.q95);
       const t05Ret = fmtPct(r.q05);
       const t95Ret = fmtPct(r.q95);
 
@@ -450,7 +490,7 @@ export function renderStockChartsAndMilestones() {
         <tr>
           <td class="col-nowrap"><strong>${stepLabel}</strong></td>
           <td class="col-nowrap">${targetDisp}</td>
-          <td class="col-nowrap">$${Number(p.q50).toFixed(2)} (${fmtRetBadge(r.q50)})</td>
+          <td class="col-nowrap">${fmtUsd(p.q50)} (${fmtRetBadge(r.q50)})</td>
           <td class="col-nowrap milestone-band-cell">
             <div class="band-px font-mono"><strong>${c25Price} – ${c75Price}</strong></div>
             <div class="band-sub">
@@ -471,7 +511,7 @@ export function renderStockChartsAndMilestones() {
               <span class="sub-range font-mono" style="opacity:0.85;">(${t05Ret} to ${t95Ret})</span>
             </div>
           </td>
-          <td class="col-nowrap">${m.is_realized && m.actual_close !== null ? `<strong>$${Number(m.actual_close).toFixed(2)}</strong>` : '<span class="text-muted">Unrealized</span>'}</td>
+          <td class="col-nowrap">${m.is_realized && isFiniteNumeric(m.actual_close) ? `<strong>${fmtUsd(m.actual_close)}</strong>` : '<span class="text-muted">Unrealized</span>'}</td>
           <td class="col-nowrap">${m.is_realized ? fmtRetBadge(m.actual_return) : '<span class="text-muted">--</span>'}</td>
           <td class="col-nowrap">${statusBadge}</td>
         </tr>`;
@@ -481,6 +521,7 @@ export function renderStockChartsAndMilestones() {
 
 export async function quickRunPrediction(ticker) {
   if (!ticker) return;
+  const navSeq = AppState.navigationSeq;
   showToast(`Running PatchTST prediction for ${ticker}...`);
   try {
     const res = await apiFetch("/api/predict", {
@@ -489,7 +530,9 @@ export async function quickRunPrediction(ticker) {
     });
     showToast(`Saved prediction #${res.prediction.id} for ${ticker}`);
     await loadOverview();
-    await openStockDetail(ticker, res.prediction.id);
+    if (navSeq === AppState.navigationSeq) {
+      await openStockDetail(ticker, res.prediction.id);
+    }
   } catch (err) {
     showToast(`Prediction failed for ${ticker}: ` + err.message, true);
   }
@@ -498,6 +541,7 @@ export async function quickRunPrediction(ticker) {
 export async function runDetailStockPrediction() {
   const st = AppState.currentStock;
   if (!st) return;
+  const navSeq = AppState.navigationSeq;
   const btn = document.getElementById("btnRunStockPredictNow");
   const rawDate = document.getElementById("detailAsOfDate")?.value?.trim() || "";
   let asOfDate = null;
@@ -512,8 +556,10 @@ export async function runDetailStockPrediction() {
   const mcDropout = Boolean(document.getElementById("detailMcDropout")?.checked);
   const modelRun = document.getElementById("detailModelSelect")?.value || null;
 
-  btn.disabled = true;
-  btn.textContent = "Predicting...";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Predicting...";
+  }
   try {
     const res = await apiFetch("/api/predict", {
       method: "POST",
@@ -531,37 +577,50 @@ export async function runDetailStockPrediction() {
       `Prediction #${res.prediction.id} stored for ${st.ticker} (Anchor: ${formatTimestamp(res.prediction.anchor_timestamp || res.prediction.anchor_date)})`
     );
     await loadOverview();
-    await openStockDetail(st.ticker, res.prediction.id);
+    if (navSeq === AppState.navigationSeq) {
+      await openStockDetail(st.ticker, res.prediction.id);
+    }
   } catch (err) {
     showToast("Prediction error: " + err.message, true);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Run Prediction";
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Run Prediction";
+    }
   }
 }
 
 export async function refreshCurrentStockCache() {
   const st = AppState.currentStock;
   if (!st) return;
+  const navSeq = AppState.navigationSeq;
   const btn = document.getElementById("btnRefreshStockCache");
-  btn.disabled = true;
-  btn.textContent = "Updating via data_loader.py...";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Updating via data_loader.py...";
+  }
   try {
     const res = await apiFetch("/api/cache/refresh", {
       method: "POST",
       body: JSON.stringify({ tickers: [st.ticker], force_refresh: false, interval: AppState.activeInterval || "1d" }),
     });
-    showToast(`Updated Parquet cache for ${st.ticker} (${res.result.rows || 0} rows)`);
-    await openStockDetail(st.ticker, AppState.selectedPredictionId);
+    const rows = res?.result?.rows ?? 0;
+    showToast(`Updated Parquet cache for ${st.ticker} (${rows} rows)`);
+    if (navSeq === AppState.navigationSeq) {
+      await openStockDetail(st.ticker, AppState.selectedPredictionId);
+    }
   } catch (err) {
     showToast("Cache refresh failed: " + err.message, true);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Update Cache (data_loader.py)";
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Update Cache (data_loader.py)";
+    }
   }
 }
 
 export async function submitPredictModal() {
+  const navSeq = AppState.navigationSeq;
   const btn = document.getElementById("btnSubmitPredictModal");
   const ticker = document.getElementById("modalPredictTicker").value.trim().toUpperCase();
   const rawDate = document.getElementById("modalPredictAsOfDate")?.value?.trim() || "";
@@ -583,8 +642,10 @@ export async function submitPredictModal() {
     return;
   }
 
-  btn.disabled = true;
-  btn.textContent = "Running Prediction...";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Running Prediction...";
+  }
   try {
     const res = await apiFetch("/api/predict", {
       method: "POST",
@@ -598,14 +659,18 @@ export async function submitPredictModal() {
         interval: AppState.activeInterval || "1d",
       }),
     });
-    document.getElementById("predictModal").classList.add("hidden");
+    document.getElementById("predictModal")?.classList.add("hidden");
     showToast(`Stored prediction #${res.prediction.id} for ${ticker}`);
     await loadOverview();
-    await openStockDetail(ticker, res.prediction.id);
+    if (navSeq === AppState.navigationSeq) {
+      await openStockDetail(ticker, res.prediction.id);
+    }
   } catch (err) {
     showToast("Prediction error: " + err.message, true);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Run & Store Prediction";
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Run & Store Prediction";
+    }
   }
 }

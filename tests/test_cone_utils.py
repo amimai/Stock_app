@@ -313,6 +313,9 @@ class TestBuildConeAndSummary(unittest.TestCase):
             self.assertLessEqual(entry["spread_50"], entry["spread_80"])
             self.assertLessEqual(entry["spread_80"], entry["spread_90"])
 
+        self.assertEqual(cone["milestones"][0]["returns"]["q05"], -0.07)
+        self.assertEqual(cone["milestones"][0]["returns"]["q95"], 0.08)
+
         self.assertGreaterEqual(summary["volatility_spread_2d"], 0.0)
         self.assertGreater(summary["skew_2d"], 0.0)
 
@@ -505,6 +508,12 @@ class TestHourlyAndT0ConeSupport(unittest.TestCase):
         self.assertEqual(m0["step"], 0)
         self.assertTrue(m0["is_realized"])
         self.assertEqual(m0["actual_close"], 150.0)
+        self.assertEqual(ms[1]["actual_close"], 151.0)
+
+        daily_cone = enriched["cone"]["daily_cone"]
+        self.assertEqual(len(daily_cone), 2)
+        self.assertEqual([p["step"] for p in daily_cone], [0, 1])
+        self.assertEqual([p["date"] for p in daily_cone], ["2026-03-02", "2026-03-03"])
 
     def test_build_cone_and_summary_hourly_horizon(self) -> None:
         milestones = [1, 2, 4, 8]
@@ -583,8 +592,187 @@ class TestHourlyAndT0ConeSupport(unittest.TestCase):
         enriched = enrich_prediction_with_realized(pred, df, lightweight=False)
         self.assertTrue(enriched["realized"]["has_data"])
         daily_cone = enriched["cone"]["daily_cone"]
-        self.assertGreater(len(daily_cone), 0)
-        self.assertIn("timestamp", daily_cone[0])
+        self.assertGreaterEqual(len(daily_cone), 2)
+        self.assertEqual(daily_cone[0]["timestamp"], "2026-03-02T10:30:00")
+        self.assertEqual(daily_cone[1]["timestamp"], "2026-03-02T11:30:00")
+        self.assertEqual(enriched["cone"]["milestones"][0]["actual_close"], 102.0)
+
+    def test_daily_cone_omits_timestamp_matching_1d_bars(self) -> None:
+        from stock_app.market_data import MarketDataService
+
+        dates = pd.bdate_range("2026-03-02", periods=6)
+        closes = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+        df_1d = pd.DataFrame(
+            {
+                "Open": [c - 0.5 for c in closes],
+                "High": [c + 1.0 for c in closes],
+                "Low": [c - 1.0 for c in closes],
+                "Close": closes,
+                "Volume": [10000] * len(closes),
+            },
+            index=dates,
+        )
+
+        pred_1d = {
+            "anchor_date": "2026-03-02",
+            "anchor_close": 100.0,
+            "horizon_unit": "d",
+            "cone": {
+                "horizon_unit": "d",
+                "milestones": [
+                    {
+                        "step": 1,
+                        "horizon_days": 1,
+                        "horizon_key": "1d",
+                        "prices": {"q10": 98.0, "q50": 101.0, "q90": 104.0},
+                        "returns": {"q10": -0.02, "q50": 0.01, "q90": 0.04},
+                    },
+                    {
+                        "step": 5,
+                        "horizon_days": 5,
+                        "horizon_key": "5d",
+                        "prices": {"q10": 95.0, "q50": 105.0, "q90": 115.0},
+                        "returns": {"q10": -0.05, "q50": 0.05, "q90": 0.15},
+                    },
+                ],
+            },
+        }
+
+        enriched = enrich_prediction_with_realized(pred_1d, df_1d, lightweight=False)
+        bars_1d = MarketDataService.__new__(MarketDataService).serialize_ohlcv_bars(
+            df_1d, interval="1d"
+        )
+        bar_keys_1d = {b.get("timestamp") or b.get("date") for b in bars_1d}
+
+        daily_cone = enriched["cone"]["daily_cone"]
+        self.assertEqual(len(daily_cone), 6)
+        for pt in daily_cone:
+            self.assertNotIn("timestamp", pt)
+            self.assertIn(pt["date"], bar_keys_1d)
+
+        context_bars = enriched["context_bars"]
+        self.assertGreater(len(context_bars), 0)
+        for cb in context_bars:
+            self.assertNotIn("timestamp", cb)
+            self.assertIn(cb["date"], bar_keys_1d)
+
+        for m in enriched["cone"]["milestones"]:
+            self.assertIsNone(m["target_timestamp"])
+            self.assertIn(m["target_date"], bar_keys_1d)
+
+    def test_dual_1d_1h_cone_omits_daily_timestamp_preserves_anchor_timestamp(self) -> None:
+        dates = pd.bdate_range("2026-03-02", periods=7)
+        closes = [150.0, 151.0, 153.0, 155.0, 157.0, 159.0, 161.0]
+        df_1d = pd.DataFrame(
+            {
+                "Open": [c - 0.5 for c in closes],
+                "High": [c + 1.0 for c in closes],
+                "Low": [c - 1.0 for c in closes],
+                "Close": closes,
+                "Volume": [100000] * len(closes),
+            },
+            index=dates,
+        )
+
+        anchor_ts = "2026-03-02T15:30:00+00:00"
+        pred_dual = {
+            "anchor_date": "2026-03-02",
+            "anchor_timestamp": anchor_ts,
+            "anchor_close": 150.0,
+            "horizon_unit": "d",
+            "cone": {
+                "horizon_unit": "d",
+                "anchor_timestamp": anchor_ts,
+                "milestones": [
+                    {
+                        "step": s,
+                        "horizon_days": s,
+                        "horizon_key": f"{s}d",
+                        "prices": {"q10": 148.0, "q50": 150.0 + s, "q90": 155.0 + s},
+                        "returns": {"q10": -0.013, "q50": 0.005 * s, "q90": 0.03 + 0.005 * s},
+                    }
+                    for s in [0, 1, 2, 3, 5]
+                ],
+            },
+        }
+
+        enriched = enrich_prediction_with_realized(pred_dual, df_1d, lightweight=False)
+        self.assertEqual(enriched["anchor_timestamp"], anchor_ts)
+        self.assertEqual(enriched["cone"]["anchor_timestamp"], anchor_ts)
+        for pt in enriched["cone"]["daily_cone"]:
+            self.assertNotIn("timestamp", pt)
+            self.assertEqual(len(pt["date"]), 10)
+        for cb in enriched["context_bars"]:
+            self.assertNotIn("timestamp", cb)
+        for m in enriched["cone"]["milestones"]:
+            self.assertIsNone(m["target_timestamp"])
+
+    def test_hourly_cone_preserves_timestamp_matching_1h_bars(self) -> None:
+        from stock_app.market_data import MarketDataService
+
+        timestamps = pd.date_range("2026-03-02 09:30:00", periods=6, freq="h")
+        closes = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+        df_1h = pd.DataFrame(
+            {
+                "Open": [c - 0.2 for c in closes],
+                "High": [c + 0.5 for c in closes],
+                "Low": [c - 0.5 for c in closes],
+                "Close": closes,
+                "Volume": [5000] * len(closes),
+            },
+            index=timestamps,
+        )
+
+        pred_1h = {
+            "anchor_date": "2026-03-02",
+            "anchor_timestamp": "2026-03-02T10:30:00",
+            "anchor_close": 101.0,
+            "horizon_unit": "h",
+            "cone": {
+                "horizon_unit": "h",
+                "anchor_timestamp": "2026-03-02T10:30:00",
+                "milestones": [
+                    {
+                        "step": 1,
+                        "horizon_days": 1,
+                        "horizon_key": "1h",
+                        "horizon_unit": "h",
+                        "prices": {"q10": 100.0, "q50": 102.0, "q90": 104.0},
+                        "returns": {"q10": -0.01, "q50": 0.01, "q90": 0.03},
+                    },
+                    {
+                        "step": 3,
+                        "horizon_days": 3,
+                        "horizon_key": "3h",
+                        "horizon_unit": "h",
+                        "prices": {"q10": 99.0, "q50": 104.0, "q90": 108.0},
+                        "returns": {"q10": -0.02, "q50": 0.03, "q90": 0.07},
+                    },
+                ],
+            },
+        }
+
+        enriched = enrich_prediction_with_realized(pred_1h, df_1h, lightweight=False)
+        bars_1h = MarketDataService.__new__(MarketDataService).serialize_ohlcv_bars(
+            df_1h, interval="1h"
+        )
+        bar_ts_1h = {b["timestamp"] for b in bars_1h}
+
+        daily_cone = enriched["cone"]["daily_cone"]
+        self.assertEqual(len(daily_cone), 4)
+        for pt in daily_cone:
+            self.assertIn("timestamp", pt)
+            self.assertIn(pt["timestamp"], bar_ts_1h)
+
+        context_bars = enriched["context_bars"]
+        self.assertGreater(len(context_bars), 0)
+        for cb in context_bars:
+            self.assertIn("timestamp", cb)
+            self.assertIn(cb["timestamp"], bar_ts_1h)
+
+        for m in enriched["cone"]["milestones"]:
+            self.assertIsNotNone(m["target_timestamp"])
+            self.assertIn(m["target_timestamp"], bar_ts_1h)
 
 
 if __name__ == "__main__":

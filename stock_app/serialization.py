@@ -46,7 +46,7 @@ def sanitize_for_json(obj: Any) -> Any:
     if isinstance(obj, np.bool_):
         return bool(obj)
     if isinstance(obj, np.ndarray):
-        return [sanitize_for_json(v) for v in obj.tolist()]
+        return sanitize_for_json(obj.tolist())
     try:
         if pd.isna(obj):
             return None

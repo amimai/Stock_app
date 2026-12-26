@@ -6,12 +6,13 @@ separately from the ML_stock repository.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from stock_app.config import DB_PATH
 from stock_app.cones import to_yyyy_mm_dd
@@ -29,13 +30,27 @@ class StockAppDatabase:
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA journal_mode = WAL;")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        """Context manager that commits/rolls back and always closes the SQLite connection."""
+        conn = self._connect()
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS screening_runs (
@@ -242,13 +257,13 @@ class StockAppDatabase:
 
     def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
         """Retrieves a persistent setting value from the app_settings table."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
             return row["value"] if row else default
 
     def set_setting(self, key: str, value: str) -> None:
         """Stores or updates a persistent setting in the app_settings table."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO app_settings (key, value) VALUES (?, ?)
@@ -363,7 +378,7 @@ class StockAppDatabase:
         hunit = horizon_unit or "d"
         ensemble_json_str = safe_json_dumps(ensemble) if ensemble is not None else None
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO predictions (
@@ -438,7 +453,7 @@ class StockAppDatabase:
         hunit = horizon_unit or "d"
         ensemble_json_str = safe_json_dumps(ensemble) if ensemble is not None else None
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO screening_runs (
@@ -546,7 +561,7 @@ class StockAppDatabase:
         where_sql = f"WHERE {' AND '.join(clauses)}"
         params.append(int(limit))
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM predictions
@@ -559,14 +574,14 @@ class StockAppDatabase:
             return [self._row_to_prediction(r) for r in rows]
 
     def get_prediction_by_id(self, pred_id: int) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM predictions WHERE id = ?", (int(pred_id),)
             ).fetchone()
             return self._row_to_prediction(row) if row else None
 
     def delete_prediction(self, pred_id: int) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 "DELETE FROM predictions WHERE id = ?", (int(pred_id),)
             )
@@ -574,7 +589,7 @@ class StockAppDatabase:
             return cur.rowcount > 0
 
     def delete_screening_run(self, run_id: int) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 "DELETE FROM predictions WHERE screen_run_id = ?", (int(run_id),)
             )
@@ -605,7 +620,7 @@ class StockAppDatabase:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             query = f"""
             WITH base AS (
                 SELECT *
@@ -709,7 +724,7 @@ class StockAppDatabase:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM predictions
@@ -744,7 +759,7 @@ class StockAppDatabase:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(int(limit))
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT
@@ -811,7 +826,7 @@ class StockAppDatabase:
 
     def get_screening_run(self, run_id: int) -> Optional[Dict[str, Any]]:
         """Returns full details of a specific screening call."""
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM screening_runs WHERE id = ?", (int(run_id),)
             ).fetchone()
@@ -877,7 +892,7 @@ class StockAppDatabase:
         where_pred = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         where_screen = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             total_preds = conn.execute(
                 f"SELECT COUNT(*) FROM predictions {where_pred}", tuple(params)
             ).fetchone()[0]
@@ -1009,7 +1024,7 @@ class StockAppDatabase:
         members_val = members if members is not None else []
         is_pinned_int = 1 if is_pinned else 0
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO model_configs (
@@ -1053,7 +1068,7 @@ class StockAppDatabase:
             return self._row_to_model_config(row)
 
     def get_model_config(self, config_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM model_configs WHERE config_id = ?", (config_id,)
             ).fetchone()
@@ -1068,7 +1083,7 @@ class StockAppDatabase:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM model_configs
@@ -1080,7 +1095,7 @@ class StockAppDatabase:
             return [self._row_to_model_config(r) for r in rows]
 
     def delete_model_config(self, config_id: str) -> bool:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             row = conn.execute(
                 "SELECT kind FROM model_configs WHERE config_id = ?", (config_id,)
             ).fetchone()
@@ -1114,7 +1129,7 @@ class StockAppDatabase:
         ranking_mode: str = "q50",
         risk_free_rate: float = 0.04,
         eval_source: str = "rolling_backtest",
-        position_mode: str = "long_only",
+        position_mode: Optional[str] = None,
         long_k: Optional[int] = None,
         short_k: int = 0,
         short_borrow_rate: float = 0.005,
@@ -1127,9 +1142,14 @@ class StockAppDatabase:
         eff_mode = str(screen_mode or ("multi_pass" if eff_passes > 1 else "single")).strip()
         eff_long_k = int(top_k) if long_k is None else max(0, int(long_k))
         eff_short_k = max(0, int(short_k or 0))
-        eff_pos_mode = str(position_mode or ("long_short" if (eff_long_k > 0 and eff_short_k > 0) else ("short_only" if eff_short_k > 0 else "long_only"))).strip()
+        raw_pos_mode = str(position_mode).strip() if position_mode is not None else ""
+        eff_pos_mode = raw_pos_mode or (
+            "long_short"
+            if (eff_long_k > 0 and eff_short_k > 0)
+            else ("short_only" if eff_short_k > 0 else "long_only")
+        )
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO model_evaluations (
@@ -1174,7 +1194,7 @@ class StockAppDatabase:
             return self._row_to_model_evaluation(row)
 
     def get_latest_evaluations_map(self) -> Dict[str, Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 """
                 WITH ranked AS (
@@ -1194,7 +1214,7 @@ class StockAppDatabase:
     def get_model_evaluations(
         self, config_id: str, limit: int = 20
     ) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM model_evaluations
@@ -1214,13 +1234,13 @@ class StockAppDatabase:
         universe: Optional[str] = None,
         anchor_price: Optional[float] = None,
         source_config_id: Optional[str] = None,
-        note: str = "",
+        note: Optional[str] = None,
         tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         ticker_clean = ticker.upper().strip()
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             existing = conn.execute(
                 "SELECT * FROM shortlist WHERE ticker = ?", (ticker_clean,)
             ).fetchone()
@@ -1261,7 +1281,7 @@ class StockAppDatabase:
                 final_source = (
                     source_config_id if source_config_id is not None else existing["source_config_id"]
                 )
-                final_note = note if note != "" else (existing["note"] or "")
+                final_note = note if note is not None else (existing["note"] or "")
                 final_tags = (
                     tags
                     if tags is not None
@@ -1297,7 +1317,7 @@ class StockAppDatabase:
             return self._row_to_shortlist(row)
 
     def list_shortlist(self) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM shortlist
@@ -1308,7 +1328,7 @@ class StockAppDatabase:
 
     def remove_shortlist_item(self, ticker: str) -> bool:
         ticker_clean = ticker.upper().strip()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 "DELETE FROM shortlist WHERE ticker = ?", (ticker_clean,)
             )
