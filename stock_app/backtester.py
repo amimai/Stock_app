@@ -78,6 +78,19 @@ try:
         LEGACY_FEATURE_COLUMNS,
         FeatureExtractor,
     )
+    try:
+        from src.features import (
+            CLEAN_EXTENDED_FEATURE_COLUMNS,
+            V4_TIER1_FEATURE_COLUMNS,
+            V4_TIER2_FEATURE_COLUMNS,
+        )
+    except Exception:
+        CLEAN_EXTENDED_FEATURE_COLUMNS = [
+            c for c in EXTENDED_FEATURE_COLUMNS
+            if c not in ("universe_excess_1d", "universe_excess_5d")
+        ]
+        V4_TIER1_FEATURE_COLUMNS = list(CLEAN_EXTENDED_FEATURE_COLUMNS)
+        V4_TIER2_FEATURE_COLUMNS = list(CLEAN_EXTENDED_FEATURE_COLUMNS)
     from src.losses import compute_backtest_metrics, compute_quantile_metrics
     from src.metadata import StockMetadataRegistry
     from src.models.market_query import MarketQueryPatchTST
@@ -90,6 +103,9 @@ except Exception:
     UniverseDataStore = None  # type: ignore
     create_dual_res_calendar_splits = None  # type: ignore
     EXTENDED_FEATURE_COLUMNS = [f"feat_{i}" for i in range(30)]  # type: ignore
+    CLEAN_EXTENDED_FEATURE_COLUMNS = [f"feat_{i}" for i in range(28)]  # type: ignore
+    V4_TIER1_FEATURE_COLUMNS = [f"feat_{i}" for i in range(36)]  # type: ignore
+    V4_TIER2_FEATURE_COLUMNS = [f"feat_{i}" for i in range(41)]  # type: ignore
     FEATURE_COLUMNS = [f"feat_{i}" for i in range(20)]  # type: ignore
     ISOLATED_FEATURE_COLUMNS = [f"feat_{i}" for i in range(16)]  # type: ignore
     LEGACY_FEATURE_COLUMNS = [f"feat_{i}" for i in range(10)]  # type: ignore
@@ -99,6 +115,25 @@ except Exception:
     StockMetadataRegistry = None  # type: ignore
     MarketQueryPatchTST = None  # type: ignore
     PatchTST = None  # type: ignore
+
+SUPERSET_FEATURE_COLUMNS: List[str] = list(
+    dict.fromkeys(
+        list(EXTENDED_FEATURE_COLUMNS)
+        + list(CLEAN_EXTENDED_FEATURE_COLUMNS)
+        + list(V4_TIER1_FEATURE_COLUMNS)
+        + list(V4_TIER2_FEATURE_COLUMNS)
+    )
+)
+
+_FEATURE_SET_COLUMNS: Dict[str, List[str]] = {
+    "legacy": list(LEGACY_FEATURE_COLUMNS),
+    "isolated": list(ISOLATED_FEATURE_COLUMNS),
+    "standard": list(FEATURE_COLUMNS),
+    "v3_clean": list(CLEAN_EXTENDED_FEATURE_COLUMNS),
+    "extended": list(EXTENDED_FEATURE_COLUMNS),
+    "v4_tier1": list(V4_TIER1_FEATURE_COLUMNS),
+    "v4_tier2": list(V4_TIER2_FEATURE_COLUMNS),
+}
 
 logger = logging.getLogger(__name__)
 
@@ -392,19 +427,26 @@ class RollingBacktester:
         tickers: Optional[List[str]] = None,
         force_rebuild: bool = False,
         job_ctx: Optional[Any] = None,
+        required_feature_cols: Optional[List[str]] = None,
     ) -> Any:
-        """Builds the shared UniverseDataStore ONCE (EXTENDED 30-feature columns, superset milestones).
+        """Builds the shared UniverseDataStore ONCE (superset daily feature columns, superset milestones).
 
         Uses ``FeatureExtractor.transform_universe`` so cross-sectional features (ranks, sector/universe
-        excess, beta, dollar-volume rank, ...) match training. All 10/16/20/30-feature models and all
-        milestone sets are evaluated from this single store (per-model views are built lazily).
+        excess, beta, dollar-volume rank, v4_tier1/v4_tier2 indicators, ...) match training. All
+        10/16/20/28/30/36/41-feature models and all milestone sets are evaluated from this single store
+        (per-model views are built lazily). If a checkpoint requests a column not present in a cached
+        store, the store is rebuilt with the union of existing and required columns.
         """
         if UniverseDataStore is None or FeatureExtractor is None:
             return None
 
         with self._lock:
-            if not force_rebuild and self._shared_store is not None:
-                return self._shared_store
+            cached_store = self._shared_store
+        if not force_rebuild and cached_store is not None:
+            if not required_feature_cols or set(required_feature_cols).issubset(
+                getattr(cached_store, "feature_cols", ())
+            ):
+                return cached_store
 
         loader = self.market_data.loader
         if tickers:
@@ -437,7 +479,18 @@ class RollingBacktester:
 
         superset_milestones = list(self.SUPERSET_MILESTONES)
         target_cols = [f"target_ret_{m}" for m in superset_milestones]
-        feature_cols = list(EXTENDED_FEATURE_COLUMNS)
+        cached_cols = (
+            list(getattr(cached_store, "feature_cols", ()) or ())
+            if cached_store is not None
+            else []
+        )
+        feature_cols = list(
+            dict.fromkeys(
+                list(SUPERSET_FEATURE_COLUMNS)
+                + cached_cols
+                + list(required_feature_cols or ())
+            )
+        )
 
         store = UniverseDataStore(feature_cols=feature_cols, target_cols=target_cols)
         extractor = FeatureExtractor(
@@ -617,20 +670,31 @@ class RollingBacktester:
     def _infer_feature_cols_for_checkpoint(
         self,
         hp: Dict[str, Any],
-        model: torch.nn.Module,
+        model: Optional[torch.nn.Module],
     ) -> List[str]:
         """Determines required feature column subset for a checkpoint."""
         if hp.get("feature_cols"):
             return list(hp["feature_cols"])
+        fset = str(hp.get("feature_set") or "").strip().lower()
+        if fset and fset in _FEATURE_SET_COLUMNS:
+            return list(_FEATURE_SET_COLUMNS[fset])
         num_f = hp.get("num_features")
-        if num_f is None and hasattr(model, "revin") and hasattr(model.revin, "affine_weight"):
+        if num_f is None and model is not None and hasattr(model, "revin") and hasattr(model.revin, "affine_weight"):
             num_f = int(model.revin.affine_weight.shape[-1])
         if num_f == len(LEGACY_FEATURE_COLUMNS):
             return list(LEGACY_FEATURE_COLUMNS)
         if num_f == len(ISOLATED_FEATURE_COLUMNS):
             return list(ISOLATED_FEATURE_COLUMNS)
+        if num_f == len(FEATURE_COLUMNS):
+            return list(FEATURE_COLUMNS)
+        if num_f == len(CLEAN_EXTENDED_FEATURE_COLUMNS):
+            return list(CLEAN_EXTENDED_FEATURE_COLUMNS)
         if num_f == len(EXTENDED_FEATURE_COLUMNS):
             return list(EXTENDED_FEATURE_COLUMNS)
+        if num_f == len(V4_TIER1_FEATURE_COLUMNS):
+            return list(V4_TIER1_FEATURE_COLUMNS)
+        if num_f == len(V4_TIER2_FEATURE_COLUMNS):
+            return list(V4_TIER2_FEATURE_COLUMNS)
         return list(FEATURE_COLUMNS)
 
     @staticmethod
@@ -748,7 +812,13 @@ class RollingBacktester:
 
         view = self._get_model_store_view(store, milestones)
         model_feature_cols = self._infer_feature_cols_for_checkpoint(hp, model)
-        col_indices = [store.feature_cols.index(c) for c in model_feature_cols]
+        store_cols = list(getattr(store, "feature_cols", ()) or ())
+        missing_cols = [c for c in model_feature_cols if c not in store_cols]
+        if missing_cols:
+            raise ValueError(
+                f"Shared UniverseDataStore is missing required model feature columns: {missing_cols}"
+            )
+        col_indices = [store_cols.index(c) for c in model_feature_cols]
 
         q_count = len(store.tickers) if full_universe else int(queries_per_date)
         market_k = int(hp.get("market_context_size", 64))
@@ -1428,7 +1498,15 @@ class RollingBacktester:
 
         store = None
         if not is_dual:
-            store = self.get_or_build_shared_universe_store(force_rebuild=False, job_ctx=job_ctx)
+            req_feature_cols = self._infer_feature_cols_for_checkpoint(
+                getattr(screener, "hp", {}) or {},
+                getattr(screener, "model", None),
+            )
+            store = self.get_or_build_shared_universe_store(
+                force_rebuild=False,
+                job_ctx=job_ctx,
+                required_feature_cols=req_feature_cols,
+            )
             if store is None:
                 raise RuntimeError("Failed to build UniverseDataStore for rolling backtester.")
 
