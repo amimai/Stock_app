@@ -461,7 +461,7 @@ class RollingBacktester:
         for i, sym in enumerate(target_tickers):
             if job_ctx is not None and hasattr(job_ctx, "update") and i % 100 == 0:
                 job_ctx.update(
-                    progress=int(5 + (i / total_t) * 20),
+                    progress=0.05 + (i / total_t) * 0.20,
                     message=f"Loading universe data {i}/{total_t}...",
                 )
             try:
@@ -499,7 +499,7 @@ class RollingBacktester:
             target_cols=target_cols,
         )
         if job_ctx is not None and hasattr(job_ctx, "update"):
-            job_ctx.update(progress=28, message=f"Featurizing {len(raw_dfs)} tickers (cross-sectional)...")
+            job_ctx.update(progress=0.28, message=f"Featurizing {len(raw_dfs)} tickers (cross-sectional)...")
         feat_dfs = extractor.transform_universe(
             raw_dfs, include_targets=True, meta_registry=store.meta_registry
         )
@@ -1585,7 +1585,7 @@ class RollingBacktester:
                 if hasattr(job_ctx, "update"):
                     cohort_lbl = f"{int(round(cf_use * 100))}% sub-cohort"
                     job_ctx.update(
-                        progress=int(15 + (p_idx / eff_passes) * 65),
+                        progress=0.15 + (p_idx / eff_passes) * 0.65,
                         message=f"Multi-pass backtest pass {p_idx + 1}/{eff_passes} ({cohort_lbl})...",
                     )
             p_arr, t_arr, d_arr, k_arr = self._run_raw_pass_with_oom_recovery(
@@ -1890,7 +1890,7 @@ class RollingBacktester:
 
         if not loaded_from_cache:
             if job_ctx and hasattr(job_ctx, "update"):
-                job_ctx.update(progress=10, message=f"Running backtest inference for {resolved_id}...")
+                job_ctx.update(progress=0.10, message=f"Running backtest inference for {resolved_id}...")
             raw_preds, raw_targets, sample_dates, sample_tickers, hit_rates, sign_consistency, short_hit_rates = (
                 self._compute_single_or_multipass_predictions(
                     screener=screener,
@@ -2593,7 +2593,7 @@ class RollingBacktester:
         member_evals: List[Dict[str, Any]] = []
         for i, r_id in enumerate(member_run_ids):
             if job_ctx and hasattr(job_ctx, "update"):
-                pct = int((i / M) * 40)
+                pct = (i / M) * 0.40
                 job_ctx.update(progress=pct, message=f"Evaluating constituent {i+1}/{M} ({r_id})...")
             cached_ev = precomputed_evals.get(r_id) if precomputed_evals is not None else None
             if (
@@ -2628,7 +2628,7 @@ class RollingBacktester:
                     short_k=eff_short_k,
                     short_borrow_rate=eff_borrow,
                     compare_long_short=False,
-                    compute_diagnostics=not _is_comparison_subrun,
+                    compute_diagnostics=bool(compute_diagnostics and not _is_comparison_subrun),
                 )
             member_evals.append(ev)
 
@@ -3425,7 +3425,7 @@ class RollingBacktester:
 
         ens_ticker_diag: Dict[str, Any] = {"rows": [], "summary": {"per_horizon": {}}}
         preview_ticker_token: Optional[str] = None
-        if not _is_comparison_subrun:
+        if compute_diagnostics and not _is_comparison_subrun:
             ens_ticker_diag = compute_ticker_diagnostics(
                 y_pred=blended_eval,
                 y_true=aligned_targets,
@@ -3448,7 +3448,7 @@ class RollingBacktester:
                 self._cache_preview_ticker_rows(preview_ticker_token, ens_ticker_diag["rows"])
 
         constituent_attribution: Optional[Dict[str, Any]] = None
-        if not _is_comparison_subrun and M >= 2:
+        if compute_diagnostics and not _is_comparison_subrun and M >= 2:
             # Compute constituent attribution on the aligned (dates, tickers, targets) grid over a common horizon
             attr_m = int(primary_h[:-1]) if primary_h[:-1].isdigit() else common_ms[0]
             eligible_members = [
@@ -4145,6 +4145,7 @@ class RollingBacktester:
                     short_k=short_k,
                     short_borrow_rate=short_borrow_rate,
                     compare_long_short=bool(compare_long_short and r_id in requested_singles_set),
+                    compute_diagnostics=compute_diagnostics,
                 )
                 precomputed_evals[r_id] = ev
                 if r_id in requested_singles_set:
@@ -4188,7 +4189,7 @@ class RollingBacktester:
                         "notes": cfg.get("notes", ""),
                         "is_pinned": cfg.get("is_pinned", False),
                     },
-                    force_recompute=False,
+                    force_recompute=force_recompute,
                     job_ctx=None,
                     precomputed_evals=precomputed_evals,
                     screen_mode=screen_mode,
@@ -4201,6 +4202,7 @@ class RollingBacktester:
                     short_k=short_k,
                     short_borrow_rate=short_borrow_rate,
                     compare_long_short=compare_long_short,
+                    compute_diagnostics=compute_diagnostics,
                 )
                 results[cid] = sanitize_for_json(ens_ev)
             except Exception as exc:
@@ -4255,7 +4257,7 @@ class RollingBacktester:
         compute_diagnostics: bool = True,
     ) -> Dict[str, Any]:
         """Re-evaluates every saved ensemble config + designated/available checkpoints."""
-        def _update(pct: int, msg: str) -> None:
+        def _update(pct: float, msg: str) -> None:
             if job_ctx is not None and hasattr(job_ctx, "check_cancelled"):
                 job_ctx.check_cancelled()
             if job_ctx is not None and hasattr(job_ctx, "update"):
@@ -4300,7 +4302,7 @@ class RollingBacktester:
                 logger.debug("Skipping unavailable checkpoint %s", r)
 
         total_steps = len(unique_ids) + len(saved_configs)
-        _update(2, f"Building shared universe store once for {len(unique_ids)} checkpoints...")
+        _update(0.02, f"Building shared universe store once for {len(unique_ids)} checkpoints...")
         has_1d_member = False
         for r in unique_ids:
             try:
@@ -4315,7 +4317,7 @@ class RollingBacktester:
         single_results: Dict[str, Any] = {}
         errors: Dict[str, str] = {}
         for idx, r_id in enumerate(unique_ids):
-            _update(int(30 + (idx / max(1, total_steps)) * 55), f"Retesting checkpoint {idx + 1}/{len(unique_ids)} ({r_id})...")
+            _update(0.30 + (idx / max(1, total_steps)) * 0.55, f"Retesting checkpoint {idx + 1}/{len(unique_ids)} ({r_id})...")
             try:
                 ev = self.evaluate_single_model(
                     db=db, run_id=r_id, trading_days=trading_days, queries_per_date=queries_per_date,
@@ -4325,6 +4327,7 @@ class RollingBacktester:
                     compare_single_vs_multipass=compare_single_vs_multipass,
                     long_k=long_k, short_k=short_k, short_borrow_rate=short_borrow_rate,
                     compare_long_short=compare_long_short,
+                    compute_diagnostics=compute_diagnostics,
                 )
                 single_results[r_id] = ev
             except Exception as exc:
@@ -4335,7 +4338,7 @@ class RollingBacktester:
 
         ensemble_results: List[Dict[str, Any]] = []
         for idx, cfg in enumerate(saved_configs):
-            _update(int(85 + (idx / max(1, len(saved_configs))) * 13), f"Retesting ensemble {idx + 1}/{len(saved_configs)} ({cfg.get('name')})...")
+            _update(0.85 + (idx / max(1, len(saved_configs))) * 0.13, f"Retesting ensemble {idx + 1}/{len(saved_configs)} ({cfg.get('name')})...")
             try:
                 mode = cfg.get("optimizer_mode") or "composite_ic_calib"
                 ens_ev = self.preview_or_evaluate_ensemble(
@@ -4353,7 +4356,7 @@ class RollingBacktester:
                         "notes": cfg.get("notes", ""),
                         "is_pinned": cfg.get("is_pinned", False),
                     },
-                    force_recompute=False,
+                    force_recompute=force_recompute,
                     job_ctx=None,
                     precomputed_evals=single_results,
                     screen_mode=screen_mode,
@@ -4366,6 +4369,7 @@ class RollingBacktester:
                     short_k=short_k,
                     short_borrow_rate=short_borrow_rate,
                     compare_long_short=compare_long_short,
+                    compute_diagnostics=compute_diagnostics,
                 )
                 ensemble_results.append(ens_ev)
             except Exception as exc:
@@ -4374,7 +4378,7 @@ class RollingBacktester:
                 logger.warning("Error evaluating ensemble %s during retest: %s", cfg.get("name"), exc)
                 errors[cfg.get("config_id", "?")] = str(exc)
 
-        _update(100, "Retest completed.")
+        _update(1.0, "Retest completed.")
         return {
             "single_models_evaluated": len(single_results),
             "ensembles_evaluated": len(ensemble_results),

@@ -31,7 +31,19 @@ from stock_app.ticker_diagnostics import filter_tickers_by_reliability
 if str(ML_STOCK_DIR) not in sys.path:
     sys.path.insert(0, str(ML_STOCK_DIR))
 
-from src.models.market_query import MarketQueryPatchTST  # noqa: E402
+try:
+    from src.metadata import StockMetadataRegistry
+except ImportError:
+    try:
+        from src.data.metadata_registry import StockMetadataRegistry
+    except ImportError:
+        StockMetadataRegistry = None  # type: ignore[misc,assignment]
+
+try:
+    from src.models.market_query import DualResMarketQueryPatchTST, MarketQueryPatchTST  # noqa: E402
+except ImportError:
+    from src.models.market_query import MarketQueryPatchTST  # noqa: E402
+    DualResMarketQueryPatchTST = None  # type: ignore[misc,assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +352,9 @@ class ScreeningService:
                 require_term_alignment=require_term_alignment,
                 max_per_sector=max_per_sector,
                 allow_partial_daily=allow_partial_daily,
+                min_ticker_ic=min_ticker_ic,
+                min_ticker_hit_rate=min_ticker_hit_rate,
+                keep_unrated_reliability=keep_unrated_reliability,
                 job_ctx=job_ctx,
                 **kwargs,
             )
@@ -364,6 +379,33 @@ class ScreeningService:
             effective_interval = interval
         horizon_unit = "h" if (effective_interval == "1h" and not is_dual) else "d"
         saved_resolution = "dual_1d_1h" if is_dual else effective_interval
+        milestones = [int(m) for m in ((getattr(screener, "hp", None) or {}).get("milestones") or [1, 2])]
+
+        has_rel_filter = (
+            (min_ticker_ic is not None and not (isinstance(min_ticker_ic, str) and min_ticker_ic.strip() == ""))
+            or (
+                min_ticker_hit_rate is not None
+                and not (isinstance(min_ticker_hit_rate, str) and min_ticker_hit_rate.strip() == "")
+            )
+        )
+        if has_rel_filter and (not is_dual) and (
+            is_pure_hourly or effective_interval == "1h" or horizon_unit == "h"
+        ):
+            raise ValueError(
+                "Historical per-ticker IC / Hit-Rate pre-filtering is currently only available for "
+                "daily (1d) and dual-resolution (dual_1d_1h) models, not pure hourly (1h) screens."
+            )
+
+        if parsed_target_h is not None and parsed_target_h in milestones:
+            rel_target_h = parsed_target_h
+        elif 2 in milestones:
+            rel_target_h = 2
+        elif 5 in milestones:
+            rel_target_h = 5
+        else:
+            pos_m = [m for m in milestones if m > 0]
+            rel_target_h = pos_m[0] if pos_m else milestones[0]
+        rel_horizon = f"{rel_target_h}{horizon_unit}"
 
         u_clean = universe.lower().strip() or "all"
         top_n = max(1, min(100, int(top_n)))
@@ -381,17 +423,39 @@ class ScreeningService:
         if not tickers:
             raise ValueError(f"No tickers resolved for universe '{u_clean}'.")
 
-        non_idx_tickers = [t for t in tickers if not str(t).startswith("^")]
-        idx_tickers = [t for t in tickers if str(t).startswith("^")]
-        kept_non_idx, reliability_filter_meta = filter_tickers_by_reliability(
+        pre_filter_total_candidates = len(tickers)
+        meta_registry = StockMetadataRegistry() if StockMetadataRegistry is not None else None
+        non_context_tickers: List[str] = []
+        context_tickers: List[str] = []
+        for sym in tickers:
+            s_norm = str(sym).upper().strip()
+            is_macro = (
+                meta_registry.is_context_only(s_norm)
+                if meta_registry is not None
+                else s_norm in (
+                    "EURUSD=X", "GBPUSD=X", "JPY=X", "KRW=X", "CHF=X",
+                    "GC=F", "BZ=F", "TLT", "SPY", "^VIX",
+                )
+            )
+            is_idx = s_norm.startswith("^") or (
+                meta_registry is not None and bool(meta_registry.ticker_to_is_index.get(s_norm, False))
+            )
+            if is_macro or is_idx:
+                context_tickers.append(sym)
+            else:
+                non_context_tickers.append(sym)
+
+        kept_non_context, reliability_filter_meta = filter_tickers_by_reliability(
             db=db,
-            tickers=non_idx_tickers,
-            config_id=effective_run_id,
+            tickers=non_context_tickers,
+            config_id=used_run_id,
             min_ticker_ic=min_ticker_ic,
             min_ticker_hit_rate=min_ticker_hit_rate,
             keep_unrated=keep_unrated_reliability,
+            horizon=rel_horizon,
         )
-        tickers = kept_non_idx + idx_tickers
+        context_ticker_set = {str(sym).upper().strip() for sym in context_tickers}
+        tickers = kept_non_context + context_tickers
 
         if refresh_data:
             self.market_data.loader.fetch_multiple(
@@ -449,13 +513,15 @@ class ScreeningService:
                 f"Screening produced no valid records for universe '{u_clean}'."
             )
 
-        milestones = [int(m) for m in (screener.hp.get("milestones") or [1, 2])]
         quantiles = [float(q) for q in screener.quantiles]
         has_20d = 20 in milestones
         has_3d = 3 in milestones
         has_5d = 5 in milestones
 
-        stocks_df = df_results[~df_results["is_index"]].copy()
+        is_context_row = (
+            df_results["ticker"].astype(str).str.upper().str.strip().isin(context_ticker_set)
+        )
+        stocks_df = df_results[(~df_results["is_index"]) & (~is_context_row)].copy()
         idx_df = df_results[df_results["is_index"]].copy()
 
         # Dynamically pick primary directional sort column
@@ -519,12 +585,13 @@ class ScreeningService:
             for r in recs:
                 c_r: Dict[str, Any] = {}
                 for k, v in r.items():
-                    if isinstance(v, (np.floating, float)):
-                        c_r[k] = round(float(v), 6) if not np.isnan(v) else 0.0
+                    if isinstance(v, (np.bool_, bool)):
+                        c_r[k] = bool(v)
+                    elif isinstance(v, (np.floating, float)):
+                        fv = float(v)
+                        c_r[k] = round(fv, 6) if math.isfinite(fv) else 0.0
                     elif isinstance(v, (np.integer, int)):
                         c_r[k] = int(v)
-                    elif isinstance(v, (np.bool_, bool)):
-                        c_r[k] = bool(v)
                     else:
                         c_r[k] = v
 
@@ -553,11 +620,23 @@ class ScreeningService:
         vol_list = clean_records(top_vol_df)
         idx_list = clean_records(idx_df)
 
+        is_dual_model = (
+            self._is_dual_screener(screener)
+            or (
+                DualResMarketQueryPatchTST is not None
+                and isinstance(screener.model, DualResMarketQueryPatchTST)
+            )
+        )
         is_mq = (
             MarketQueryPatchTST is not None
             and isinstance(screener.model, MarketQueryPatchTST)
         )
-        model_type = "market_query" if is_mq else "patchtst"
+        if is_dual_model:
+            model_type = "dual_market_query"
+        elif is_mq:
+            model_type = "market_query"
+        else:
+            model_type = "patchtst"
         lookback = int(screener.lookback)
 
         hit_map: Dict[str, Dict[str, Any]] = {}
@@ -612,7 +691,7 @@ class ScreeningService:
             top_n=top_n,
             min_price=min_price,
             interval=effective_interval,
-            total_candidates=len(tickers),
+            total_candidates=pre_filter_total_candidates,
             total_screened=len(df_results),
             checkpoint_path=str(used_path),
             duration_sec=duration,

@@ -6,7 +6,6 @@ JobManager, RollingBacktester, and MultiPassScreener.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import math
 from pathlib import Path
@@ -14,6 +13,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+import uuid
 
 import numpy as np
 import pandas as pd
@@ -29,6 +29,7 @@ from stock_app.config import (
     ML_STOCK_DIR,
     STOCK_APP_DEVICE,
     STOCK_APP_MAX_GPU_MODELS,
+    filter_supported_kwargs as _filter_supported_kwargs,
 )
 from stock_app.db import StockAppDatabase
 
@@ -94,43 +95,6 @@ def _reclassify_rows_for_min_obs_safe(
 logger = logging.getLogger(__name__)
 
 
-def _filter_supported_kwargs(
-    fn: Callable[..., Any],
-    kwargs: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Filters kwargs to those accepted by `fn` using inspect.signature.
-
-    Preserves compatibility with legacy/stub callables that omit newer optional
-    parameters without wrapping the invocation in `except TypeError` (which
-    would swallow real internal bugs and re-run expensive inference).
-    """
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return kwargs
-
-    params = sig.parameters.values()
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return kwargs
-
-    accepted = {
-        name
-        for name, p in sig.parameters.items()
-        if p.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    }
-    dropped = [k for k in kwargs if k not in accepted]
-    if dropped:
-        logger.debug(
-            "Filtering unsupported kwargs %s for %r",
-            dropped,
-            getattr(fn, "__qualname__", repr(fn)),
-        )
-    return {k: v for k, v in kwargs.items() if k in accepted}
-
-
 class MLStockBridge:
     """Coordinator interfacing with ML_stock data, models, and screener services."""
 
@@ -193,8 +157,8 @@ class MLStockBridge:
                 cfg = self._db.get_model_config(self._active_run_id)
                 if cfg is not None:
                     is_saved_ensemble = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Could not inspect saved model config '%s': %s", self._active_run_id, exc)
 
         if is_saved_ensemble:
             # Keep active_run_id pointing to the ensemble, default checkpoint as fallback
@@ -315,47 +279,53 @@ class MLStockBridge:
 
     @property
     def jobs(self) -> Any:
-        if self._jobs is None:
-            self._jobs = JobManager(max_workers=2)
-        return self._jobs
+        with self._lock:
+            if self._jobs is None:
+                self._jobs = JobManager(max_workers=2)
+            return self._jobs
 
     @jobs.setter
     def jobs(self, val: Any) -> None:
-        self._jobs = val
+        with self._lock:
+            self._jobs = val
 
     @property
     def backtester(self) -> Any:
-        if self._backtester is None:
-            try:
-                from stock_app.backtester import RollingBacktester as _RB
+        with self._lock:
+            if self._backtester is None:
+                try:
+                    from stock_app.backtester import RollingBacktester as _RB
 
-                self._backtester = _RB(
-                    self.registry, self.market_data, self.inference
-                )
-            except Exception:
-                pass
-        return self._backtester
+                    self._backtester = _RB(
+                        self.registry, self.market_data, self.inference
+                    )
+                except Exception as exc:
+                    logger.debug("Lazy RollingBacktester init failed: %s", exc)
+            return self._backtester
 
     @backtester.setter
     def backtester(self, val: Any) -> None:
-        self._backtester = val
+        with self._lock:
+            self._backtester = val
 
     @property
     def multi_screener(self) -> Any:
-        if self._multi_screener is None:
-            try:
-                from stock_app.multi_pass_screener import MultiPassScreener as _MPS
+        with self._lock:
+            if self._multi_screener is None:
+                try:
+                    from stock_app.multi_pass_screener import MultiPassScreener as _MPS
 
-                self._multi_screener = _MPS(
-                    self.registry, self.market_data, self.inference
-                )
-            except Exception:
-                pass
-        return self._multi_screener
+                    self._multi_screener = _MPS(
+                        self.registry, self.market_data, self.inference
+                    )
+                except Exception as exc:
+                    logger.debug("Lazy MultiPassScreener init failed: %s", exc)
+            return self._multi_screener
 
     @multi_screener.setter
     def multi_screener(self, val: Any) -> None:
-        self._multi_screener = val
+        with self._lock:
+            self._multi_screener = val
 
     def resolve_checkpoint_path(self, run_id: Optional[str] = None) -> Path:
         return self.registry.resolve_checkpoint_path(run_id)
@@ -500,12 +470,20 @@ class MLStockBridge:
             "evaluations": evals,
         }
 
+    _MAX_BACKFILL_LOCKS = 256
+
     def _get_backfill_lock(self, eval_id: int) -> threading.Lock:
         guard = self.__dict__.setdefault("_backfill_locks_guard", threading.Lock())
         with guard:
             locks = self.__dict__.setdefault("_backfill_locks", {})
             lk = locks.get(eval_id)
             if lk is None:
+                if len(locks) >= self._MAX_BACKFILL_LOCKS:
+                    stale_ids = [
+                        k for k, v in list(locks.items()) if not v.locked()
+                    ]
+                    for k in stale_ids[: max(1, len(locks) - self._MAX_BACKFILL_LOCKS + 1)]:
+                        locks.pop(k, None)
                 lk = threading.Lock()
                 locks[eval_id] = lk
             return lk
@@ -852,17 +830,24 @@ class MLStockBridge:
         tickers: List[str],
         config_id: Optional[str] = None,
         horizon: Optional[str] = None,
+        allow_model_fallback: bool = True,
     ) -> Dict[str, Dict[str, Any]]:
         """Fast batch lookup of persisted reliability stats for Screener rows (fast SQL only)."""
         if not tickers or not hasattr(self._db, "get_tickers_reliability_batch"):
             return {}
         raw_cfg = config_id or self.active_run_id
         target_cfg = None if (not raw_cfg or raw_cfg == "all") else _normalize_eval_run_id(raw_cfg)
-        return self._db.get_tickers_reliability_batch(
-            tickers=tickers,
-            config_id=target_cfg,
-            horizon=horizon,
+        fn = self._db.get_tickers_reliability_batch
+        kwargs = _filter_supported_kwargs(
+            fn,
+            {
+                "tickers": tickers,
+                "config_id": target_cfg,
+                "horizon": horizon,
+                "allow_model_fallback": allow_model_fallback,
+            },
         )
+        return fn(**kwargs)
 
     def set_active_model(
         self, run_id: str, promote_to_root: bool = False
@@ -935,7 +920,7 @@ class MLStockBridge:
             target_path = self.registry.resolve_checkpoint_path(clean_id)
             if not target_path.exists():
                 raise FileNotFoundError(
-                    f"Checkpoint for run '{clean_id}' not found at {target_path}"
+                    f"Checkpoint for run '{clean_id}' not found."
                 )
             screener = self.inference.get_screener_for_path(target_path)
 
@@ -1050,7 +1035,8 @@ class MLStockBridge:
         if not clean_id:
             slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ens"
             ts = time.strftime("%Y%m%d_%H%M%S")
-            clean_id = f"ens_{ts}_{slug}"
+            suffix = uuid.uuid4().hex[:6]
+            clean_id = f"ens_{ts}_{suffix}_{slug}"[:128]
 
         if not hasattr(self._db, "save_model_config"):
             raise RuntimeError("Database schema does not support save_model_config")
@@ -1075,16 +1061,34 @@ class MLStockBridge:
         if not clean_id:
             return False
         with self._switch_lock:
+            active_run_id, _ = self.get_active_model_snapshot()
+            if active_run_id == clean_id:
+                fallback_id = (
+                    CHAMPION_RUN_ID
+                    if self.registry.should_prefer_champion_over_root()
+                    else "default"
+                )
+                try:
+                    self.set_active_model(fallback_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed switching active model from deleted ensemble '%s' to '%s': %s; resetting to 'default'.",
+                        clean_id,
+                        fallback_id,
+                        exc,
+                    )
+                    fallback_path = self.registry.default_checkpoint.resolve()
+                    try:
+                        self._db.set_setting("active_run_id", "default")
+                    except Exception as db_exc:
+                        logger.debug("Could not persist default active_run_id after delete: %s", db_exc)
+                    with self._lock:
+                        self._active_run_id = "default"
+                        self._checkpoint_path = fallback_path
+
             deleted = False
             if hasattr(self._db, "delete_model_config"):
                 deleted = self._db.delete_model_config(clean_id)
-
-            active_run_id, _ = self.get_active_model_snapshot()
-            if active_run_id == clean_id:
-                if self.registry.should_prefer_champion_over_root():
-                    self.set_active_model(CHAMPION_RUN_ID)
-                else:
-                    self.set_active_model("default")
             return deleted
 
     def evaluate_models(
@@ -1264,7 +1268,8 @@ class MLStockBridge:
                     }
                 )
             except Exception as exc:
-                model_info["error"] = str(exc)
+                logger.warning("Failed loading active model info for '%s': %s", active_run_id, exc)
+                model_info["error"] = "Failed to load model metadata"
 
         db_counts = self._db.get_counts() if hasattr(self._db, "get_counts") else {}
         return {
@@ -1288,9 +1293,17 @@ class MLStockBridge:
         universe: str = "all",
         limit: int = 100,
         interval: str = "1d",
+        sector: str = "all",
+        tickers: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         return self.market_data.search_parquet_tickers(
-            db=self._db, query=query, universe=universe, limit=limit, interval=interval
+            db=self._db,
+            query=query,
+            universe=universe,
+            limit=limit,
+            interval=interval,
+            sector=sector,
+            tickers=tickers,
         )
 
     def update_cached_data(
@@ -1361,8 +1374,8 @@ class MLStockBridge:
                     if cfg and cfg.get("kind") == "ensemble":
                         resolved_members = cfg.get("members", [])
                         resolved_run = active_run_id
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Could not load active ensemble config '%s': %s", active_run_id, exc)
 
         kwargs: Dict[str, Any] = {
             "db": self._db,

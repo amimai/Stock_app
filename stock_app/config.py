@@ -7,8 +7,77 @@ local SQLite database.
 
 from __future__ import annotations
 
+import inspect
+import logging
 import os
 from pathlib import Path
+from typing import Any, Callable, Dict
+
+logger = logging.getLogger(__name__)
+
+
+def _env_int(name: str, default: int, min_val: int, max_val: int) -> int:
+    """Parses a bounded integer environment variable with safe fallback."""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        logger.warning(
+            "Invalid integer for %s=%r; falling back to default %d",
+            name,
+            raw,
+            default,
+        )
+        return default
+    if val < min_val or val > max_val:
+        logger.warning(
+            "Out-of-range value for %s=%d (expected [%d, %d]); falling back to default %d",
+            name,
+            val,
+            min_val,
+            max_val,
+            default,
+        )
+        return default
+    return val
+
+
+def filter_supported_kwargs(
+    fn: Callable[..., Any],
+    kwargs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Filters kwargs to those accepted by `fn` using inspect.signature.
+
+    Preserves compatibility with legacy/stub callables that omit newer optional
+    parameters without wrapping the invocation in `except TypeError`.
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+
+    params = sig.parameters.values()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return kwargs
+
+    accepted = {
+        name
+        for name, p in sig.parameters.items()
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    dropped = [k for k in kwargs if k not in accepted]
+    if dropped:
+        logger.debug(
+            "Filtering unsupported kwargs %s for %r",
+            dropped,
+            getattr(fn, "__qualname__", repr(fn)),
+        )
+    return {k: v for k, v in kwargs.items() if k in accepted}
 
 # Mitigate CUDA reserved-but-unallocated memory fragmentation when sharing GPU with training jobs
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -58,13 +127,13 @@ DB_PATH: Path = Path(
 
 # Web server configuration
 HOST: str = os.environ.get("STOCK_APP_HOST", "127.0.0.1")
-PORT: int = int(os.environ.get("STOCK_APP_PORT", "8050"))
+PORT: int = _env_int("STOCK_APP_PORT", 8050, 1, 65535)
 
 # Compute device preference ("auto", "cuda", or "cpu")
 STOCK_APP_DEVICE: str = os.environ.get("STOCK_APP_DEVICE", "auto").strip().lower()
 
 # Maximum number of models to cache in GPU memory concurrently
-STOCK_APP_MAX_GPU_MODELS: int = int(os.environ.get("STOCK_APP_MAX_GPU_MODELS", "6"))
+STOCK_APP_MAX_GPU_MODELS: int = _env_int("STOCK_APP_MAX_GPU_MODELS", 6, 1, 64)
 
 # Designated best completed checkpoints in ML_stock
 CHAMPION_RUN_ID: str = os.environ.get(

@@ -8,21 +8,22 @@ numpy and pandas types into standard JSON-compliant primitives.
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 import json
 import math
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional, Set
 
 import numpy as np
 import pandas as pd
 
 
-def sanitize_for_json(obj: Any) -> Any:
+def sanitize_for_json(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
     """Recursively sanitize data structures for standard JSON serialization.
 
     - Converts non-finite floats (NaN, Inf, -Inf) to None.
-    - Recursively traverses dicts, lists, tuples, and sets.
-    - Converts numpy scalars and arrays to native Python types.
-    - Handles pandas timestamps, datetime/date objects, and pandas NA/NaT.
+    - Recursively traverses dicts, lists, tuples, and sets with cycle detection.
+    - Converts Path, Decimal, bytes, numpy scalars/arrays, and pandas timestamps/NA.
     """
     if obj is None:
         return None
@@ -34,10 +35,36 @@ def sanitize_for_json(obj: Any) -> Any:
         return obj if math.isfinite(obj) else None
     if isinstance(obj, str):
         return obj
+    if isinstance(obj, Decimal):
+        try:
+            val = float(obj)
+            return val if math.isfinite(val) else None
+        except (ValueError, OverflowError):
+            return None
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode("utf-8", errors="replace")
     if isinstance(obj, dict):
-        return {str(k): sanitize_for_json(v) for k, v in obj.items()}
+        obj_id = id(obj)
+        seen = _seen if _seen is not None else set()
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            return {str(k): sanitize_for_json(v, seen) for k, v in obj.items()}
+        finally:
+            seen.discard(obj_id)
     if isinstance(obj, (list, tuple, set)):
-        return [sanitize_for_json(v) for v in obj]
+        obj_id = id(obj)
+        seen = _seen if _seen is not None else set()
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            return [sanitize_for_json(v, seen) for v in obj]
+        finally:
+            seen.discard(obj_id)
     if isinstance(obj, np.floating):
         val = float(obj)
         return val if math.isfinite(val) else None
@@ -46,7 +73,7 @@ def sanitize_for_json(obj: Any) -> Any:
     if isinstance(obj, np.bool_):
         return bool(obj)
     if isinstance(obj, np.ndarray):
-        return sanitize_for_json(obj.tolist())
+        return sanitize_for_json(obj.tolist(), _seen)
     try:
         if pd.isna(obj):
             return None
@@ -56,12 +83,12 @@ def sanitize_for_json(obj: Any) -> Any:
         return obj.isoformat()
     if hasattr(obj, "item") and callable(getattr(obj, "item")):
         try:
-            return sanitize_for_json(obj.item())
+            return sanitize_for_json(obj.item(), _seen)
         except Exception:
             pass
     if hasattr(obj, "tolist") and callable(getattr(obj, "tolist")):
         try:
-            return sanitize_for_json(obj.tolist())
+            return sanitize_for_json(obj.tolist(), _seen)
         except Exception:
             pass
     return obj

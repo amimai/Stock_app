@@ -70,6 +70,7 @@ class StockAppDatabase:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
             conn.execute("PRAGMA journal_mode = WAL;")
         except BaseException:
             conn.close()
@@ -83,6 +84,26 @@ class StockAppDatabase:
         try:
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Context manager that acquires a SQLite BEGIN IMMEDIATE write lock up front."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 30000;")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -362,6 +383,334 @@ class StockAppDatabase:
                 (key, str(value)),
             )
             conn.commit()
+
+    # ------------------------------------------------------------------
+    # Persistent Dashboard Filter Settings & Named Presets
+    # ------------------------------------------------------------------
+
+    DASHBOARD_FILTERS_SETTING_KEY = "dashboard_filters_v1"
+    MAX_DASHBOARD_FILTER_PRESETS = 30
+    ALLOWED_DASHBOARD_SOURCES = frozenset(
+        {"all", "manual", "screen", "bullish", "bearish", "volatility", "index"}
+    )
+    ALLOWED_DASHBOARD_HORIZONS = frozenset({"0d", "1d", "2d", "3d", "5d", "20d"})
+    ALLOWED_DASHBOARD_MODES = frozenset(
+        {"directional", "cone_sharpe", "win_prob", "volatility"}
+    )
+    ALLOWED_DASHBOARD_SORTS = frozenset({"none", "desc", "asc"})
+    ALLOWED_METRIC_RANGES: Dict[str, frozenset[str]] = {
+        "directional": frozenset(
+            {
+                "all",
+                "0.5_1.0",
+                "pos",
+                "neg",
+                "gt_2",
+                "1.0_2.0",
+                "0.0_0.5",
+                "m0.5_0.0",
+                "m1.0_m0.5",
+                "lt_m1",
+                "custom",
+            }
+        ),
+        "volatility": frozenset(
+            {
+                "all",
+                "vol_gt_6",
+                "vol_3_6",
+                "vol_lt_3",
+                "vol_gt_8",
+                "vol_4_8",
+                "custom",
+            }
+        ),
+        "cone_sharpe": frozenset(
+            {
+                "all",
+                "sharpe_gt_50",
+                "sharpe_gt_35",
+                "sharpe_0_35",
+                "sharpe_neg",
+                "custom",
+            }
+        ),
+        "win_prob": frozenset(
+            {
+                "all",
+                "prob_gt_70",
+                "prob_gt_60",
+                "prob_50_60",
+                "prob_lt_50",
+                "custom",
+            }
+        ),
+    }
+
+    @classmethod
+    def default_dashboard_filters(cls) -> Dict[str, Any]:
+        return {
+            "search": "",
+            "modelRun": "all",
+            "universe": "all",
+            "sector": "all",
+            "sourceSignal": "all",
+            "anchorDate": "all",
+            "horizon": "2d",
+            "mode": "directional",
+            "metricRange": "all",
+            "metricMin": "",
+            "metricMax": "",
+            "metricSort": "none",
+            "minIc": "",
+            "minHitRate": "",
+            "keepUnrated": False,
+            "shortlistOnly": False,
+            "collapsed": False,
+        }
+
+    @classmethod
+    def sanitize_dashboard_filter_state(cls, raw: Any) -> Dict[str, Any]:
+        """Normalizes and validates a dashboard filter state payload."""
+        out = cls.default_dashboard_filters()
+        if not isinstance(raw, dict):
+            return out
+
+        def _clean_str(val: Any, default: str, max_len: int) -> str:
+            if val is None or isinstance(val, (dict, list, bool)):
+                return default
+            s = str(val).strip()
+            return s[:max_len] if s else default
+
+        def _clean_num_str(
+            val: Any, lo: Optional[float] = None, hi: Optional[float] = None
+        ) -> str:
+            if val is None or isinstance(val, bool):
+                return ""
+            s = str(val).strip()
+            if not s or "_" in s:
+                return ""
+            try:
+                f = float(s)
+            except (TypeError, ValueError):
+                return ""
+            if not math.isfinite(f):
+                return ""
+            clamped = False
+            if lo is not None and f < lo:
+                f = lo
+                clamped = True
+            if hi is not None and f > hi:
+                f = hi
+                clamped = True
+            return str(f) if (clamped or len(s) > 20) else s
+
+        def _clean_bool(val: Any, default: bool = False) -> bool:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, int):
+                if val in (0, 1):
+                    return bool(val)
+                return default
+            if isinstance(val, str):
+                lower = val.strip().lower()
+                if lower in ("true", "1", "yes", "on"):
+                    return True
+                if lower in ("false", "0", "no", "off", ""):
+                    return False
+                return default
+            return default
+
+        out["search"] = _clean_str(raw.get("search"), "", 120)
+        out["modelRun"] = _clean_str(raw.get("modelRun"), "all", 120)
+        out["universe"] = _clean_str(raw.get("universe"), "all", 64)
+        out["sector"] = _clean_str(raw.get("sector"), "all", 80)
+
+        src = _clean_str(raw.get("sourceSignal"), "all", 24).lower()
+        out["sourceSignal"] = src if src in cls.ALLOWED_DASHBOARD_SOURCES else "all"
+
+        out["anchorDate"] = _clean_str(raw.get("anchorDate"), "all", 32)
+
+        hz = _clean_str(raw.get("horizon"), "2d", 8).lower()
+        out["horizon"] = hz if hz in cls.ALLOWED_DASHBOARD_HORIZONS else "2d"
+
+        mode = _clean_str(raw.get("mode"), "directional", 24).lower()
+        out["mode"] = mode if mode in cls.ALLOWED_DASHBOARD_MODES else "directional"
+
+        metric_range = _clean_str(raw.get("metricRange"), "all", 32)
+        allowed_ranges = cls.ALLOWED_METRIC_RANGES.get(out["mode"], frozenset({"all"}))
+        out["metricRange"] = metric_range if metric_range in allowed_ranges else "all"
+        out["metricMin"] = _clean_num_str(raw.get("metricMin"))
+        out["metricMax"] = _clean_num_str(raw.get("metricMax"))
+
+        sort = _clean_str(raw.get("metricSort"), "none", 16).lower()
+        out["metricSort"] = sort if sort in cls.ALLOWED_DASHBOARD_SORTS else "none"
+
+        out["minIc"] = _clean_num_str(raw.get("minIc"), lo=-1.0, hi=1.0)
+        out["minHitRate"] = _clean_num_str(raw.get("minHitRate"), lo=0.0, hi=100.0)
+        out["keepUnrated"] = _clean_bool(raw.get("keepUnrated"), default=False)
+        out["shortlistOnly"] = _clean_bool(raw.get("shortlistOnly"), default=False)
+        out["collapsed"] = _clean_bool(raw.get("collapsed"), default=False)
+        return out
+
+    def _load_dashboard_filters_doc_unlocked(self, conn: sqlite3.Connection) -> Dict[str, Any]:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            (self.DASHBOARD_FILTERS_SETTING_KEY,),
+        ).fetchone()
+        raw_doc: Dict[str, Any] = {}
+        if row and row["value"]:
+            try:
+                parsed = json.loads(row["value"])
+                if isinstance(parsed, dict):
+                    raw_doc = parsed
+            except (TypeError, ValueError):
+                raw_doc = {}
+
+        active = self.sanitize_dashboard_filter_state(raw_doc.get("active"))
+        presets_out: List[Dict[str, Any]] = []
+        raw_presets = raw_doc.get("presets")
+        if isinstance(raw_presets, list):
+            seen_names = set()
+            for item in raw_presets[: self.MAX_DASHBOARD_FILTER_PRESETS]:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()[:60]
+                if not name or name.lower() in seen_names:
+                    continue
+                seen_names.add(name.lower())
+                presets_out.append(
+                    {
+                        "name": name,
+                        "filters": self.sanitize_dashboard_filter_state(item.get("filters")),
+                        "saved_at": str(item.get("saved_at") or ""),
+                    }
+                )
+
+        active_preset_name = str(raw_doc.get("activePresetName") or "").strip()[:60]
+        if active_preset_name:
+            matched_preset = next(
+                (p for p in presets_out if p["name"].lower() == active_preset_name.lower()),
+                None,
+            )
+            active_preset_name = matched_preset["name"] if matched_preset is not None else ""
+
+        return {
+            "active": active,
+            "activePresetName": active_preset_name,
+            "presets": presets_out,
+            "updated_at": str(raw_doc.get("updated_at") or ""),
+        }
+
+    def _save_dashboard_filters_doc_unlocked(
+        self, conn: sqlite3.Connection, doc: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (self.DASHBOARD_FILTERS_SETTING_KEY, safe_json_dumps(doc)),
+        )
+        if conn.isolation_level is not None:
+            conn.commit()
+        return doc
+
+    def get_dashboard_filter_settings(self) -> Dict[str, Any]:
+        """Returns persisted active dashboard filters and named presets."""
+        with self._lock, self._connection() as conn:
+            return self._load_dashboard_filters_doc_unlocked(conn)
+
+    def save_dashboard_filter_settings(
+        self,
+        active: Dict[str, Any],
+        active_preset_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persists active dashboard filter state so it survives app restarts."""
+        if not isinstance(active, dict):
+            raise ValueError("Field 'active' must be a JSON object.")
+        if active_preset_name is not None and not isinstance(active_preset_name, str):
+            raise ValueError("Field 'activePresetName' must be a string.")
+        with self._lock, self._immediate_transaction() as conn:
+            doc = self._load_dashboard_filters_doc_unlocked(conn)
+            doc["active"] = self.sanitize_dashboard_filter_state(active)
+            if active_preset_name is not None:
+                clean_name = active_preset_name.strip()[:60]
+                matched_preset = (
+                    next(
+                        (p for p in doc["presets"] if p["name"].lower() == clean_name.lower()),
+                        None,
+                    )
+                    if clean_name
+                    else None
+                )
+                doc["activePresetName"] = (
+                    matched_preset["name"] if matched_preset is not None else ""
+                )
+            return self._save_dashboard_filters_doc_unlocked(conn, doc)
+
+    def save_dashboard_filter_preset(
+        self, name: str, filters: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Creates or updates a named dashboard filter preset and marks it active."""
+        if not isinstance(name, str):
+            raise ValueError("Preset name must be a string.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ValueError("Preset name cannot contain control characters.")
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Preset name cannot be empty.")
+        if len(clean_name) > 60:
+            raise ValueError("Preset name must be 60 characters or fewer.")
+        if clean_name in (".", ".."):
+            raise ValueError("Preset name cannot be '.' or '..'.")
+        if "/" in clean_name or "\\" in clean_name:
+            raise ValueError("Preset name cannot contain '/' or '\\'.")
+        if not isinstance(filters, dict):
+            raise ValueError("Field 'filters' must be a JSON object.")
+
+        sanitized = self.sanitize_dashboard_filter_state(filters)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        with self._lock, self._immediate_transaction() as conn:
+            doc = self._load_dashboard_filters_doc_unlocked(conn)
+            presets = list(doc["presets"])
+            idx = next(
+                (i for i, p in enumerate(presets) if p["name"].lower() == clean_name.lower()),
+                None,
+            )
+            entry = {"name": clean_name, "filters": sanitized, "saved_at": now_iso}
+            if idx is not None:
+                presets[idx] = entry
+            else:
+                if len(presets) >= self.MAX_DASHBOARD_FILTER_PRESETS:
+                    raise ValueError(
+                        f"Maximum of {self.MAX_DASHBOARD_FILTER_PRESETS} saved filter presets reached."
+                    )
+                presets.append(entry)
+            doc["presets"] = presets
+            doc["active"] = sanitized
+            doc["activePresetName"] = clean_name
+            return self._save_dashboard_filters_doc_unlocked(conn, doc)
+
+    def delete_dashboard_filter_preset(self, name: str) -> Dict[str, Any]:
+        """Deletes a named dashboard filter preset by name (case-insensitive)."""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("Preset name cannot be empty.")
+
+        with self._lock, self._immediate_transaction() as conn:
+            doc = self._load_dashboard_filters_doc_unlocked(conn)
+            before = len(doc["presets"])
+            doc["presets"] = [
+                p for p in doc["presets"] if p["name"].lower() != clean_name.lower()
+            ]
+            if len(doc["presets"]) == before:
+                raise KeyError(f"Filter preset '{clean_name}' not found.")
+            if doc["activePresetName"].lower() == clean_name.lower():
+                doc["activePresetName"] = ""
+            return self._save_dashboard_filters_doc_unlocked(conn, doc)
 
     @staticmethod
     def _row_to_prediction(row: sqlite3.Row) -> Dict[str, Any]:
@@ -1189,11 +1538,11 @@ class StockAppDatabase:
             row = conn.execute(
                 "SELECT kind FROM model_configs WHERE config_id = ?", (config_id,)
             ).fetchone()
-            is_ensemble = (row and row["kind"] == "ensemble") or config_id.startswith("ens")
+            is_ensemble = bool(row is not None and row["kind"] == "ensemble")
             cur = conn.execute(
                 "DELETE FROM model_configs WHERE config_id = ?", (config_id,)
             )
-            if is_ensemble:
+            if is_ensemble and cur.rowcount > 0:
                 conn.execute(
                     "DELETE FROM model_evaluations WHERE config_id = ?", (config_id,)
                 )
@@ -1867,20 +2216,23 @@ class StockAppDatabase:
         tickers: List[str],
         config_id: Optional[str] = None,
         horizon: Optional[str] = None,
+        allow_model_fallback: bool = True,
     ) -> Dict[str, Dict[str, Any]]:
         """Fast batch lookup of latest persisted reliability stats for a list of tickers."""
         clean = sorted({str(t or "").strip().upper() for t in (tickers or []) if str(t or "").strip()})
         if not clean:
             return {}
 
+        req_cfg = str(config_id).strip() if config_id else None
         req_h = str(horizon).strip() if horizon else None
+        resolved_h = req_h
         BATCH_CHUNK = 500
 
         with self._lock, self._connection() as conn:
             # Resolve target evaluation_id first (fast index lookup, filtered by horizon if specified)
             eval_id: Optional[int] = None
             matched_cfg: Optional[str] = None
-            if config_id:
+            if req_cfg:
                 if req_h:
                     row = conn.execute(
                         """
@@ -1894,7 +2246,7 @@ class StockAppDatabase:
                         ORDER BY me.created_at DESC, me.id DESC
                         LIMIT 1
                         """,
-                        (str(config_id), req_h),
+                        (req_cfg, req_h),
                     ).fetchone()
                 else:
                     row = conn.execute(
@@ -1909,11 +2261,34 @@ class StockAppDatabase:
                         ORDER BY me.created_at DESC, me.id DESC
                         LIMIT 1
                         """,
-                        (str(config_id),),
+                        (req_cfg,),
                     ).fetchone()
                 if row is not None:
                     eval_id = int(row["id"])
                     matched_cfg = str(row["config_id"])
+                elif req_h:
+                    # Prefer any persisted horizon of the requested model before falling
+                    # back to other models (regardless of allow_model_fallback).
+                    row = conn.execute(
+                        """
+                        SELECT me.id, me.config_id
+                        FROM model_evaluations me
+                        WHERE me.config_id = ?
+                          AND EXISTS (
+                              SELECT 1 FROM model_evaluation_ticker_metrics tm
+                              WHERE tm.evaluation_id = me.id
+                          )
+                        ORDER BY me.created_at DESC, me.id DESC
+                        LIMIT 1
+                        """,
+                        (req_cfg,),
+                    ).fetchone()
+                    if row is not None:
+                        eval_id = int(row["id"])
+                        matched_cfg = str(row["config_id"])
+                        resolved_h = None
+                if eval_id is None and not allow_model_fallback:
+                    return {}
 
             if eval_id is None:
                 if req_h:
@@ -1949,7 +2324,7 @@ class StockAppDatabase:
                 matched_cfg = str(row["config_id"])
 
             # Determine horizon if not specified (deterministically sorted: 2d -> 1d -> 5d -> numeric)
-            target_h = req_h
+            target_h = resolved_h
             if not target_h:
                 h_rows = conn.execute(
                     "SELECT DISTINCT horizon FROM model_evaluation_ticker_metrics WHERE evaluation_id = ?",
@@ -1993,7 +2368,7 @@ class StockAppDatabase:
             out[sym] = {
                 "ticker": sym,
                 "config_id": matched_cfg,
-                "is_active_model_match": bool(config_id and matched_cfg == config_id),
+                "is_active_model_match": bool(req_cfg and matched_cfg == req_cfg),
                 "horizon": d["horizon"],
                 "window_start": d["window_start"],
                 "window_end": d["window_end"],
@@ -2027,7 +2402,7 @@ class StockAppDatabase:
         ticker_clean = ticker.upper().strip()
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        with self._lock, self._connection() as conn:
+        with self._lock, self._immediate_transaction() as conn:
             existing = conn.execute(
                 "SELECT * FROM shortlist WHERE ticker = ?", (ticker_clean,)
             ).fetchone()
@@ -2097,7 +2472,8 @@ class StockAppDatabase:
                         ticker_clean,
                     ),
                 )
-            conn.commit()
+            if conn.isolation_level is not None:
+                conn.commit()
             row = conn.execute(
                 "SELECT * FROM shortlist WHERE ticker = ?", (ticker_clean,)
             ).fetchone()

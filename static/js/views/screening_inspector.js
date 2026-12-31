@@ -8,6 +8,7 @@ import { AppState, apiFetch, showToast, isShortlisted } from "../state.js";
 import {
   escapeHtml,
   formatDate,
+  isFiniteNumeric,
   fmtPct,
   fmtRetBadge,
   renderShortlistStar,
@@ -19,7 +20,14 @@ import {
   passesReliabilityFilter,
   RELIABILITY_OVERFIT_CAVEAT,
 } from "../formatters.js";
-import { loadOverview, renderScreeningHistory } from "./dashboard.js";
+import {
+  loadOverview,
+  renderScreeningHistory,
+  getDashboardFilters,
+  computeItemMetricVal,
+  matchesUniverseFilter,
+  getTrackedMetadataMap,
+} from "./dashboard.js";
 import { openStockDetail } from "./stock_detail.js";
 import { runTrackedJob } from "../jobs_poller.js";
 import { STRATEGY_TOOLTIPS } from "../tooltips.js";
@@ -283,28 +291,104 @@ export function renderScreenRunInspector() {
       : res.indexes || [];
 
   const relMap = run.ticker_reliability || {};
-  const rawScreenMinIc = document.getElementById("filterScreenMinIc")?.value?.trim();
-  const rawScreenMinHr = document.getElementById("filterScreenMinHitRate")?.value?.trim();
-  const screenMinIc = rawScreenMinIc !== "" && rawScreenMinIc !== undefined ? Number(rawScreenMinIc) : null;
-  const screenMinHrPct = rawScreenMinHr !== "" && rawScreenMinHr !== undefined ? Number(rawScreenMinHr) : null;
-  const screenKeepUnrated = Boolean(document.getElementById("filterScreenKeepUnrated")?.checked);
+  const trackedMeta = getTrackedMetadataMap();
+  const f = getDashboardFilters();
+  const getRowReliability = (row) => {
+    const sym = String(row?.ticker || "").trim().toUpperCase();
+    return relMap[sym] ?? trackedMeta.get(sym)?.reliability ?? null;
+  };
 
-  const rows = rawRows.filter((r) =>
-    passesReliabilityFilter(relMap[String(r?.ticker || "").toUpperCase()], {
-      minIc: screenMinIc,
-      minHitRatePct: screenMinHrPct,
-      keepUnrated: screenKeepUnrated,
-    })
-  );
+  // Unified reliability filter from top dashboard bar (with legacy fallback for isolated unit tests)
+  const rawLegacyMinIc = document.getElementById("filterScreenMinIc")?.value?.trim() ?? "";
+  const rawLegacyMinHr = document.getElementById("filterScreenMinHitRate")?.value?.trim() ?? "";
+  const screenMinIc =
+    f.minIc !== null
+      ? f.minIc
+      : rawLegacyMinIc !== "" && Number.isFinite(Number(rawLegacyMinIc))
+      ? Number(rawLegacyMinIc)
+      : null;
+  const screenMinHrPct =
+    f.minHitRatePct !== null
+      ? f.minHitRatePct
+      : rawLegacyMinHr !== "" && Number.isFinite(Number(rawLegacyMinHr))
+      ? Number(rawLegacyMinHr)
+      : null;
+  const screenKeepUnrated =
+    f.keepUnrated || Boolean(document.getElementById("filterScreenKeepUnrated")?.checked);
+
+  const rows = rawRows.filter((r) => {
+    const sym = String(r?.ticker || "").trim().toUpperCase();
+    const meta = trackedMeta.get(sym);
+    const sector = r.sector || meta?.sector || "";
+    const universe = r.universe || meta?.universe || "";
+    const rel = getRowReliability(r);
+
+    if (f.shortlistOnly && !isShortlisted(r.ticker)) return false;
+
+    if (f.searchUpper) {
+      const match =
+        sym.includes(f.searchUpper) ||
+        String(r.name || meta?.name || "").toUpperCase().includes(f.searchUpper) ||
+        sector.toUpperCase().includes(f.searchUpper) ||
+        universe.toUpperCase().includes(f.searchUpper);
+      if (!match) return false;
+    }
+
+    if (f.sector !== "all" && sector !== f.sector) return false;
+
+    const effectiveUniverse = universe || run.universe || "";
+    if (f.universeLower !== "all" && !matchesUniverseFilter(effectiveUniverse, f.universeLower)) {
+      return false;
+    }
+
+    if (f.minBound !== null || f.maxBound !== null) {
+      const val = computeItemMetricVal({ latest_summary: r }, f.horizon, f.mode);
+      if (val === null) return false;
+      if (f.minBound !== null && val < f.minBound) return false;
+      if (f.maxBound !== null && val > f.maxBound) return false;
+    }
+
+    const isContextOnlyRow =
+      tab === "indexes" ||
+      tab === "macro" ||
+      Boolean(r.is_context_only) ||
+      sym.startsWith("^") ||
+      sym.endsWith("=X") ||
+      sym.endsWith("=F");
+
+    if (
+      !isContextOnlyRow &&
+      !passesReliabilityFilter(rel, {
+        minIc: screenMinIc,
+        minHitRatePct: screenMinHrPct,
+        keepUnrated: screenKeepUnrated,
+      })
+    ) {
+      return false;
+    }
+
+    return true;
+  });
+
+  if (f.metricSort === "desc" || f.metricSort === "asc") {
+    rows.sort((a, b) => {
+      const vA = computeItemMetricVal({ latest_summary: a }, f.horizon, f.mode);
+      const vB = computeItemMetricVal({ latest_summary: b }, f.horizon, f.mode);
+      if (vA === null && vB === null) return 0;
+      if (vA === null) return 1;
+      if (vB === null) return -1;
+      return f.metricSort === "desc" ? vB - vA : vA - vB;
+    });
+  }
 
   const screenCountEl = document.getElementById("screenFilterCountBadge");
   if (screenCountEl) {
     if (rows.length < rawRows.length) {
       screenCountEl.textContent = `Showing ${rows.length} / ${rawRows.length}`;
-      screenCountEl.className = "badge badge-manual";
+      screenCountEl.className = "badge badge-manual tracked-count-badge";
     } else {
       screenCountEl.textContent = `${rawRows.length} instruments`;
-      screenCountEl.className = "badge badge-universe";
+      screenCountEl.className = "badge badge-universe tracked-count-badge";
     }
   }
 
@@ -376,7 +460,10 @@ export function renderScreenRunInspector() {
       `;
     }
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="11" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
+      const resetHtml = rawRows.length
+        ? ` <button type="button" class="btn btn-xs btn-secondary" style="margin-left:8px;" data-action="reset-filters">Reset Filters</button>`
+        : "";
+      tbody.innerHTML = `<tr><td colspan="11" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.${resetHtml}</td></tr>`;
       return;
     }
     tbody.innerHTML = rows
@@ -385,13 +472,13 @@ export function renderScreenRunInspector() {
           r.volatility_spread !== undefined && r.volatility_spread !== null
             ? (Number(r.volatility_spread) * 100).toFixed(2)
             : "--";
-        const p10Str = r.price_10
+        const p10Str = isFiniteNumeric(r.price_10)
           ? `$${Number(r.price_10).toFixed(2)} (${fmtRetBadge(r.cum2d_ret_10 ?? r.ret_10)})`
           : "--";
-        const p50Str = r.price_50
+        const p50Str = isFiniteNumeric(r.price_50)
           ? `$${Number(r.price_50).toFixed(2)} (${fmtRetBadge(r.cum2d_ret_50 ?? r.ret_50)})`
           : "--";
-        const p90Str = r.price_90
+        const p90Str = isFiniteNumeric(r.price_90)
           ? `$${Number(r.price_90).toFixed(2)} (${fmtRetBadge(r.cum2d_ret_90 ?? r.ret_90)})`
           : "--";
         const safeTicker = escapeHtml(r.ticker);
@@ -409,7 +496,7 @@ export function renderScreenRunInspector() {
           <td class="col-nowrap font-mono">${p50Str}</td>
           <td class="col-nowrap font-mono">${p90Str}</td>
           <td class="col-nowrap">${fmtConviction(r.conviction_score)}</td>
-          <td class="col-nowrap">${renderTickerReliabilityBadge(relMap[String(r.ticker || "").toUpperCase()], { compact: true })}</td>
+          <td class="col-nowrap">${renderTickerReliabilityBadge(getRowReliability(r), { compact: true })}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Cone</button>
@@ -444,8 +531,11 @@ export function renderScreenRunInspector() {
     }
 
     if (!rows.length) {
-      const totalColSpan = 10 + milestones.length + (isMultiPass ? 1 : 0);
-      tbody.innerHTML = `<tr><td colspan="${totalColSpan}" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.</td></tr>`;
+      const totalColSpan = 12 + milestones.length + (isMultiPass ? 1 : 0);
+      const resetHtml = rawRows.length
+        ? ` <button type="button" class="btn btn-xs btn-secondary" style="margin-left:8px;" data-action="reset-filters">Reset Filters</button>`
+        : "";
+      tbody.innerHTML = `<tr><td colspan="${totalColSpan}" style="text-align:center;padding:14px;" class="text-muted">No instruments in this category.${resetHtml}</td></tr>`;
       return;
     }
 
@@ -479,14 +569,14 @@ export function renderScreenRunInspector() {
           .map((m) => `<td class="col-nowrap">${fmtRetBadge(getMilestoneRet(m))}</td>`)
           .join("");
 
-        const p10Str = r.price_10 ? `$${Number(r.price_10).toFixed(2)}` : "--";
-        const p90Str = r.price_90 ? `$${Number(r.price_90).toFixed(2)}` : "--";
+        const p10Str = isFiniteNumeric(r.price_10) ? `$${Number(r.price_10).toFixed(2)}` : "--";
+        const p90Str = isFiniteNumeric(r.price_90) ? `$${Number(r.price_90).toFixed(2)}` : "--";
 
         // Multi-pass hit rate
         const hitRateStr =
           r.hit_rate !== undefined && r.hit_rate !== null
             ? `${Math.round(Number(r.hit_rate) * 100)}%`
-            : r.hits && r.appearances
+            : r.hits !== undefined && r.hits !== null && Number(r.appearances) > 0
             ? `${escapeHtml(r.hits)}/${escapeHtml(r.appearances)}`
             : "--";
 
@@ -511,7 +601,7 @@ export function renderScreenRunInspector() {
           <td class="col-nowrap">${fmtTermStructure(r.term_aligned ?? r.is_term_aligned ?? r.aligned)}</td>
           <td class="col-nowrap">${sectorAlphaHtml}</td>
           <td class="text-muted col-nowrap range-span font-mono">${p10Str}–${p90Str}</td>
-          <td class="col-nowrap">${renderTickerReliabilityBadge(relMap[String(r.ticker || "").toUpperCase()], { compact: true })}</td>
+          <td class="col-nowrap">${renderTickerReliabilityBadge(getRowReliability(r), { compact: true })}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Cone</button>
@@ -542,15 +632,39 @@ export async function submitScreenModal() {
     return;
   }
 
-  const topN = parseInt(document.getElementById("modalScreenTopN")?.value || "10", 10);
-  const minPrice = parseFloat(document.getElementById("modalScreenMinPrice")?.value || "5.0");
-  const minAdv = parseFloat(document.getElementById("modalScreenMinAdv")?.value || "5.0");
+  const topN = Number(document.getElementById("modalScreenTopN")?.value?.trim() || "10");
+  if (!Number.isInteger(topN) || topN < 1 || topN > 500) {
+    showToast("Top N must be a whole number between 1 and 500.", true);
+    return;
+  }
+  const minPrice = Number(document.getElementById("modalScreenMinPrice")?.value?.trim() || "5.0");
+  if (!Number.isFinite(minPrice) || minPrice < 0) {
+    showToast("Minimum Stock Price must be a non-negative number.", true);
+    return;
+  }
+  const minAdv = Number(document.getElementById("modalScreenMinAdv")?.value?.trim() || "5.0");
+  if (!Number.isFinite(minAdv) || minAdv < 0) {
+    showToast("Min 20d ADV ($M USD) must be a non-negative number.", true);
+    return;
+  }
   const rankingMode = document.getElementById("modalScreenRankingMode")?.value || "cone_sharpe";
   const rawTargetHorizon = document.getElementById("modalScreenHorizon")?.value || "auto";
   const targetHorizon = rawTargetHorizon === "auto" ? null : rawTargetHorizon;
-  const numPasses = parseInt(document.getElementById("modalScreenNumPasses")?.value || "6", 10);
-  const cohortFraction = parseFloat(document.getElementById("modalScreenCohortFraction")?.value || "0.50");
-  const maxPerSector = parseInt(document.getElementById("modalScreenMaxSector")?.value || "3", 10);
+  const numPasses = Number(document.getElementById("modalScreenNumPasses")?.value?.trim() || "6");
+  if (!Number.isInteger(numPasses) || numPasses < 1 || numPasses > 100) {
+    showToast("Num Passes must be a whole number between 1 and 100.", true);
+    return;
+  }
+  const cohortFraction = Number(document.getElementById("modalScreenCohortFraction")?.value?.trim() || "0.50");
+  if (!Number.isFinite(cohortFraction) || cohortFraction <= 0 || cohortFraction > 1) {
+    showToast("Cohort Fraction must be between 0 and 1.", true);
+    return;
+  }
+  const maxPerSector = Number(document.getElementById("modalScreenMaxSector")?.value?.trim() || "3");
+  if (!Number.isInteger(maxPerSector) || maxPerSector < 0 || maxPerSector > 100) {
+    showToast("Max Stocks Per Sector must be a whole number (0 for unlimited).", true);
+    return;
+  }
   const termAlignment = Boolean(document.getElementById("modalScreenTermAlignment")?.checked);
   const saveAll = Boolean(document.getElementById("modalScreenSaveAll")?.checked);
   const refreshData = Boolean(document.getElementById("modalScreenRefreshData")?.checked);
@@ -558,15 +672,23 @@ export async function submitScreenModal() {
   const modelRun = document.getElementById("modalScreenModel")?.value || null;
 
   const rawMinIc = document.getElementById("modalScreenMinIc")?.value?.trim();
+  if (rawMinIc !== "" && rawMinIc !== undefined && !Number.isFinite(Number(rawMinIc))) {
+    showToast("Min Backtest IC must be between -1.0 and 1.0.", true);
+    return;
+  }
   const minTickerIc =
-    rawMinIc !== "" && rawMinIc !== undefined && Number.isFinite(Number(rawMinIc))
-      ? Number(rawMinIc)
-      : null;
+    rawMinIc !== "" && rawMinIc !== undefined ? Number(rawMinIc) : null;
+
   const rawMinHr = document.getElementById("modalScreenMinHitRate")?.value?.trim();
-  const minTickerHitRate =
-    rawMinHr !== "" && rawMinHr !== undefined && Number.isFinite(Number(rawMinHr))
-      ? Math.max(0, Math.min(1, Number(rawMinHr) / 100.0))
-      : null;
+  let minTickerHitRate = null;
+  if (rawMinHr !== "" && rawMinHr !== undefined) {
+    const parsedHr = Number(rawMinHr);
+    if (!Number.isFinite(parsedHr) || parsedHr < 0 || parsedHr > 100) {
+      showToast("Min Directional Hit Rate (%) must be between 0 and 100.", true);
+      return;
+    }
+    minTickerHitRate = parsedHr / 100.0;
+  }
   const keepUnratedReliability = Boolean(document.getElementById("modalScreenKeepUnrated")?.checked);
 
   if (minTickerIc !== null && (minTickerIc < -1 || minTickerIc > 1)) {

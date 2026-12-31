@@ -1104,6 +1104,10 @@ class TestTickerDiagnosticsPersistenceAndAPI(unittest.TestCase):
             }
 
         bridge.run_market_screening = _fake_screen
+        bridge.search_parquet_tickers = lambda **kwargs: [
+            {"ticker": "HIGH_BOTH", "name": "High Both", "sector": "Tech", "universe": "sp500", "total_predictions": 1},
+            {"ticker": "LOW_IC", "name": "Low IC", "sector": "Energy", "universe": "sp500", "total_predictions": 0},
+        ]
         server = create_server(host="127.0.0.1", port=0, db=self.db, bridge=bridge)
         port = server.server_address[1]
         t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1118,6 +1122,23 @@ class TestTickerDiagnosticsPersistenceAndAPI(unittest.TestCase):
             ts = {s["ticker"]: s for s in ov["tracked_stocks"]}
             self.assertIn("HIGH_BOTH", ts)
             self.assertAlmostEqual(ts["HIGH_BOTH"]["reliability"]["ts_ic_spearman"], 0.22, places=3)
+            # Prediction history also receives reliability & metadata enrichment
+            ph = {p["ticker"]: p for p in ov["prediction_history"]}
+            self.assertIn("HIGH_BOTH", ph)
+            self.assertAlmostEqual(ph["HIGH_BOTH"]["reliability"]["ts_ic_spearman"], 0.22, places=3)
+            self.assertEqual(ph["HIGH_BOTH"]["sector"], "Technology")
+            self.assertEqual(ph["HIGH_BOTH"]["universe"], "sp500")
+
+            # GET /api/parquet/search attaches reliability batch for unified dashboard filter
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/parquet/search?q=&universe=sp500&model_run=m_rel")
+            resp = conn.getresponse()
+            pq = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            pq_by_sym = {x["ticker"]: x for x in pq["tickers"]}
+            self.assertAlmostEqual(pq_by_sym["HIGH_BOTH"]["reliability"]["ts_ic_spearman"], 0.22, places=3)
+            self.assertAlmostEqual(pq_by_sym["LOW_IC"]["reliability"]["ts_ic_spearman"], -0.08, places=3)
 
             # POST /api/screen passes min_ticker_ic, min_ticker_hit_rate, keep_unrated_reliability
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -1151,6 +1172,700 @@ class TestTickerDiagnosticsPersistenceAndAPI(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_l1_rejects_bool_reliability_thresholds(self) -> None:
+        """L1: filter_tickers_by_reliability rejects bool values for min_ticker_ic and min_ticker_hit_rate."""
+        from stock_app.ticker_diagnostics import filter_tickers_by_reliability
+
+        for bad_bool in (True, False, np.bool_(True), np.bool_(False)):
+            with self.assertRaises(ValueError):
+                filter_tickers_by_reliability(self.db, ["AAPL"], config_id="m_rel", min_ticker_ic=bad_bool)
+            with self.assertRaises(ValueError):
+                filter_tickers_by_reliability(self.db, ["AAPL"], config_id="m_rel", min_ticker_hit_rate=bad_bool)
+
+    def test_h6_partial_null_metric_rows_parity_with_keep_unrated(self) -> None:
+        """H6: Partial/null metric rows respect keep_unrated while STILL enforcing the other threshold."""
+        from stock_app.ticker_diagnostics import filter_tickers_by_reliability
+
+        rows = [
+            {"horizon": "2d", "ticker": "EXACT_57", "n_obs": 30, "ts_ic_spearman": 0.10, "dir_hit_rate": 0.57},
+            {"horizon": "2d", "ticker": "NULL_IC_LOW_HR", "n_obs": 30, "ts_ic_spearman": None, "dir_hit_rate": 0.10},
+            {"horizon": "2d", "ticker": "NULL_IC_HIGH_HR", "n_obs": 30, "ts_ic_spearman": None, "dir_hit_rate": 0.65},
+            {"horizon": "2d", "ticker": "HIGH_IC_NULL_HR", "n_obs": 30, "ts_ic_spearman": 0.25, "dir_hit_rate": None},
+            {"horizon": "2d", "ticker": "LOW_IC_NULL_HR", "n_obs": 30, "ts_ic_spearman": -0.10, "dir_hit_rate": None},
+            {"horizon": "2d", "ticker": "BOTH_NULL", "n_obs": 30, "ts_ic_spearman": None, "dir_hit_rate": None},
+        ]
+        self.db.save_model_evaluation(
+            config_id="m_h6", kind="single",
+            window_start="2026-09-01", window_end="2026-12-01",
+            trading_days=30, queries_per_date=256, top_k=5, is_strictly_oos=True,
+            metrics={"ic": 0.05}, equity_curves={}, ticker_rows=rows,
+        )
+        cands = [
+            "EXACT_57", "NULL_IC_LOW_HR", "NULL_IC_HIGH_HR",
+            "HIGH_IC_NULL_HR", "LOW_IC_NULL_HR", "BOTH_NULL", "UNRATED",
+        ]
+
+        # keep_unrated=False: any missing metric or missing row is excluded; exact 0.57 passes
+        kept_strict, meta_strict = filter_tickers_by_reliability(
+            self.db, cands, config_id="m_h6", horizon="2d",
+            min_ticker_ic=0.05, min_ticker_hit_rate=0.57, keep_unrated=False,
+        )
+        self.assertEqual(kept_strict, ["EXACT_57"])
+        self.assertEqual(meta_strict["matched_config_id"], "m_h6")
+        self.assertEqual(meta_strict["horizon"], "2d")
+
+        # keep_unrated=True: missing IC does NOT bypass min_ticker_hit_rate (NULL_IC_LOW_HR excluded),
+        # and missing HR does NOT bypass min_ticker_ic (LOW_IC_NULL_HR excluded).
+        kept_unrated, _ = filter_tickers_by_reliability(
+            self.db, cands, config_id="m_h6", horizon="2d",
+            min_ticker_ic=0.05, min_ticker_hit_rate=0.57, keep_unrated=True,
+        )
+        self.assertEqual(
+            kept_unrated,
+            ["EXACT_57", "NULL_IC_HIGH_HR", "HIGH_IC_NULL_HR", "BOTH_NULL", "UNRATED"],
+        )
+
+    def test_h4_screening_forwards_reliability_filters_to_multipass(self) -> None:
+        """H4: ScreeningService.run_market_screening forwards reliability filter args to MultiPassScreener."""
+        from unittest.mock import patch
+        from stock_app.screening import ScreeningService
+
+        svc = ScreeningService(registry=MagicMock(), market_data=MagicMock(), inference_engine=MagicMock())
+        captured: dict = {}
+
+        def _fake_mps_run_screen(self_mps, **kwargs):
+            captured.update(kwargs)
+            return {"id": 1, "results": {}}
+
+        with patch("stock_app.multi_pass_screener.MultiPassScreener.run_screen", new=_fake_mps_run_screen):
+            svc.run_market_screening(
+                db=self.db,
+                universe="sp500",
+                num_passes=3,
+                ranking_mode="cone_sharpe",
+                target_horizon=5,
+                min_ticker_ic=0.07,
+                min_ticker_hit_rate=0.56,
+                keep_unrated_reliability=True,
+            )
+
+        self.assertAlmostEqual(captured["min_ticker_ic"], 0.07)
+        self.assertAlmostEqual(captured["min_ticker_hit_rate"], 0.56)
+        self.assertTrue(captured["keep_unrated_reliability"])
+        self.assertEqual(captured["target_horizon"], 5)
+
+    def test_h5_active_model_strictness_horizon_and_pure_1h_rejection(self) -> None:
+        """H5: Require active-model match, honor target horizon, and reject pure 1h reliability pre-filtering."""
+        import pandas as pd
+        from unittest.mock import patch
+        from stock_app.multi_pass_screener import MultiPassScreener
+        from stock_app.screening import ScreeningService
+        from stock_app.ticker_diagnostics import filter_tickers_by_reliability
+
+        # Persist diagnostics ONLY for m_other (2d) and m_horiz (different 2d vs 5d stats)
+        self.db.save_model_evaluation(
+            config_id="m_other", kind="single",
+            window_start="2026-09-01", window_end="2026-12-01",
+            trading_days=60, queries_per_date=256, top_k=5, is_strictly_oos=True,
+            metrics={"ic": 0.1}, equity_curves={},
+            ticker_rows=[
+                {"horizon": "2d", "ticker": "AAPL", "n_obs": 60, "ts_ic_spearman": 0.30, "dir_hit_rate": 0.65},
+            ],
+        )
+        self.db.save_model_evaluation(
+            config_id="m_horiz", kind="single",
+            window_start="2026-09-01", window_end="2026-12-01",
+            trading_days=60, queries_per_date=256, top_k=5, is_strictly_oos=True,
+            metrics={"ic": 0.1}, equity_curves={},
+            ticker_rows=[
+                {"horizon": "2d", "ticker": "HORIZ_5D_ONLY", "n_obs": 60, "ts_ic_spearman": -0.25, "dir_hit_rate": 0.40},
+                {"horizon": "5d", "ticker": "HORIZ_5D_ONLY", "n_obs": 60, "ts_ic_spearman": 0.35, "dir_hit_rate": 0.68},
+            ],
+        )
+
+        # 1. Untested model must NOT silently fall back to m_other when keep_unrated=False
+        with self.assertRaises(ValueError) as ctx:
+            filter_tickers_by_reliability(
+                self.db, ["AAPL"], config_id="m_untested", min_ticker_ic=0.05, keep_unrated=False,
+            )
+        self.assertIn("m_untested", str(ctx.exception))
+
+        # With keep_unrated=True on untested model, matched_config_id stays None (never m_other)
+        kept_u, meta_u = filter_tickers_by_reliability(
+            self.db, ["AAPL"], config_id="m_untested", min_ticker_ic=0.05, keep_unrated=True,
+        )
+        self.assertEqual(kept_u, ["AAPL"])
+        self.assertIsNone(meta_u["matched_config_id"])
+
+        # 2. Stub DB accepting allow_model_fallback receives allow_model_fallback=False
+        called_kwargs: dict = {}
+
+        class _StubFallbackDb:
+            def get_tickers_reliability_batch(self, tickers, config_id=None, horizon=None, allow_model_fallback=True):
+                called_kwargs.update(
+                    config_id=config_id, horizon=horizon, allow_model_fallback=allow_model_fallback
+                )
+                return {
+                    "AAPL": {
+                        "ticker": "AAPL", "config_id": config_id, "is_active_model_match": True,
+                        "horizon": horizon or "2d", "ts_ic_spearman": 0.20, "dir_hit_rate": 0.60,
+                    }
+                }
+
+        kept_s, meta_s = filter_tickers_by_reliability(
+            _StubFallbackDb(), ["AAPL"], config_id="m_exact", horizon="5d", min_ticker_ic=0.05
+        )
+        self.assertEqual(kept_s, ["AAPL"])
+        self.assertFalse(called_kwargs["allow_model_fallback"])
+        self.assertEqual(meta_s["matched_config_id"], "m_exact")
+        self.assertEqual(meta_s["horizon"], "5d")
+
+        # 3. Defense-in-depth rejects rows with is_active_model_match=False even on legacy DB stub
+        class _LegacyDbStub:
+            def get_tickers_reliability_batch(self, tickers, config_id=None, horizon=None):
+                return {
+                    "AAPL": {
+                        "ticker": "AAPL", "config_id": "m_other", "is_active_model_match": False,
+                        "horizon": "2d", "ts_ic_spearman": 0.40, "dir_hit_rate": 0.70,
+                    }
+                }
+
+        with self.assertRaises(ValueError):
+            filter_tickers_by_reliability(
+                _LegacyDbStub(), ["AAPL"], config_id="m_untested", min_ticker_ic=0.05, keep_unrated=False
+            )
+
+        # 4. Target horizon selection: HORIZ_5D_ONLY passes on 5d, excluded on 2d
+        kept_5d, meta_5d = filter_tickers_by_reliability(
+            self.db, ["HORIZ_5D_ONLY"], config_id="m_horiz", horizon="5d", min_ticker_ic=0.10,
+        )
+        self.assertEqual(kept_5d, ["HORIZ_5D_ONLY"])
+        self.assertEqual(meta_5d["matched_config_id"], "m_horiz")
+        self.assertEqual(meta_5d["horizon"], "5d")
+        with self.assertRaises(ValueError):
+            filter_tickers_by_reliability(
+                self.db, ["HORIZ_5D_ONLY"], config_id="m_horiz", horizon="2d", min_ticker_ic=0.10,
+            )
+
+        # 5. Pure 1h screen raises clear ValueError in BOTH ScreeningService and MultiPassScreener
+        import torch
+
+        class _HourlyScreener:
+            device = torch.device("cpu")
+            model = torch.nn.Linear(2, 2)
+            hp = {"resolution": "1h", "interval": "1h", "horizon_unit": "h", "milestones": [1, 2]}
+            quantiles = [0.1, 0.5, 0.9]
+            lookback = 60
+            is_dual = False
+
+            def resolve_tickers(self, u):
+                return ["AAPL"]
+
+        class _HourlyEngine:
+            device = torch.device("cpu")
+            inference_lock = threading.RLock()
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                return _HourlyScreener(), Path("/tmp/hourly.pt"), "m_hourly"
+
+        svc_1h = ScreeningService(registry=MagicMock(), market_data=MagicMock(), inference_engine=_HourlyEngine())
+        with self.assertRaises(ValueError) as ctx_s1h:
+            svc_1h.run_market_screening(
+                db=self.db, universe="sp500", interval="auto", min_ticker_ic=0.05,
+            )
+        self.assertIn("1h", str(ctx_s1h.exception).lower())
+
+        mps_1h = MultiPassScreener(registry=MagicMock(), market_data=MagicMock(), inference_engine=_HourlyEngine())
+        with self.assertRaises(ValueError) as ctx_m1h:
+            mps_1h.run_screen(
+                db=self.db, universes="sp500", interval="auto", min_ticker_hit_rate=0.55,
+            )
+        self.assertIn("1h", str(ctx_m1h.exception).lower())
+
+        # 6. MultiPassScreener passes normalized used_run_id (not 'active') and target_horizon '5d'
+        class _Daily5dScreener:
+            device = torch.device("cpu")
+            model = torch.nn.Linear(2, 2)
+            hp = {"milestones": [1, 2, 5]}
+            quantiles = [0.1, 0.5, 0.9]
+            lookback = 5
+            is_dual = False
+
+            def screen(self, tickers, interval="1d", batch_size=128, min_price=0.0):
+                return pd.DataFrame([
+                    {
+                        "ticker": t, "name": t, "sector": "Tech", "universe": "sp500",
+                        "is_index": False, "last_date": "2026-12-01", "last_close": 100.0,
+                        "ret_1d_10": -0.01, "ret_1d_50": 0.01, "ret_1d_90": 0.03,
+                        "ret_2d_10": -0.02, "ret_2d_50": 0.02, "ret_2d_90": 0.05,
+                        "ret_5d_10": -0.03, "ret_5d_50": 0.05, "ret_5d_90": 0.09,
+                    }
+                    for t in tickers
+                ])
+
+        class _Daily5dEngine:
+            device = torch.device("cpu")
+            inference_lock = threading.RLock()
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                return _Daily5dScreener(), Path("/tmp/m_horiz.pt"), "m_horiz"
+
+        fake_md = MagicMock()
+        fake_md.data_dir = self.root
+        fake_md.resolve_universe_selection.return_value = ["HORIZ_5D_ONLY"]
+        df_ohlcv = pd.DataFrame(
+            {
+                "Close": [100.0 + i for i in range(30)],
+                "Volume": [1_000_000.0] * 30,
+            },
+            index=pd.date_range("2026-10-01", periods=30, freq="B"),
+        )
+        fake_md.loader.load.return_value = df_ohlcv
+        fake_md.loader.list_stored_tickers.return_value = []
+
+        mps_5d = MultiPassScreener(registry=MagicMock(), market_data=fake_md, inference_engine=_Daily5dEngine())
+        with patch("stock_app.multi_pass_screener.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved_5d = mps_5d.run_screen(
+                db=self.db,
+                universes="sp500",
+                target_horizon=5,
+                model_run="active",
+                active_run_id="m_horiz",
+                min_ticker_ic=0.10,
+                keep_unrated_reliability=False,
+            )
+        rf_meta = saved_5d["results"]["reliability_filter"]
+        self.assertEqual(rf_meta["matched_config_id"], "m_horiz")
+        self.assertEqual(rf_meta["horizon"], "5d")
+        self.assertEqual(rf_meta["after_count"], 1)
+
+    def test_m6_single_pass_preserves_macro_anchors_candidates_and_indexes_only(self) -> None:
+        """M6: Single-pass screening preserves macro context anchors, pre-filter total_candidates, and indexes-only universes."""
+        import pandas as pd
+        from unittest.mock import patch
+        from stock_app.screening import ScreeningService
+        from stock_app.ticker_diagnostics import filter_tickers_by_reliability
+
+        # 1. Empty equity list (indexes-only) must NOT raise ValueError even on untested model
+        kept_empty, meta_empty = filter_tickers_by_reliability(
+            self.db, [], config_id="no_such_model", min_ticker_ic=0.10, keep_unrated=False,
+        )
+        self.assertEqual(kept_empty, [])
+        self.assertTrue(meta_empty["active"])
+        self.assertEqual(meta_empty["before_count"], 0)
+        self.assertEqual(meta_empty["after_count"], 0)
+
+        # 2. Single-pass ScreeningService preserves EURUSD=X, GC=F, BZ=F, TLT, SPY, ^GSPC and records pre-filter total_candidates
+        self.db.save_model_evaluation(
+            config_id="m_m6", kind="single",
+            window_start="2026-09-01", window_end="2026-12-01",
+            trading_days=60, queries_per_date=256, top_k=5, is_strictly_oos=True,
+            metrics={"ic": 0.08}, equity_curves={},
+            ticker_rows=[
+                {"horizon": "2d", "ticker": "GOOD_EQ", "n_obs": 60, "ts_ic_spearman": 0.25, "dir_hit_rate": 0.62},
+                {"horizon": "2d", "ticker": "BAD_EQ", "n_obs": 60, "ts_ic_spearman": -0.15, "dir_hit_rate": 0.42},
+            ],
+        )
+
+        import torch
+
+        class _SingleScreener:
+            def __init__(self, universe_tickers):
+                self.device = torch.device("cpu")
+                self.model = torch.nn.Linear(2, 2)
+                self.hp = {"milestones": [1, 2]}
+                self.quantiles = [0.1, 0.5, 0.9]
+                self.lookback = 60
+                self.is_dual = False
+                self._universe_tickers = list(universe_tickers)
+                self.received_tickers = []
+
+            def resolve_tickers(self, u):
+                return list(self._universe_tickers)
+
+            def screen(self, tickers, interval="1d", batch_size=128, min_price=0.0):
+                self.received_tickers = list(tickers)
+                return pd.DataFrame([
+                    {
+                        "ticker": t, "name": t, "sector": "Index" if t.startswith("^") else "Tech",
+                        "universe": "indexes" if t.startswith("^") else "sp500",
+                        "is_index": t.startswith("^"),
+                        "last_date": "2026-12-01", "last_close": 100.0,
+                        "ret_1d_10": -0.01, "ret_1d_50": 0.01, "ret_1d_90": 0.03,
+                        "ret_2d_10": -0.02, "ret_2d_50": 0.02, "ret_2d_90": 0.05,
+                    }
+                    for t in tickers
+                ])
+
+        class _SingleEngine:
+            def __init__(self, scr):
+                self.device = torch.device("cpu")
+                self.inference_lock = threading.RLock()
+                self._scr = scr
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                return self._scr, Path("/tmp/m_m6.pt"), "m_m6"
+
+        all_syms = ["GOOD_EQ", "BAD_EQ", "EURUSD=X", "GC=F", "BZ=F", "TLT", "SPY", "^GSPC"]
+        scr = _SingleScreener(all_syms)
+        md = MagicMock(data_dir=self.root)
+        svc = ScreeningService(registry=MagicMock(), market_data=md, inference_engine=_SingleEngine(scr))
+
+        with patch("stock_app.screening.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved = svc.run_market_screening(
+                db=self.db,
+                universe="all",
+                model_run="active",
+                active_run_id="m_m6",
+                min_ticker_ic=0.05,
+                keep_unrated_reliability=False,
+            )
+
+        self.assertIn("GOOD_EQ", scr.received_tickers)
+        self.assertNotIn("BAD_EQ", scr.received_tickers)
+        for anchor in ("EURUSD=X", "GC=F", "BZ=F", "TLT", "SPY", "^GSPC"):
+            self.assertIn(anchor, scr.received_tickers, f"Macro/index anchor {anchor} was stripped!")
+        # Pre-filter total_candidates must reflect all 8 resolved tickers, not post-filter 7
+        self.assertEqual(saved["total_candidates"], len(all_syms))
+        self.assertEqual(saved["results"]["reliability_filter"]["matched_config_id"], "m_m6")
+        self.assertEqual(saved["results"]["reliability_filter"]["horizon"], "2d")
+
+        # 3. Indexes-only universe succeeds without crashing when reliability filter is active
+        idx_scr = _SingleScreener(["^GSPC", "^N225"])
+        svc_idx = ScreeningService(registry=MagicMock(), market_data=md, inference_engine=_SingleEngine(idx_scr))
+        with patch("stock_app.screening.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved_idx = svc_idx.run_market_screening(
+                db=self.db,
+                universe="indexes",
+                model_run="active",
+                active_run_id="m_m6",
+                min_ticker_ic=0.10,
+                keep_unrated_reliability=False,
+            )
+        self.assertEqual(saved_idx["total_candidates"], 2)
+        self.assertEqual(set(idx_scr.received_tickers), {"^GSPC", "^N225"})
+
+    def test_h2_single_pass_excludes_macro_context_from_stocks_df(self) -> None:
+        """High #2: Macro/context-only tickers stay in model context but do NOT leak into stocks_df."""
+        import pandas as pd
+        import torch
+        from unittest.mock import patch
+        from stock_app.screening import ScreeningService
+
+        self.db.save_model_evaluation(
+            config_id="m_h2_ctx", kind="single",
+            window_start="2026-09-01", window_end="2026-12-01",
+            trading_days=60, queries_per_date=256, top_k=5, is_strictly_oos=True,
+            metrics={"ic": 0.08}, equity_curves={},
+            ticker_rows=[
+                {"horizon": "2d", "ticker": "GOOD_EQ", "n_obs": 60, "ts_ic_spearman": 0.25, "dir_hit_rate": 0.62},
+                {"horizon": "2d", "ticker": "BAD_EQ", "n_obs": 60, "ts_ic_spearman": -0.20, "dir_hit_rate": 0.40},
+            ],
+        )
+
+        class _CtxScreener:
+            def __init__(self, universe_tickers):
+                self.device = torch.device("cpu")
+                self.model = torch.nn.Linear(2, 2)
+                self.hp = {"milestones": [1, 2]}
+                self.quantiles = [0.1, 0.5, 0.9]
+                self.lookback = 60
+                self.is_dual = False
+                self._universe_tickers = list(universe_tickers)
+                self.received_tickers = []
+
+            def resolve_tickers(self, u):
+                return list(self._universe_tickers)
+
+            def screen(self, tickers, interval="1d", batch_size=128, min_price=0.0):
+                self.received_tickers = list(tickers)
+                return pd.DataFrame([
+                    {
+                        "ticker": t, "name": t,
+                        "sector": "Index" if t.startswith("^") else "Tech",
+                        "universe": "indexes" if t.startswith("^") else "sp500",
+                        "is_index": t.startswith("^"),
+                        "last_date": "2026-12-01", "last_close": 100.0,
+                        "ret_1d_10": -0.01, "ret_1d_50": 0.01, "ret_1d_90": 0.03,
+                        "ret_2d_10": -0.02, "ret_2d_50": 0.09 if t != "GOOD_EQ" else 0.02, "ret_2d_90": 0.12,
+                        "volatility_spread": 0.10,
+                    }
+                    for t in tickers
+                ])
+
+        class _CtxEngine:
+            def __init__(self, scr):
+                self.device = torch.device("cpu")
+                self.inference_lock = threading.RLock()
+                self._scr = scr
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                return self._scr, Path("/tmp/m_h2_ctx.pt"), "m_h2_ctx"
+
+        all_syms = ["GOOD_EQ", "BAD_EQ", "EURUSD=X", "GC=F", "BZ=F", "TLT", "SPY", "^GSPC"]
+        scr = _CtxScreener(all_syms)
+        md = MagicMock(data_dir=self.root)
+        svc = ScreeningService(registry=MagicMock(), market_data=md, inference_engine=_CtxEngine(scr))
+
+        with patch("stock_app.screening.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved = svc.run_market_screening(
+                db=self.db,
+                universe="all",
+                model_run="active",
+                active_run_id="m_h2_ctx",
+                min_ticker_ic=0.05,
+                keep_unrated_reliability=False,
+                save_all_screened=True,
+            )
+
+        # Context tickers were passed to screener.screen() for market context
+        for anchor in ("EURUSD=X", "GC=F", "BZ=F", "TLT", "SPY", "^GSPC"):
+            self.assertIn(anchor, scr.received_tickers)
+
+        # None of the macro/context tickers may leak into equity lists
+        res = saved["results"]
+        for key in ("top_bullish", "top_bearish", "top_volatility"):
+            syms = [r["ticker"] for r in res[key]]
+            self.assertEqual(syms, ["GOOD_EQ"], f"Context ticker leaked into {key}: {syms}")
+        self.assertEqual([r["ticker"] for r in res["indexes"]], ["^GSPC"])
+
+    def test_h3_resolve_ensemble_models_single_config_and_adhoc_active(self) -> None:
+        """High #3: _resolve_ensemble_models respects kind='single' and normalizes ad-hoc 'active' run_id."""
+        from stock_app.multi_pass_screener import MultiPassScreener
+
+        mps = MultiPassScreener(registry=MagicMock(), market_data=MagicMock(), inference_engine=MagicMock())
+
+        class _ConfigDbStub:
+            def __init__(self, cfgs):
+                self._cfgs = cfgs
+
+            def get_model_config(self, config_id):
+                return self._cfgs.get(config_id)
+
+        db_stub = _ConfigDbStub({
+            "saved_single": {"config_id": "saved_single", "kind": "single", "members": []},
+            "saved_ens": {
+                "config_id": "saved_ens",
+                "kind": "ensemble",
+                "members": [{"run_id": "m1", "weight": 0.5}, {"run_id": "m2", "weight": 0.5}],
+            },
+        })
+
+        # 1. Saved kind="single" config must NOT be misclassified as an ensemble
+        is_ens, members, run_id = mps._resolve_ensemble_models(
+            db=db_stub, model_run="saved_single", active_run_id="default"
+        )
+        self.assertFalse(is_ens)
+        self.assertEqual(members, [])
+        self.assertEqual(run_id, "saved_single")
+
+        # 2. Saved kind="ensemble" config without "ens" prefix resolves as ensemble
+        is_ens, members, run_id = mps._resolve_ensemble_models(
+            db=db_stub, model_run="saved_ens", active_run_id="default"
+        )
+        self.assertTrue(is_ens)
+        self.assertEqual(len(members), 2)
+        self.assertEqual(run_id, "saved_ens")
+
+        # 3. Ad-hoc ensemble_members with model_run="active" / "default" / "root" / None -> "ad_hoc_ensemble"
+        adhoc = [{"run_id": "m1", "weight": 1.0}]
+        for sentinel in ("active", "default", "root", "", None):
+            is_ens, members, run_id = mps._resolve_ensemble_models(
+                db=db_stub, model_run=sentinel, ensemble_members=adhoc, active_run_id="saved_single"
+            )
+            self.assertTrue(is_ens)
+            self.assertEqual(members, adhoc)
+            self.assertEqual(run_id, "ad_hoc_ensemble")
+
+        # 4. Explicit custom run_id with ensemble_members is preserved
+        is_ens, members, run_id = mps._resolve_ensemble_models(
+            db=db_stub, model_run="custom_ens_run", ensemble_members=adhoc, active_run_id="saved_single"
+        )
+        self.assertTrue(is_ens)
+        self.assertEqual(run_id, "custom_ens_run")
+
+    def test_m7_legacy_1_2_term_alignment_in_multipass_screener(self) -> None:
+        """Medium #7: Legacy [1, 2] models (day1_ret_50/cum2d_ret_50) compute term_aligned properly."""
+        import pandas as pd
+        import torch
+        from unittest.mock import patch
+        from stock_app.multi_pass_screener import MultiPassScreener
+
+        class _LegacyScreener:
+            device = torch.device("cpu")
+            model = torch.nn.Linear(2, 2)
+            hp = {"milestones": [1, 2]}
+            quantiles = [0.1, 0.5, 0.9]
+            lookback = 5
+            is_dual = False
+
+            def screen(self, tickers, interval="1d", batch_size=128, min_price=0.0):
+                rows_map = {
+                    "BULL_EQ": (0.01, 0.03, 0.00, 0.06, False),
+                    "BEAR_EQ": (-0.01, -0.03, -0.06, 0.00, False),
+                    "MIX_EQ": (0.02, -0.01, -0.04, 0.02, False),
+                    "^GSPC": (0.005, 0.015, -0.01, 0.04, True),
+                }
+                out = []
+                for t in tickers:
+                    d1, c2, c2_10, c2_90, is_idx = rows_map[t]
+                    out.append({
+                        "ticker": t, "name": t,
+                        "sector": "Index" if is_idx else "Tech",
+                        "universe": "indexes" if is_idx else "sp500",
+                        "is_index": is_idx,
+                        "last_date": "2026-12-01", "last_close": 100.0,
+                        "day1_ret_50": d1,
+                        "cum2d_ret_10": c2_10, "cum2d_ret_50": c2, "cum2d_ret_90": c2_90,
+                    })
+                return pd.DataFrame(out)
+
+        class _LegacyEngine:
+            device = torch.device("cpu")
+            inference_lock = threading.RLock()
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                return _LegacyScreener(), Path("/tmp/legacy.pt"), "m_legacy"
+
+        fake_md = MagicMock(data_dir=self.root)
+        fake_md.resolve_universe_selection.return_value = ["BULL_EQ", "BEAR_EQ", "MIX_EQ", "^GSPC"]
+        fake_md.loader.load.return_value = pd.DataFrame(
+            {"Close": [100.0 + i for i in range(30)], "Volume": [1_000_000.0] * 30},
+            index=pd.date_range("2026-10-01", periods=30, freq="B"),
+        )
+        fake_md.loader.list_stored_tickers.return_value = []
+
+        mps = MultiPassScreener(registry=MagicMock(), market_data=fake_md, inference_engine=_LegacyEngine())
+        with patch("stock_app.multi_pass_screener.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved = mps.run_screen(
+                db=self.db,
+                universes="sp500",
+                cohort_fraction=1.0,
+                require_term_alignment=True,
+                model_run="m_legacy",
+                active_run_id="m_legacy",
+            )
+
+        res = saved["results"]
+        self.assertEqual([r["ticker"] for r in res["top_bullish"]], ["BULL_EQ"])
+        self.assertEqual(res["top_bullish"][0]["term_aligned"], "bull_aligned")
+        self.assertEqual([r["ticker"] for r in res["top_bearish"]], ["BEAR_EQ"])
+        self.assertEqual(res["top_bearish"][0]["term_aligned"], "bear_aligned")
+        self.assertEqual(res["indexes"][0]["ticker"], "^GSPC")
+        self.assertEqual(res["indexes"][0]["term_aligned"], "bull_aligned")
+
+    def test_l10_non_finite_floats_and_bool_preservation(self) -> None:
+        """Low #10: clean_records preserves bools and sanitizes ±inf; ensemble blend ignores ±inf."""
+        import math
+        import pandas as pd
+        import torch
+        from unittest.mock import patch
+        from stock_app.multi_pass_screener import MultiPassScreener
+        from stock_app.screening import ScreeningService
+
+        # 1. Single-pass clean_records preserves bool (not coerced to int) and sanitizes ±inf -> 0.0
+        class _InfSingleScreener:
+            device = torch.device("cpu")
+            model = torch.nn.Linear(2, 2)
+            hp = {"milestones": [1, 2]}
+            quantiles = [0.1, 0.5, 0.9]
+            lookback = 60
+            is_dual = False
+
+            def resolve_tickers(self, u):
+                return ["AAPL"]
+
+            def screen(self, tickers, interval="1d", batch_size=128, min_price=0.0):
+                return pd.DataFrame([{
+                    "ticker": "AAPL", "name": "Apple", "sector": "Tech", "universe": "sp500",
+                    "is_index": False, "last_date": "2026-12-01", "last_close": 150.0,
+                    "ret_1d_10": float("-inf"), "ret_1d_50": 0.01, "ret_1d_90": float("inf"),
+                    "ret_2d_10": -0.02, "ret_2d_50": 0.03, "ret_2d_90": 0.05,
+                    "volatility_spread": float("inf"),
+                }])
+
+        class _InfSingleEngine:
+            device = torch.device("cpu")
+            inference_lock = threading.RLock()
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                return _InfSingleScreener(), Path("/tmp/inf.pt"), "m_inf"
+
+        svc = ScreeningService(
+            registry=MagicMock(), market_data=MagicMock(data_dir=self.root), inference_engine=_InfSingleEngine()
+        )
+        with patch("stock_app.screening.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved_single = svc.run_market_screening(
+                db=self.db, universe="sp500", model_run="m_inf", active_run_id="m_inf"
+            )
+        row_s = saved_single["results"]["top_bullish"][0]
+        self.assertIs(type(row_s["is_index"]), bool)
+        self.assertFalse(row_s["is_index"])
+        self.assertEqual(row_s["ret_1d_10"], 0.0)
+        self.assertEqual(row_s["ret_1d_90"], 0.0)
+        self.assertEqual(row_s["volatility_spread"], 0.0)
+
+        # 2. Ensemble blend excludes ±inf members via isfinite() and clean_records sanitizes ±inf
+        class _EnsMemberScreener:
+            def __init__(self, r2_50, extra_inf=False):
+                self.device = torch.device("cpu")
+                self.model = torch.nn.Linear(2, 2)
+                self.hp = {"milestones": [1, 2]}
+                self.quantiles = [0.1, 0.5, 0.9]
+                self.lookback = 5
+                self.is_dual = False
+                self._r2_50 = r2_50
+                self._extra_inf = extra_inf
+
+            def screen(self, tickers, interval="1d", batch_size=128, min_price=0.0):
+                return pd.DataFrame([{
+                    "ticker": t, "name": t, "sector": "Tech", "universe": "sp500",
+                    "is_index": False, "last_date": "2026-12-01", "last_close": 100.0,
+                    "ret_1d_10": -0.01, "ret_1d_50": 0.01, "ret_1d_90": 0.03,
+                    "ret_2d_10": -0.02, "ret_2d_50": self._r2_50, "ret_2d_90": 0.08,
+                    "custom_metric": float("inf") if self._extra_inf else 1.5,
+                } for t in tickers])
+
+        m_inf_scr = _EnsMemberScreener(float("inf"), extra_inf=True)
+        m_ok_scr = _EnsMemberScreener(0.04, extra_inf=False)
+
+        class _EnsInfEngine:
+            device = torch.device("cpu")
+            inference_lock = threading.RLock()
+
+            def resolve_screener_and_run_id(self, model_run=None, active_run_id="default"):
+                if model_run == "m_inf":
+                    return m_inf_scr, Path("/tmp/m_inf.pt"), "m_inf"
+                return m_ok_scr, Path("/tmp/m_ok.pt"), "m_ok"
+
+        fake_md = MagicMock(data_dir=self.root)
+        fake_md.resolve_universe_selection.return_value = ["AAPL"]
+        fake_md.loader.load.return_value = pd.DataFrame(
+            {"Close": [100.0 + i for i in range(30)], "Volume": [1_000_000.0] * 30},
+            index=pd.date_range("2026-10-01", periods=30, freq="B"),
+        )
+        fake_md.loader.list_stored_tickers.return_value = []
+
+        mps = MultiPassScreener(registry=MagicMock(), market_data=fake_md, inference_engine=_EnsInfEngine())
+        with patch("stock_app.multi_pass_screener.get_fx_to_usd_rates", return_value={"USD": 1.0}):
+            saved_ens = mps.run_screen(
+                db=self.db,
+                universes="sp500",
+                model_run="active",
+                active_run_id="m_ok",
+                ensemble_members=[
+                    {"run_id": "m_inf", "weight": 0.5},
+                    {"run_id": "m_ok", "weight": 0.5},
+                ],
+            )
+        row_e = saved_ens["results"]["top_bullish"][0]
+        self.assertAlmostEqual(row_e["ret_2d_50"], 0.04, places=5)
+        self.assertTrue(math.isfinite(row_e["ret_50"]))
+        self.assertIsNone(row_e["custom_metric"])
+        # Entire single-pass and multi-pass payloads must serialize cleanly with strict RFC JSON (no NaN/Inf)
+        json.dumps(saved_single, allow_nan=False)
+        json.dumps(saved_ens, allow_nan=False)
 
 
 if __name__ == "__main__":

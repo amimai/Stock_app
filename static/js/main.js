@@ -31,6 +31,15 @@ import {
   setTrackedViewMode,
   toggleSort2d,
   clearTrackedTableFilters,
+  clearSingleDashboardFilter,
+  clearPendingSavedFilter,
+  applyAllDashboardFilters,
+  loadSavedDashboardFilters,
+  saveDashboardFiltersNow,
+  schedulePersistDashboardFilters,
+  saveDashboardFilterPreset,
+  applyDashboardFilterPreset,
+  deleteDashboardFilterPreset,
   renderTrackedStocksTable,
   searchParquetMemory,
   renderParquetTable,
@@ -88,15 +97,17 @@ import {
   renderTickerDiagnosticsScatter,
   handleTickerDiagnosticsEvent,
 } from "./views/ticker_diagnostics.js";
-import { initTooltips } from "./tooltips.js";
+import { initTooltips, hideTooltip } from "./tooltips.js";
 import { runTrackedJob } from "./jobs_poller.js";
 
 export function setupDateInputWrappers() {
   document.querySelectorAll(".date-input-wrap").forEach((wrap) => {
+    if (wrap.dataset?.dateWrapBound === "1") return;
     const textInput = wrap.querySelector(".date-picker-text");
     const nativeInput = wrap.querySelector(".date-picker-native-overlay");
     const btn = wrap.querySelector(".btn-calendar-trigger");
     if (!textInput) return;
+    if (wrap.dataset) wrap.dataset.dateWrapBound = "1";
 
     if (nativeInput) {
       // Sync from native picker to text input
@@ -152,6 +163,7 @@ export function setupDateInputWrappers() {
 export function showView(viewName) {
   AppState.view = viewName;
   AppState.navigationSeq += 1;
+  hideTooltip();
   window.StockAppCharts?.hideChartHoverTooltip?.();
   const dashView = document.getElementById("dashboardView");
   const runsView = document.getElementById("modelRunsView");
@@ -173,6 +185,9 @@ export function showView(viewName) {
     runsView?.classList.remove("hidden");
     btnRuns?.classList.add("active");
     renderModelRunsView();
+    if (AppState.selectedModelDetail) {
+      renderDetailEquityCanvases();
+    }
     const tickerPane = document.getElementById("subtabTickerAccuracy");
     if (tickerPane && !tickerPane.classList.contains("hidden")) {
       renderTickerDiagnosticsScatter();
@@ -212,11 +227,6 @@ window.openScreenModalForShortlist = openScreenModalForShortlist;
 window.addEventListener("DOMContentLoaded", async () => {
   initTooltips();
   setupDateInputWrappers();
-  await loadModels();
-  await loadOverview();
-  loadUniversesCatalog();
-  updateRankingPreviewBox();
-  searchParquetMemory();
 
   // Navigation & View switching
   document.getElementById("navHomeBtn")?.addEventListener("click", () => showView("dashboard"));
@@ -312,9 +322,6 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnCloseEnsembleBuilder")?.addEventListener("click", () => {
     closeEnsembleBuilder();
   });
-  document.getElementById("chkSelectAllModels")?.addEventListener("change", (e) => {
-    selectAllModels(Boolean(e.target.checked));
-  });
 
   // Ensemble Builder Actions
   document.getElementById("ensembleOptMode")?.addEventListener("change", () => {
@@ -371,7 +378,88 @@ window.addEventListener("DOMContentLoaded", async () => {
     handleTickerDiagnosticsEvent(e);
   });
 
-  // Horizon Switcher Pills on Tracked Stocks Table (0d, 1d, 2d, 3d, 5d, 20d)
+  // ==================== UNIFIED TOP DASHBOARD FILTER PANEL ====================
+
+  // Collapse / expand unified filter panel body (persists collapsed state)
+  document.getElementById("btnToggleDashFilters")?.addEventListener("click", (e) => {
+    const body = document.getElementById("dashFilterBody");
+    if (!body) return;
+    const willHide = !body.classList.contains("hidden");
+    body.classList.toggle("hidden", willHide);
+    e.currentTarget.setAttribute("aria-expanded", willHide ? "false" : "true");
+    e.currentTarget.textContent = willHide ? "▸ Show" : "▾ Hide";
+    schedulePersistDashboardFilters();
+  });
+
+  // Save current filter settings immediately (retained across app restarts)
+  document.getElementById("btnSaveDashFilters")?.addEventListener("click", () => {
+    saveDashboardFiltersNow({ showFeedback: true });
+  });
+
+  // Named Filter Presets bar & selector
+  const presetBar = document.getElementById("dashPresetSaveBar");
+  const presetNameInput = document.getElementById("dashPresetNameInput");
+  document.getElementById("btnOpenPresetSaveBar")?.addEventListener("click", () => {
+    if (!presetBar) return;
+    presetBar.classList.toggle("hidden");
+    if (!presetBar.classList.contains("hidden") && presetNameInput) {
+      presetNameInput.value = AppState.activeFilterPresetName || "";
+      presetNameInput.focus();
+    }
+  });
+  document.getElementById("btnCancelSavePreset")?.addEventListener("click", () => {
+    presetBar?.classList.add("hidden");
+  });
+  const confirmSavePreset = async () => {
+    const name = presetNameInput?.value?.trim() || "";
+    const saved = await saveDashboardFilterPreset(name);
+    if (saved) {
+      presetBar?.classList.add("hidden");
+      if (presetNameInput) presetNameInput.value = "";
+    }
+  };
+  document.getElementById("btnConfirmSavePreset")?.addEventListener("click", confirmSavePreset);
+  presetNameInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      confirmSavePreset();
+    } else if (e.key === "Escape") {
+      presetBar?.classList.add("hidden");
+    }
+  });
+  document.getElementById("dashFilterPresetSelect")?.addEventListener("change", (e) => {
+    applyDashboardFilterPreset(e.target.value);
+  });
+  document.getElementById("btnDeleteDashPreset")?.addEventListener("click", () => {
+    const selName = document.getElementById("dashFilterPresetSelect")?.value || AppState.activeFilterPresetName;
+    if (selName) deleteDashboardFilterPreset(selName);
+  });
+
+  // Active filter chips removal
+  document.getElementById("dashActiveFilterChips")?.addEventListener("click", (e) => {
+    const chip = e.target.closest('[data-action="clear-filter-chip"]');
+    if (chip && chip.dataset.filterKey) {
+      clearSingleDashboardFilter(chip.dataset.filterKey);
+    }
+  });
+
+  // Unified Search (instant client-side across all panels + debounced Parquet server query)
+  let dashSearchParquetTimer = null;
+  document.getElementById("dashFilterSearch")?.addEventListener("input", () => {
+    applyAllDashboardFilters();
+    clearTimeout(dashSearchParquetTimer);
+    dashSearchParquetTimer = setTimeout(() => {
+      searchParquetMemory();
+    }, 220);
+  });
+  document.getElementById("dashFilterSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      clearTimeout(dashSearchParquetTimer);
+      searchParquetMemory();
+    }
+  });
+
+  // Horizon Switcher Pills (0d, 1d, 2d, 3d, 5d, 20d)
   document.querySelectorAll("#trackedHorizonToggle button").forEach((btn) => {
     btn.addEventListener("click", () => {
       setTrackedHorizon(btn.dataset.horizon);
@@ -384,36 +472,64 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnModeWinProb")?.addEventListener("click", () => setTrackedViewMode("win_prob"));
   document.getElementById("btnModeVolatility")?.addEventListener("click", () => setTrackedViewMode("volatility"));
 
-  // Shortlist Filter Pill Toggle on Tracked Stocks
+  // Shortlist Filter Pill Toggle (affects all ticker tables + reloads Parquet search)
   document.getElementById("btnFilterShortlist")?.addEventListener("click", () => {
     AppState.shortlistFilterActive = !AppState.shortlistFilterActive;
     document.getElementById("btnFilterShortlist")?.classList.toggle("active", AppState.shortlistFilterActive);
-    renderTrackedStocksTable();
+    applyAllDashboardFilters({ reloadParquet: true });
   });
 
-  // Tracked stocks column filtering
-  document.getElementById("filterTrackedTicker")?.addEventListener("input", renderTrackedStocksTable);
-  document.getElementById("filterTrackedName")?.addEventListener("input", renderTrackedStocksTable);
-  document.getElementById("filterTrackedSector")?.addEventListener("change", renderTrackedStocksTable);
-  document.getElementById("filterTrackedPredsHits")?.addEventListener("change", renderTrackedStocksTable);
-  document.getElementById("filterTrackedAnchorDate")?.addEventListener("change", renderTrackedStocksTable);
-  document.getElementById("filterTrackedMinIc")?.addEventListener("input", renderTrackedStocksTable);
-  document.getElementById("filterTrackedMinHitRate")?.addEventListener("input", renderTrackedStocksTable);
-  document.getElementById("filterTrackedKeepUnrated")?.addEventListener("change", renderTrackedStocksTable);
-
-  // Model filter sync
-  const trackedModelSel = document.getElementById("trackedModelFilterSelect");
-  const filterModelSel = document.getElementById("filterTrackedModel");
-
-  trackedModelSel?.addEventListener("change", (e) => {
-    if (filterModelSel) filterModelSel.value = e.target.value;
-    loadOverview();
-  });
-  filterModelSel?.addEventListener("change", (e) => {
-    if (trackedModelSel) trackedModelSel.value = e.target.value;
-    loadOverview();
+  // Unified Model Run filter (reloads overview + parquet reliability)
+  document.getElementById("trackedModelFilterSelect")?.addEventListener("change", () => {
+    clearPendingSavedFilter("modelRun");
+    applyAllDashboardFilters({ reloadOverview: true, reloadParquet: true });
   });
 
+  // Unified Universe filter (filters all panels + reloads Parquet search)
+  document.getElementById("parquetUniverseSelect")?.addEventListener("change", () => {
+    applyAllDashboardFilters({ reloadParquet: true });
+  });
+
+  // Unified Sector & Anchor Date filters
+  document.getElementById("filterTrackedSector")?.addEventListener("change", () => {
+    clearPendingSavedFilter("sector");
+    applyAllDashboardFilters({ reloadParquet: true });
+  });
+  document.getElementById("filterTrackedAnchorDate")?.addEventListener("change", () => {
+    clearPendingSavedFilter("anchorDate");
+    applyAllDashboardFilters();
+  });
+
+  // Unified Source & Signal filter (reloads overview for manual/screen + syncs active screen tab if inspector open)
+  document.getElementById("trackedFilterSelect")?.addEventListener("change", (e) => {
+    const val = e.target.value;
+    if (AppState.activeScreenRun && ["bullish", "bearish", "volatility"].includes(val)) {
+      AppState.activeScreenTab = val;
+    } else if (AppState.activeScreenRun && val === "index") {
+      AppState.activeScreenTab = "indexes";
+    }
+    applyAllDashboardFilters({ reloadOverview: true });
+  });
+
+  // Unified Backtest Reliability (Min IC / Min Directional Hit Rate % / Keep unrated)
+  let dashRelParquetTimer = null;
+  const scheduleRelParquetSearch = () => {
+    clearTimeout(dashRelParquetTimer);
+    dashRelParquetTimer = setTimeout(() => {
+      searchParquetMemory();
+    }, 250);
+  };
+  document.getElementById("filterTrackedMinIc")?.addEventListener("input", () => {
+    applyAllDashboardFilters();
+    scheduleRelParquetSearch();
+  });
+  document.getElementById("filterTrackedMinHitRate")?.addEventListener("input", () => {
+    applyAllDashboardFilters();
+    scheduleRelParquetSearch();
+  });
+  document.getElementById("filterTrackedKeepUnrated")?.addEventListener("change", () => applyAllDashboardFilters());
+
+  // Unified Metric Range & Sort controls
   document.getElementById("filterTracked2dRange")?.addEventListener("change", (e) => {
     const customRow = document.getElementById("filterTracked2dCustomRow");
     if (e.target.value === "custom") {
@@ -422,7 +538,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     } else {
       if (customRow) customRow.style.display = "none";
     }
-    renderTrackedStocksTable();
+    applyAllDashboardFilters();
   });
 
   document.getElementById("filterTracked2dMin")?.addEventListener("input", () => {
@@ -432,7 +548,7 @@ window.addEventListener("DOMContentLoaded", async () => {
       const customRow = document.getElementById("filterTracked2dCustomRow");
       if (customRow) customRow.style.display = "flex";
     }
-    renderTrackedStocksTable();
+    applyAllDashboardFilters();
   });
 
   document.getElementById("filterTracked2dMax")?.addEventListener("input", () => {
@@ -442,23 +558,15 @@ window.addEventListener("DOMContentLoaded", async () => {
       const customRow = document.getElementById("filterTracked2dCustomRow");
       if (customRow) customRow.style.display = "flex";
     }
-    renderTrackedStocksTable();
+    applyAllDashboardFilters();
   });
 
-  document.getElementById("filterTracked2dSort")?.addEventListener("change", renderTrackedStocksTable);
+  document.getElementById("filterTracked2dSort")?.addEventListener("change", () => applyAllDashboardFilters());
   document.getElementById("thTracked2dMedian")?.addEventListener("click", toggleSort2d);
   document.getElementById("btnClearTrackedFilters")?.addEventListener("click", clearTrackedTableFilters);
 
-  // Tracked stocks legacy/topbar controls
-  document.getElementById("trackedFilterSelect")?.addEventListener("change", renderTrackedStocksTable);
-  document.getElementById("trackedSearchInput")?.addEventListener("input", renderTrackedStocksTable);
-
-  // Parquet explorer filtering
+  // Parquet manual refresh button
   document.getElementById("btnParquetSearch")?.addEventListener("click", searchParquetMemory);
-  document.getElementById("parquetUniverseSelect")?.addEventListener("change", searchParquetMemory);
-  document.getElementById("parquetSearchInput")?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") searchParquetMemory();
-  });
 
   // Global search bar dropdown
   const globalInput = document.getElementById("globalSearchInput");
@@ -495,7 +603,9 @@ window.addEventListener("DOMContentLoaded", async () => {
             .join("");
         }
         globalDrop.classList.remove("hidden");
-      } catch (_) {}
+      } catch (err) {
+        console.debug("Global parquet search failed:", err);
+      }
     }, 180);
   });
 
@@ -523,9 +633,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  document.getElementById("predHistorySourceSelect")?.addEventListener("change", loadOverview);
-  document.getElementById("predHistoryModelSelect")?.addEventListener("change", renderPredictionHistory);
-
   // Screen Run Inspector Subtabs
   document.querySelectorAll(".subtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -539,18 +646,6 @@ window.addEventListener("DOMContentLoaded", async () => {
     AppState.activeScreenRun = null;
     renderScreenRunInspector();
     renderScreeningHistory();
-  });
-  document.getElementById("filterScreenMinIc")?.addEventListener("input", renderScreenRunInspector);
-  document.getElementById("filterScreenMinHitRate")?.addEventListener("input", renderScreenRunInspector);
-  document.getElementById("filterScreenKeepUnrated")?.addEventListener("change", renderScreenRunInspector);
-  document.getElementById("btnResetScreenRelFilters")?.addEventListener("click", () => {
-    const icEl = document.getElementById("filterScreenMinIc");
-    const hrEl = document.getElementById("filterScreenMinHitRate");
-    const unrEl = document.getElementById("filterScreenKeepUnrated");
-    if (icEl) icEl.value = "";
-    if (hrEl) hrEl.value = "";
-    if (unrEl) unrEl.checked = false;
-    renderScreenRunInspector();
   });
 
   // Screening Modal Controls
@@ -572,9 +667,27 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnTimeframe1D")?.addEventListener("click", () => switchStockTimeframe("1d"));
   document.getElementById("btnTimeframe1H")?.addEventListener("click", () => switchStockTimeframe("1h"));
 
-  // Keyboard rapid-review stepper ([ and ] keys)
+  // Keyboard rapid-review stepper ([ and ] keys) & Escape-to-close modals
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const sModal = document.getElementById("screenModal");
+      const pModal = document.getElementById("predictModal");
+      if (sModal && !sModal.classList.contains("hidden")) {
+        sModal.classList.add("hidden");
+        return;
+      }
+      if (pModal && !pModal.classList.contains("hidden")) {
+        pModal.classList.add("hidden");
+        return;
+      }
+    }
     if (AppState.view !== "stock") return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const sModalEl = document.getElementById("screenModal");
+    const pModalEl = document.getElementById("predictModal");
+    const sModalOpen = Boolean(sModalEl && !sModalEl.classList.contains("hidden"));
+    const pModalOpen = Boolean(pModalEl && !pModalEl.classList.contains("hidden"));
+    if (sModalOpen || pModalOpen) return;
     const tag = e.target?.tagName?.toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
     if (e.key === "[") {
@@ -650,25 +763,29 @@ window.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnCancelPredictModal")?.addEventListener("click", () => predictModal?.classList.add("hidden"));
   document.getElementById("btnSubmitPredictModal")?.addEventListener("click", submitPredictModal);
 
+  let resizeRedrawTimer = null;
   window.addEventListener("resize", () => {
-    if (AppState.view === "stock") {
-      renderStockChartsAndMilestones();
-    } else if (AppState.view === "model_runs") {
-      renderDetailEquityCanvases();
-      const tickerPane = document.getElementById("subtabTickerAccuracy");
-      if (tickerPane && !tickerPane.classList.contains("hidden")) {
-        renderTickerDiagnosticsScatter();
-      }
-      if (AppState.ensemblePreviewResult && !document.getElementById("ensembleResultsWrap")?.classList.contains("hidden")) {
-        const ensCanvas = document.getElementById("ensembleEquityCanvas");
-        if (ensCanvas && window.StockAppCharts?.renderEquityCurveChart) {
-          window.StockAppCharts.renderEquityCurveChart(
-            ensCanvas,
-            AppState.ensemblePreviewResult.equity_curves || AppState.ensemblePreviewResult
-          );
+    clearTimeout(resizeRedrawTimer);
+    resizeRedrawTimer = setTimeout(() => {
+      if (AppState.view === "stock") {
+        renderStockChartsAndMilestones();
+      } else if (AppState.view === "model_runs") {
+        renderDetailEquityCanvases();
+        const tickerPane = document.getElementById("subtabTickerAccuracy");
+        if (tickerPane && !tickerPane.classList.contains("hidden")) {
+          renderTickerDiagnosticsScatter();
+        }
+        if (AppState.ensemblePreviewResult && !document.getElementById("ensembleResultsWrap")?.classList.contains("hidden")) {
+          const ensCanvas = document.getElementById("ensembleEquityCanvas");
+          if (ensCanvas && window.StockAppCharts?.renderEquityCurveChart) {
+            window.StockAppCharts.renderEquityCurveChart(
+              ensCanvas,
+              AppState.ensemblePreviewResult.equity_curves || AppState.ensemblePreviewResult
+            );
+          }
         }
       }
-    }
+    }, 120);
   });
 
   // ==================== EVENT DELEGATION ====================
@@ -677,7 +794,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     if (!ticker) return;
     await toggleShortlist(ticker);
     if (AppState.shortlistFilterActive) {
-      renderTrackedStocksTable();
+      applyAllDashboardFilters({ reloadParquet: true, preservePreset: true });
     }
   }
 
@@ -712,6 +829,11 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Parquet Explorer Delegation
   document.getElementById("parquetSearchTbody")?.addEventListener("click", (e) => {
+    const resetBtn = e.target.closest('[data-action="reset-filters"]');
+    if (resetBtn) {
+      clearTrackedTableFilters();
+      return;
+    }
     const quickBtn = e.target.closest('[data-action="quick-predict"]');
     if (quickBtn) {
       e.stopPropagation();
@@ -728,6 +850,11 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Screening History List Delegation
   document.getElementById("screeningHistoryList")?.addEventListener("click", (e) => {
+    const resetBtn = e.target.closest('[data-action="reset-filters"]');
+    if (resetBtn) {
+      clearTrackedTableFilters();
+      return;
+    }
     const delBtn = e.target.closest('[data-action="delete-screen"]');
     if (delBtn) {
       e.stopPropagation();
@@ -744,6 +871,11 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Specific Prediction History Table Delegation
   document.getElementById("predHistoryTbody")?.addEventListener("click", (e) => {
+    const resetBtn = e.target.closest('[data-action="reset-filters"]');
+    if (resetBtn) {
+      clearTrackedTableFilters();
+      return;
+    }
     const delBtn = e.target.closest('[data-action="delete-pred"]');
     if (delBtn) {
       e.stopPropagation();
@@ -761,6 +893,11 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   // Screen Run Inspector Tbody Delegation
   document.getElementById("screenInspectorTbody")?.addEventListener("click", (e) => {
+    const resetBtn = e.target.closest('[data-action="reset-filters"]');
+    if (resetBtn) {
+      clearTrackedTableFilters();
+      return;
+    }
     const starBtn = e.target.closest('[data-action="toggle-shortlist"]');
     if (starBtn) {
       e.stopPropagation();
@@ -842,4 +979,12 @@ window.addEventListener("DOMContentLoaded", async () => {
       if (runId) inspectModelRun(runId);
     }
   });
+
+  // Hydrate initial backend state after all UI listeners are already active
+  await loadModels();
+  await loadSavedDashboardFilters();
+  await loadOverview();
+  loadUniversesCatalog();
+  updateRankingPreviewBox();
+  searchParquetMemory();
 });

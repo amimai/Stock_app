@@ -1,6 +1,6 @@
 /**
- * Main Dashboard View: KPI Summary, Tracked Stocks Table, Parquet Memory Explorer,
- * Screening Call History, and Specific Prediction Call History.
+ * Main Dashboard View: Unified Top Filter Panel, KPI Summary, Tracked Stocks Table,
+ * Parquet Memory Explorer, Screening Call History, and Specific Prediction Call History.
  */
 
 import { AppState, apiFetch, showToast, isShortlisted, toggleShortlist, updateShortlistBadges, syncShortlistButtonStates } from "../state.js";
@@ -22,12 +22,858 @@ import {
   passesReliabilityFilter,
 } from "../formatters.js";
 import { openStockDetail, quickRunPrediction } from "./stock_detail.js";
-import { inspectScreeningRun } from "./screening_inspector.js";
+import { inspectScreeningRun, renderScreenRunInspector, cancelPendingScreenInspection } from "./screening_inspector.js";
 
 let overviewReqId = 0;
 let overviewAbortController = null;
 let parquetSearchReqId = 0;
 let parquetSearchAbortController = null;
+let filterPersistTimer = null;
+let filterSaveStatusTimer = null;
+let prefsReqSeq = 0;
+let pendingOverviewSettled = false;
+let pendingParquetSettled = false;
+
+export function clearPendingSavedFilter(key = null) {
+  if (!AppState.pendingSavedFilters) return;
+  if (!key) {
+    AppState.pendingSavedFilters = null;
+    return;
+  }
+  delete AppState.pendingSavedFilters[key];
+  if (Object.keys(AppState.pendingSavedFilters).length === 0) {
+    AppState.pendingSavedFilters = null;
+  }
+}
+
+function fmtUsdPrice(val) {
+  return isFiniteNumeric(val) ? `$${Number(val).toFixed(2)}` : "--";
+}
+
+function setValidatedSelectValue(el, desiredVal, fallbackVal = "all") {
+  if (!el) return fallbackVal;
+  const target = desiredVal || fallbackVal;
+  if (el.options && el.options.length > 0) {
+    const exists = Array.from(el.options).some((o) => o.value === target);
+    el.value = exists ? target : fallbackVal;
+  } else {
+    el.value = target;
+  }
+  return el.value;
+}
+
+const LOCAL_STORAGE_FILTERS_KEY = "stock_app_dashboard_filters_v1";
+
+function readLocalCachedFilters() {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(LOCAL_STORAGE_FILTERS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeLocalCachedFilters(settingsDoc) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(LOCAL_STORAGE_FILTERS_KEY, JSON.stringify(settingsDoc));
+  } catch (_) {}
+}
+
+function showFilterSaveStatus(text = "✓ Saved", durationMs = 2400) {
+  const el = document.getElementById("dashFilterSaveStatus");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove("hidden");
+  clearTimeout(filterSaveStatusTimer);
+  if (durationMs > 0) {
+    filterSaveStatusTimer = setTimeout(() => {
+      el.classList.add("hidden");
+    }, durationMs);
+  }
+}
+
+export function serializeDashboardFilters() {
+  const f = getDashboardFilters();
+  const bodyEl = document.getElementById("dashFilterBody");
+  const collapsed = Boolean(bodyEl && bodyEl.classList.contains("hidden"));
+  const pending = AppState.pendingSavedFilters || {};
+  return {
+    search: f.search,
+    modelRun: f.modelRun !== "all" ? f.modelRun : pending.modelRun || "all",
+    universe: f.universe || "all",
+    sector: f.sector !== "all" ? f.sector : pending.sector || "all",
+    sourceSignal: f.sourceSignal || "all",
+    anchorDate: f.anchorDate !== "all" ? f.anchorDate : pending.anchorDate || "all",
+    horizon: f.horizon || "2d",
+    mode: f.mode || "directional",
+    metricRange: f.metricRange || "all",
+    metricMin: f.metricMinRaw || "",
+    metricMax: f.metricMaxRaw || "",
+    metricSort: f.metricSort || "none",
+    minIc: document.getElementById("filterTrackedMinIc")?.value?.trim() ?? "",
+    minHitRate: document.getElementById("filterTrackedMinHitRate")?.value?.trim() ?? "",
+    keepUnrated: f.keepUnrated,
+    shortlistOnly: f.shortlistOnly,
+    collapsed,
+  };
+}
+
+export function renderDashboardPresetDropdown() {
+  const sel = document.getElementById("dashFilterPresetSelect");
+  const delBtn = document.getElementById("btnDeleteDashPreset");
+  const presets = Array.isArray(AppState.dashboardFilterPresets)
+    ? AppState.dashboardFilterPresets
+    : [];
+  const activeName = AppState.activeFilterPresetName || "";
+
+  if (sel) {
+    let html = '<option value="">Saved Presets...</option>';
+    presets.forEach((p) => {
+      const safeName = escapeHtml(p.name);
+      const selectedAttr =
+        activeName && p.name.toLowerCase() === activeName.toLowerCase() ? " selected" : "";
+      html += `<option value="${safeName}"${selectedAttr}>${safeName}</option>`;
+    });
+    sel.innerHTML = html;
+    if (activeName && presets.some((p) => p.name.toLowerCase() === activeName.toLowerCase())) {
+      const matched = presets.find((p) => p.name.toLowerCase() === activeName.toLowerCase());
+      sel.value = matched ? matched.name : "";
+    } else {
+      sel.value = "";
+    }
+  }
+  if (delBtn) {
+    delBtn.classList.toggle("hidden", !activeName);
+  }
+}
+
+export function applySavedDashboardFilterState(rawState, { presetName = null } = {}) {
+  if (!rawState || typeof rawState !== "object") return;
+  const st = rawState;
+
+  // 1. Horizon & Analysis Mode first (mode rebuilds metric range options!)
+  const horizon = st.horizon || "2d";
+  AppState.activeHorizon = horizon;
+  document.querySelectorAll("#trackedHorizonToggle button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.horizon === horizon);
+  });
+
+  const mode = st.mode || "directional";
+  setTrackedViewMode(mode, { skipApply: true });
+
+  // 2. Static inputs & dropdowns
+  const searchEl = document.getElementById("dashFilterSearch");
+  if (searchEl) searchEl.value = st.search || "";
+
+  const univEl = document.getElementById("parquetUniverseSelect");
+  setValidatedSelectValue(univEl, st.universe, "all");
+
+  const srcEl = document.getElementById("trackedFilterSelect");
+  setValidatedSelectValue(srcEl, st.sourceSignal, "all");
+
+  const rangeEl = document.getElementById("filterTracked2dRange");
+  const minEl = document.getElementById("filterTracked2dMin");
+  const maxEl = document.getElementById("filterTracked2dMax");
+  const customRow = document.getElementById("filterTracked2dCustomRow");
+  const appliedRange = setValidatedSelectValue(rangeEl, st.metricRange, "all");
+  if (minEl) minEl.value = st.metricMin ?? "";
+  if (maxEl) maxEl.value = st.metricMax ?? "";
+  if (customRow) {
+    customRow.style.display = appliedRange === "custom" ? "flex" : "none";
+  }
+
+  const sortEl = document.getElementById("filterTracked2dSort");
+  setValidatedSelectValue(sortEl, st.metricSort, "none");
+
+  const minIcEl = document.getElementById("filterTrackedMinIc");
+  const minHrEl = document.getElementById("filterTrackedMinHitRate");
+  const keepUnrEl = document.getElementById("filterTrackedKeepUnrated");
+  if (minIcEl) minIcEl.value = st.minIc ?? "";
+  if (minHrEl) minHrEl.value = st.minHitRate ?? "";
+  if (keepUnrEl) keepUnrEl.checked = Boolean(st.keepUnrated);
+
+  AppState.shortlistFilterActive = Boolean(st.shortlistOnly);
+  document.getElementById("btnFilterShortlist")?.classList.toggle("active", AppState.shortlistFilterActive);
+
+  // Collapse state
+  const bodyEl = document.getElementById("dashFilterBody");
+  const toggleBtn = document.getElementById("btnToggleDashFilters");
+  if (bodyEl) {
+    const isCollapsed = Boolean(st.collapsed);
+    bodyEl.classList.toggle("hidden", isCollapsed);
+    if (toggleBtn) {
+      toggleBtn.setAttribute?.("aria-expanded", isCollapsed ? "false" : "true");
+      toggleBtn.textContent = isCollapsed ? "▸ Show" : "▾ Hide";
+    }
+  }
+
+  // 3. Dynamic dropdowns (modelRun, sector, anchorDate) — apply if present or queue pending
+  const pending = {};
+  const applyDynamicSelect = (elId, key, val) => {
+    const desired = val || "all";
+    const el = document.getElementById(elId);
+    if (!el || desired === "all") {
+      if (el) el.value = "all";
+      return;
+    }
+    const hasOpt = Array.from(el.options || []).some((o) => o.value === desired);
+    if (hasOpt) {
+      el.value = desired;
+    } else {
+      el.value = "all";
+      pending[key] = desired;
+    }
+  };
+  applyDynamicSelect("trackedModelFilterSelect", "modelRun", st.modelRun);
+  applyDynamicSelect("filterTrackedSector", "sector", st.sector);
+  applyDynamicSelect("filterTrackedAnchorDate", "anchorDate", st.anchorDate);
+  AppState.pendingSavedFilters = Object.keys(pending).length ? pending : null;
+  pendingOverviewSettled = false;
+  pendingParquetSettled = false;
+
+  if (presetName !== null) {
+    AppState.activeFilterPresetName = presetName || "";
+    renderDashboardPresetDropdown();
+  }
+  renderDashboardFilterSummary();
+}
+
+export async function saveDashboardFiltersNow({ showFeedback = true } = {}) {
+  clearTimeout(filterPersistTimer);
+  filterPersistTimer = null;
+  const seq = ++prefsReqSeq;
+  const active = serializeDashboardFilters();
+  const activePresetName = AppState.activeFilterPresetName || "";
+  writeLocalCachedFilters({
+    active,
+    activePresetName,
+    presets: AppState.dashboardFilterPresets || [],
+  });
+  try {
+    const res = await apiFetch("/api/preferences/dashboard-filters", {
+      method: "POST",
+      body: JSON.stringify({ active, activePresetName }),
+    });
+    if (seq !== prefsReqSeq) return null;
+    if (res?.settings) {
+      AppState.dashboardFilterPresets = res.settings.presets || AppState.dashboardFilterPresets;
+      AppState.activeFilterPresetName = res.settings.activePresetName || "";
+      writeLocalCachedFilters(res.settings);
+      renderDashboardPresetDropdown();
+    }
+    showFilterSaveStatus("✓ Saved");
+    if (showFeedback) {
+      showToast("Dashboard filter settings saved — retained across restarts");
+    }
+    return res?.settings || null;
+  } catch (err) {
+    if (seq !== prefsReqSeq) return null;
+    if (showFeedback) {
+      showToast("Failed to save filter settings: " + err.message, true);
+    }
+    return null;
+  }
+}
+
+export function schedulePersistDashboardFilters() {
+  if (!AppState.dashboardFiltersHydrated) return;
+  const active = serializeDashboardFilters();
+  writeLocalCachedFilters({
+    active,
+    activePresetName: AppState.activeFilterPresetName || "",
+    presets: AppState.dashboardFilterPresets || [],
+  });
+  clearTimeout(filterPersistTimer);
+  filterPersistTimer = setTimeout(() => {
+    saveDashboardFiltersNow({ showFeedback: false });
+  }, 350);
+}
+
+export async function loadSavedDashboardFilters() {
+  const seq = ++prefsReqSeq;
+  let settings = null;
+  try {
+    const res = await apiFetch("/api/preferences/dashboard-filters");
+    if (seq !== prefsReqSeq) return null;
+    if (res?.settings && typeof res.settings === "object") {
+      settings = res.settings;
+      writeLocalCachedFilters(settings);
+    }
+  } catch (_) {
+    if (seq !== prefsReqSeq) return null;
+    settings = readLocalCachedFilters();
+  }
+
+  if (settings) {
+    AppState.dashboardFilterPresets = Array.isArray(settings.presets) ? settings.presets : [];
+    AppState.activeFilterPresetName = settings.activePresetName || "";
+    if (settings.active && typeof settings.active === "object") {
+      applySavedDashboardFilterState(settings.active, {
+        presetName: AppState.activeFilterPresetName,
+      });
+    }
+    renderDashboardPresetDropdown();
+  }
+
+  AppState.dashboardFiltersHydrated = true;
+  return settings;
+}
+
+export async function saveDashboardFilterPreset(name) {
+  clearTimeout(filterPersistTimer);
+  filterPersistTimer = null;
+  const cleanName = String(name || "").trim();
+  if (!cleanName) {
+    showToast("Please enter a name for the filter preset.", true);
+    return null;
+  }
+  const seq = ++prefsReqSeq;
+  const filters = serializeDashboardFilters();
+  try {
+    const res = await apiFetch("/api/preferences/dashboard-filters/presets", {
+      method: "POST",
+      body: JSON.stringify({ name: cleanName, filters }),
+    });
+    if (seq !== prefsReqSeq) return null;
+    if (res?.settings) {
+      AppState.dashboardFilterPresets = res.settings.presets || [];
+      AppState.activeFilterPresetName = res.settings.activePresetName || cleanName;
+      writeLocalCachedFilters(res.settings);
+      renderDashboardPresetDropdown();
+    }
+    showFilterSaveStatus(`✓ Saved "${cleanName}"`);
+    showToast(`Saved filter preset "${cleanName}"`);
+    return res?.settings || null;
+  } catch (err) {
+    if (seq !== prefsReqSeq) return null;
+    showToast("Could not save filter preset: " + err.message, true);
+    return null;
+  }
+}
+
+export function applyDashboardFilterPreset(name) {
+  clearTimeout(filterPersistTimer);
+  filterPersistTimer = null;
+  const cleanName = String(name || "").trim();
+  if (!cleanName) {
+    AppState.activeFilterPresetName = "";
+    renderDashboardPresetDropdown();
+    schedulePersistDashboardFilters();
+    return;
+  }
+  const presets = AppState.dashboardFilterPresets || [];
+  const found = presets.find((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+  if (!found) return;
+
+  const prevModel = document.getElementById("trackedModelFilterSelect")?.value || "all";
+  const prevSource = getOverviewSourceQueryParam();
+  const prevUniverse = document.getElementById("parquetUniverseSelect")?.value || "all";
+  const prevSearch = (document.getElementById("dashFilterSearch")?.value || "").trim();
+  const prevSector = document.getElementById("filterTrackedSector")?.value || "all";
+  const prevShortlist = Boolean(AppState.shortlistFilterActive);
+  const prevMinIc = document.getElementById("filterTrackedMinIc")?.value?.trim() || "";
+  const prevMinHr = document.getElementById("filterTrackedMinHitRate")?.value?.trim() || "";
+
+  applySavedDashboardFilterState(found.filters, { presetName: found.name });
+
+  const nextModel = document.getElementById("trackedModelFilterSelect")?.value || "all";
+  const nextSource = getOverviewSourceQueryParam();
+  const nextSourceSignal = document.getElementById("trackedFilterSelect")?.value || "all";
+  const nextUniverse = document.getElementById("parquetUniverseSelect")?.value || "all";
+  const nextSearch = (document.getElementById("dashFilterSearch")?.value || "").trim();
+  const nextSector = document.getElementById("filterTrackedSector")?.value || "all";
+  const nextShortlist = Boolean(AppState.shortlistFilterActive);
+  const nextMinIc = document.getElementById("filterTrackedMinIc")?.value?.trim() || "";
+  const nextMinHr = document.getElementById("filterTrackedMinHitRate")?.value?.trim() || "";
+
+  if (AppState.activeScreenRun) {
+    if (["bullish", "bearish", "volatility"].includes(nextSourceSignal)) {
+      AppState.activeScreenTab = nextSourceSignal;
+    } else if (nextSourceSignal === "index") {
+      AppState.activeScreenTab = "indexes";
+    }
+  }
+
+  const nextPendingSector = AppState.pendingSavedFilters?.sector || null;
+  const nextPendingModel = AppState.pendingSavedFilters?.modelRun || null;
+
+  const reloadOverview =
+    prevModel !== nextModel || prevSource !== nextSource || Boolean(nextPendingModel);
+  const reloadParquet =
+    prevUniverse !== nextUniverse ||
+    prevSearch !== nextSearch ||
+    prevModel !== nextModel ||
+    prevSector !== nextSector ||
+    Boolean(nextPendingSector) ||
+    prevShortlist !== nextShortlist ||
+    prevMinIc !== nextMinIc ||
+    prevMinHr !== nextMinHr;
+
+  if (!reloadOverview && AppState.overview) {
+    pendingOverviewSettled = true;
+  }
+  if (!reloadParquet) {
+    pendingParquetSettled = true;
+  }
+  if (pendingOverviewSettled && pendingParquetSettled) {
+    AppState.pendingSavedFilters = null;
+  }
+
+  applyAllDashboardFilters({
+    reloadOverview,
+    reloadParquet,
+    skipPersist: true,
+    preservePreset: true,
+  });
+  saveDashboardFiltersNow({ showFeedback: false });
+}
+
+export async function deleteDashboardFilterPreset(name) {
+  clearTimeout(filterPersistTimer);
+  filterPersistTimer = null;
+  const cleanName = String(name || AppState.activeFilterPresetName || "").trim();
+  if (!cleanName) return null;
+  const seq = ++prefsReqSeq;
+  try {
+    const res = await apiFetch(
+      `/api/preferences/dashboard-filters/presets/${encodeURIComponent(cleanName)}`,
+      { method: "DELETE" }
+    );
+    if (seq !== prefsReqSeq) return null;
+    if (res?.settings) {
+      AppState.dashboardFilterPresets = res.settings.presets || [];
+      AppState.activeFilterPresetName = res.settings.activePresetName || "";
+      writeLocalCachedFilters(res.settings);
+      renderDashboardPresetDropdown();
+    }
+    showToast(`Deleted filter preset "${cleanName}"`);
+    return res?.settings || null;
+  } catch (err) {
+    if (seq !== prefsReqSeq) return null;
+    showToast("Could not delete filter preset: " + err.message, true);
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Dashboard Filter State & Shared Helpers
+// ---------------------------------------------------------------------------
+
+export function resolveMetricBounds(mode, rangeVal, minInputVal = "", maxInputVal = "") {
+  let minBound = null;
+  let maxBound = null;
+
+  const parseCustom = () => {
+    if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
+      minBound = Number(minInputVal);
+    }
+    if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
+      maxBound = Number(maxInputVal);
+    }
+  };
+
+  if (mode === "volatility") {
+    if (rangeVal === "vol_gt_6") minBound = 6.0;
+    else if (rangeVal === "vol_3_6") {
+      minBound = 3.0;
+      maxBound = 6.0;
+    } else if (rangeVal === "vol_lt_3") maxBound = 3.0;
+    else if (rangeVal === "vol_gt_8") minBound = 8.0;
+    else if (rangeVal === "vol_4_8") {
+      minBound = 4.0;
+      maxBound = 8.0;
+    } else if (rangeVal === "custom") parseCustom();
+  } else if (mode === "cone_sharpe") {
+    if (rangeVal === "sharpe_gt_50") minBound = 0.50;
+    else if (rangeVal === "sharpe_gt_35") minBound = 0.35;
+    else if (rangeVal === "sharpe_0_35") {
+      minBound = 0.00;
+      maxBound = 0.35;
+    } else if (rangeVal === "sharpe_neg") maxBound = 0.00;
+    else if (rangeVal === "custom") parseCustom();
+  } else if (mode === "win_prob") {
+    if (rangeVal === "prob_gt_70") minBound = 70.0;
+    else if (rangeVal === "prob_gt_60") minBound = 60.0;
+    else if (rangeVal === "prob_50_60") {
+      minBound = 50.0;
+      maxBound = 60.0;
+    } else if (rangeVal === "prob_lt_50") maxBound = 50.0;
+    else if (rangeVal === "custom") parseCustom();
+  } else {
+    if (rangeVal === "0.5_1.0") {
+      minBound = 0.50;
+      maxBound = 1.00;
+    } else if (rangeVal === "pos") minBound = 0.00;
+    else if (rangeVal === "neg") maxBound = 0.00;
+    else if (rangeVal === "gt_2") minBound = 2.00;
+    else if (rangeVal === "1.0_2.0") {
+      minBound = 1.00;
+      maxBound = 2.00;
+    } else if (rangeVal === "0.0_0.5") {
+      minBound = 0.00;
+      maxBound = 0.50;
+    } else if (rangeVal === "m0.5_0.0") {
+      minBound = -0.50;
+      maxBound = 0.00;
+    } else if (rangeVal === "m1.0_m0.5") {
+      minBound = -1.00;
+      maxBound = -0.50;
+    } else if (rangeVal === "lt_m1") maxBound = -1.00;
+    else if (rangeVal === "custom") parseCustom();
+  }
+
+  return { minBound, maxBound };
+}
+
+export function computeItemMetricVal(item, horizon = "2d", mode = "directional") {
+  if (!item) return null;
+  const hMetrics = getHorizonMetrics(item, horizon);
+  if (mode === "volatility") {
+    return hMetrics.spreadPct;
+  } else if (mode === "cone_sharpe") {
+    if (!isFiniteNumeric(hMetrics.ret_50)) return null;
+    const sp =
+      isFiniteNumeric(hMetrics.ret_90) && isFiniteNumeric(hMetrics.ret_10)
+        ? Math.max(0.001, Number(hMetrics.ret_90) - Number(hMetrics.ret_10))
+        : 0.04;
+    return Math.round((Number(hMetrics.ret_50) / sp) * 100) / 100;
+  } else if (mode === "win_prob") {
+    return computeHorizonWinProbPct(hMetrics);
+  }
+  return hMetrics.medPct;
+}
+
+export function matchesUniverseFilter(rawUniverse, selectedUniverseLower) {
+  if (!selectedUniverseLower || selectedUniverseLower === "all") return true;
+  if (!rawUniverse) return false;
+  const tokens = String(rawUniverse)
+    .toLowerCase()
+    .split(/[,;\s/|]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (!tokens.length) return false;
+  if (selectedUniverseLower === "indexes") {
+    return tokens.some((t) => t === "indexes" || t === "index" || t.includes("index"));
+  }
+  return tokens.includes(selectedUniverseLower);
+}
+
+export function getTrackedMetadataMap() {
+  const map = new Map();
+  const tracked = AppState.overview?.tracked_stocks || [];
+  for (const s of tracked) {
+    const sym = String(s?.ticker || "").trim().toUpperCase();
+    if (sym) map.set(sym, s);
+  }
+  return map;
+}
+
+export function getDashboardFilters() {
+  const unifiedSearchEl = document.getElementById("dashFilterSearch");
+  const legacyTopSearchEl = document.getElementById("trackedSearchInput");
+  const search = String(unifiedSearchEl?.value ?? legacyTopSearchEl?.value ?? "").trim();
+
+  // Legacy per-column search/model/preds elements retained for backward-compatible unit tests
+  const legacyTickerQ = String(document.getElementById("filterTrackedTicker")?.value || "").trim().toUpperCase();
+  const legacyNameQ = String(document.getElementById("filterTrackedName")?.value || "").trim().toUpperCase();
+  const legacyPredsFilter = document.getElementById("filterTrackedPredsHits")?.value || "all";
+
+  const trackedModelVal = document.getElementById("trackedModelFilterSelect")?.value || "all";
+  const legacyModelVal = document.getElementById("filterTrackedModel")?.value || "all";
+  const legacyPredModelVal = document.getElementById("predHistoryModelSelect")?.value || "all";
+  const modelRun =
+    trackedModelVal !== "all"
+      ? trackedModelVal
+      : legacyModelVal !== "all"
+      ? legacyModelVal
+      : legacyPredModelVal;
+
+  const universe = String(document.getElementById("parquetUniverseSelect")?.value || "all").trim();
+  const sector = document.getElementById("filterTrackedSector")?.value || "all";
+  const sourceSignal = document.getElementById("trackedFilterSelect")?.value || "all";
+  const anchorDate = document.getElementById("filterTrackedAnchorDate")?.value || "all";
+
+  const horizon = AppState.activeHorizon || "2d";
+  const mode = AppState.trackedViewMode || "directional";
+  const metricRange = document.getElementById("filterTracked2dRange")?.value || "all";
+  const metricMinRaw = document.getElementById("filterTracked2dMin")?.value?.trim() ?? "";
+  const metricMaxRaw = document.getElementById("filterTracked2dMax")?.value?.trim() ?? "";
+  const metricSort = document.getElementById("filterTracked2dSort")?.value || "none";
+
+  const rawMinIc = document.getElementById("filterTrackedMinIc")?.value?.trim() ?? "";
+  const rawMinHr = document.getElementById("filterTrackedMinHitRate")?.value?.trim() ?? "";
+  const minIc = rawMinIc !== "" && Number.isFinite(Number(rawMinIc)) ? Number(rawMinIc) : null;
+  const minHitRatePct = rawMinHr !== "" && Number.isFinite(Number(rawMinHr)) ? Number(rawMinHr) : null;
+  const keepUnrated = Boolean(document.getElementById("filterTrackedKeepUnrated")?.checked);
+
+  const shortlistOnly = Boolean(AppState.shortlistFilterActive);
+  const { minBound, maxBound } = resolveMetricBounds(mode, metricRange, metricMinRaw, metricMaxRaw);
+
+  return {
+    search,
+    searchUpper: search.toUpperCase(),
+    legacyTickerQ,
+    legacyNameQ,
+    legacyPredsFilter,
+    modelRun,
+    universe,
+    universeLower: universe.toLowerCase(),
+    sector,
+    sourceSignal,
+    anchorDate,
+    horizon,
+    mode,
+    metricRange,
+    metricMinRaw,
+    metricMaxRaw,
+    minBound,
+    maxBound,
+    metricSort,
+    minIc,
+    minHitRatePct,
+    keepUnrated,
+    shortlistOnly,
+  };
+}
+
+function getOverviewSourceQueryParam() {
+  const legacySourceEl = document.getElementById("predHistorySourceSelect");
+  if (legacySourceEl) {
+    return legacySourceEl.value || "all";
+  }
+  const sourceSignal = document.getElementById("trackedFilterSelect")?.value || "all";
+  if (sourceSignal === "manual") return "manual";
+  if (["screen", "bullish", "bearish", "volatility", "index"].includes(sourceSignal)) {
+    return "screen";
+  }
+  return "all";
+}
+
+function getSelectOptionLabel(el, fallback) {
+  if (!el || !el.options) return fallback;
+  const found = Array.from(el.options).find((o) => o.value === el.value);
+  return found?.textContent || fallback;
+}
+
+export function renderDashboardFilterSummary() {
+  const f = getDashboardFilters();
+  const chips = [];
+
+  if (f.search) {
+    chips.push({ key: "search", label: `Search: "${f.search}"` });
+  }
+  if (f.modelRun !== "all") {
+    const label = getSelectOptionLabel(document.getElementById("trackedModelFilterSelect"), f.modelRun);
+    chips.push({ key: "model", label: `Model: ${label}` });
+  }
+  if (f.universeLower !== "all") {
+    const label = getSelectOptionLabel(document.getElementById("parquetUniverseSelect"), f.universe.toUpperCase());
+    chips.push({ key: "universe", label: `Universe: ${label}` });
+  }
+  if (f.sector !== "all") {
+    chips.push({ key: "sector", label: `Sector: ${f.sector}` });
+  }
+  if (f.sourceSignal !== "all") {
+    const label = getSelectOptionLabel(document.getElementById("trackedFilterSelect"), f.sourceSignal);
+    chips.push({ key: "source", label: `Source: ${label}` });
+  }
+  if (f.anchorDate !== "all") {
+    chips.push({ key: "anchor_date", label: `Date: ${f.anchorDate}` });
+  }
+  if (f.shortlistOnly) {
+    chips.push({ key: "shortlist", label: "★ Shortlist Only" });
+  }
+  if (f.metricRange !== "all") {
+    const rangeLabel =
+      f.metricRange === "custom"
+        ? `Custom (${f.metricMinRaw || "−∞"} to ${f.metricMaxRaw || "+∞"})`
+        : getSelectOptionLabel(document.getElementById("filterTracked2dRange"), f.metricRange);
+    chips.push({ key: "metric_range", label: `${f.horizon} Metric: ${rangeLabel}` });
+  }
+  if (f.metricSort !== "none") {
+    chips.push({ key: "metric_sort", label: `Sort: ${f.metricSort === "desc" ? "High → Low" : "Low → High"}` });
+  }
+  if (f.minIc !== null) {
+    chips.push({ key: "min_ic", label: `Min IC ≥ ${f.minIc.toFixed(2)}` });
+  }
+  if (f.minHitRatePct !== null) {
+    chips.push({ key: "min_hr", label: `Min HR ≥ ${f.minHitRatePct}%` });
+  }
+  if (f.keepUnrated && (f.minIc !== null || f.minHitRatePct !== null)) {
+    chips.push({ key: "keep_unrated", label: "+ Keep unrated" });
+  }
+
+  const countBadge = document.getElementById("dashActiveFilterCount");
+  if (countBadge) {
+    if (chips.length > 0) {
+      countBadge.textContent = `${chips.length} active`;
+      countBadge.className = "badge badge-manual";
+    } else {
+      countBadge.textContent = "All data";
+      countBadge.className = "badge badge-universe";
+    }
+  }
+
+  const chipsEl = document.getElementById("dashActiveFilterChips");
+  if (chipsEl) {
+    if (!chips.length) {
+      chipsEl.innerHTML = "";
+      chipsEl.classList.add("hidden");
+    } else {
+      chipsEl.classList.remove("hidden");
+      chipsEl.innerHTML = chips
+        .map(
+          (c) => `
+          <button type="button" class="dash-filter-chip" data-action="clear-filter-chip" data-filter-key="${escapeHtml(c.key)}" title="Click to clear ${escapeHtml(c.label)}">
+            <span>${escapeHtml(c.label)}</span>
+            <span class="dash-filter-chip-x" aria-hidden="true">&times;</span>
+          </button>`
+        )
+        .join("");
+    }
+  }
+}
+
+export function clearSingleDashboardFilter(filterKey) {
+  let reloadOverview = false;
+  let reloadParquet = false;
+
+  switch (filterKey) {
+    case "search": {
+      const s = document.getElementById("dashFilterSearch");
+      const legacyS = document.getElementById("trackedSearchInput");
+      const pqS = document.getElementById("parquetSearchInput");
+      if (s) s.value = "";
+      if (legacyS) legacyS.value = "";
+      if (pqS) pqS.value = "";
+      reloadParquet = true;
+      break;
+    }
+    case "model": {
+      const tm = document.getElementById("trackedModelFilterSelect");
+      const fm = document.getElementById("filterTrackedModel");
+      const pm = document.getElementById("predHistoryModelSelect");
+      if (tm) tm.value = "all";
+      if (fm) fm.value = "all";
+      if (pm) pm.value = "all";
+      clearPendingSavedFilter("modelRun");
+      reloadOverview = true;
+      reloadParquet = true;
+      break;
+    }
+    case "universe": {
+      const u = document.getElementById("parquetUniverseSelect");
+      if (u) u.value = "all";
+      reloadParquet = true;
+      break;
+    }
+    case "sector": {
+      const sec = document.getElementById("filterTrackedSector");
+      if (sec) sec.value = "all";
+      clearPendingSavedFilter("sector");
+      reloadParquet = true;
+      break;
+    }
+    case "source": {
+      const sf = document.getElementById("trackedFilterSelect");
+      const pf = document.getElementById("filterTrackedPredsHits");
+      const phs = document.getElementById("predHistorySourceSelect");
+      if (sf) sf.value = "all";
+      if (pf) pf.value = "all";
+      if (phs) phs.value = "all";
+      reloadOverview = true;
+      break;
+    }
+    case "anchor_date": {
+      const a = document.getElementById("filterTrackedAnchorDate");
+      if (a) a.value = "all";
+      clearPendingSavedFilter("anchorDate");
+      break;
+    }
+    case "shortlist": {
+      AppState.shortlistFilterActive = false;
+      document.getElementById("btnFilterShortlist")?.classList.remove("active");
+      reloadParquet = true;
+      break;
+    }
+    case "metric_range": {
+      const r = document.getElementById("filterTracked2dRange");
+      const minEl = document.getElementById("filterTracked2dMin");
+      const maxEl = document.getElementById("filterTracked2dMax");
+      const customRow = document.getElementById("filterTracked2dCustomRow");
+      if (r) r.value = "all";
+      if (minEl) minEl.value = "";
+      if (maxEl) maxEl.value = "";
+      if (customRow) customRow.style.display = "none";
+      break;
+    }
+    case "metric_sort": {
+      const s = document.getElementById("filterTracked2dSort");
+      if (s) s.value = "none";
+      break;
+    }
+    case "min_ic": {
+      const el = document.getElementById("filterTrackedMinIc");
+      if (el) el.value = "";
+      reloadParquet = true;
+      break;
+    }
+    case "min_hr": {
+      const el = document.getElementById("filterTrackedMinHitRate");
+      if (el) el.value = "";
+      reloadParquet = true;
+      break;
+    }
+    case "keep_unrated": {
+      const el = document.getElementById("filterTrackedKeepUnrated");
+      if (el) el.checked = false;
+      break;
+    }
+    default:
+      break;
+  }
+
+  return applyAllDashboardFilters({ reloadOverview, reloadParquet });
+}
+
+export function applyAllDashboardFilters({
+  reloadOverview = false,
+  reloadParquet = false,
+  skipPersist = false,
+  preservePreset = false,
+} = {}) {
+  if (!preservePreset && AppState.activeFilterPresetName) {
+    AppState.activeFilterPresetName = "";
+    renderDashboardPresetDropdown();
+  }
+  renderDashboardFilterSummary();
+  if (!skipPersist) {
+    schedulePersistDashboardFilters();
+  }
+  if (reloadOverview) {
+    const p = loadOverview();
+    if (reloadParquet) searchParquetMemory();
+    return p;
+  }
+  renderTrackedStocksTable();
+  renderParquetTable();
+  renderScreeningHistory();
+  renderPredictionHistory();
+  if (AppState.activeScreenRun) {
+    renderScreenRunInspector();
+  }
+  if (reloadParquet) {
+    return searchParquetMemory();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Overview Loading & Rendering
+// ---------------------------------------------------------------------------
 
 export async function loadOverview() {
   const reqId = ++overviewReqId;
@@ -38,7 +884,7 @@ export async function loadOverview() {
   overviewAbortController = controller;
 
   try {
-    const sourceFilter = document.getElementById("predHistorySourceSelect")?.value || "all";
+    const sourceFilter = getOverviewSourceQueryParam();
     const modelFilter = document.getElementById("trackedModelFilterSelect")?.value || "all";
     const data = await apiFetch(
       `/api/overview?source=${encodeURIComponent(sourceFilter)}&model_run=${encodeURIComponent(modelFilter)}`,
@@ -61,6 +907,11 @@ export async function loadOverview() {
     }
 
     renderDashboardOverview();
+    pendingOverviewSettled = true;
+    clearPendingSavedFilter("anchorDate");
+    if (pendingOverviewSettled && pendingParquetSettled) {
+      AppState.pendingSavedFilters = null;
+    }
   } catch (err) {
     if (err?.name === "AbortError" || reqId !== overviewReqId) return;
     showToast("Failed loading overview: " + err.message, true);
@@ -110,24 +961,42 @@ export function renderDashboardOverview() {
       : "PatchTST Checkpoint Ready";
   }
 
-  populateTrackedFilterDropdowns();
+  const activeSector = document.getElementById("filterTrackedSector")?.value || "all";
+  const preserveExistingSectors =
+    activeSector !== "all" || Boolean(AppState.pendingSavedFilters?.sector);
+  populateTrackedFilterDropdowns({ preserveExistingSectors });
+  renderDashboardFilterSummary();
   renderTrackedStocksTable();
+  renderParquetTable();
   renderScreeningHistory();
   renderPredictionHistory();
+  if (AppState.activeScreenRun) {
+    renderScreenRunInspector();
+  }
 }
 
-export function populateTrackedFilterDropdowns() {
+export function populateTrackedFilterDropdowns({ preserveExistingSectors = false } = {}) {
   const stocks = AppState.overview?.tracked_stocks || [];
+  const parquetRows = AppState.parquetTickers || [];
+  const preds = AppState.overview?.prediction_history || [];
+  const screens = AppState.overview?.screening_history || [];
+  let hydratedAny = false;
 
-  // Sector dropdown
+  // Sector dropdown (union of tracked stocks + loaded parquet tickers)
   const sectorSelect = document.getElementById("filterTrackedSector");
   if (sectorSelect) {
     const currentVal = sectorSelect.value || "all";
     const sectorSet = new Set();
+    if (preserveExistingSectors && sectorSelect.options) {
+      Array.from(sectorSelect.options).forEach((o) => {
+        if (o?.value && o.value !== "all") sectorSet.add(o.value);
+      });
+    }
     stocks.forEach((item) => {
-      if (item.sector) {
-        sectorSet.add(item.sector);
-      }
+      if (item.sector) sectorSet.add(item.sector);
+    });
+    parquetRows.forEach((item) => {
+      if (item.sector) sectorSet.add(item.sector);
     });
 
     const sortedSectors = Array.from(sectorSet).sort();
@@ -137,14 +1006,23 @@ export function populateTrackedFilterDropdowns() {
     });
 
     sectorSelect.innerHTML = optsHtml;
-    if (Array.from(sectorSelect.options).some((o) => o.value === currentVal)) {
+    const pendingSector = AppState.pendingSavedFilters?.sector;
+    if (
+      pendingSector &&
+      (sortedSectors.includes(pendingSector) ||
+        Array.from(sectorSelect.options || []).some((o) => o.value === pendingSector))
+    ) {
+      sectorSelect.value = pendingSector;
+      clearPendingSavedFilter("sector");
+      hydratedAny = true;
+    } else if (Array.from(sectorSelect.options || []).some((o) => o.value === currentVal)) {
       sectorSelect.value = currentVal;
     } else {
       sectorSelect.value = "all";
     }
   }
 
-  // Predictions / Hits dropdown
+  // Legacy Predictions / Hits dropdown (only populated if present in DOM)
   const predsSelect = document.getElementById("filterTrackedPredsHits");
   if (predsSelect) {
     const currentVal = predsSelect.value || "all";
@@ -164,12 +1042,8 @@ export function populateTrackedFilterDropdowns() {
     });
 
     let optsHtml = '<option value="all">All Values</option>';
-    if (hasManual) {
-      optsHtml += '<option value="manual">Manual Preds</option>';
-    }
-    if (hasScreen) {
-      optsHtml += '<option value="screen">Screen Hits</option>';
-    }
+    if (hasManual) optsHtml += '<option value="manual">Manual Preds</option>';
+    if (hasScreen) optsHtml += '<option value="screen">Screen Hits</option>';
     Array.from(catSet)
       .sort()
       .forEach((cat) => {
@@ -185,30 +1059,48 @@ export function populateTrackedFilterDropdowns() {
     }
   }
 
-  // Latest Anchor Date dropdown
+  // Latest Anchor Date dropdown (union of tracked stocks, prediction history, screening history)
   const anchorSelect = document.getElementById("filterTrackedAnchorDate");
   if (anchorSelect) {
     const currentVal = anchorSelect.value || "all";
     const dateSet = new Set();
     stocks.forEach((item) => {
-      if (item.latest_anchor_date) {
-        dateSet.add(formatDate(item.latest_anchor_date));
-      }
+      if (item.latest_anchor_date) dateSet.add(formatDate(item.latest_anchor_date));
+    });
+    preds.forEach((p) => {
+      if (p.anchor_date) dateSet.add(formatDate(p.anchor_date));
+    });
+    screens.forEach((r) => {
+      if (r.created_at) dateSet.add(formatDate(r.created_at));
     });
 
-    const sortedDates = Array.from(dateSet).sort().reverse();
+    const sortedDates = Array.from(dateSet)
+      .filter((d) => d && d !== "--")
+      .sort()
+      .reverse();
     let optsHtml = '<option value="all">All Dates</option>';
     sortedDates.forEach((d) => {
       optsHtml += `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`;
     });
 
     anchorSelect.innerHTML = optsHtml;
-    if (Array.from(anchorSelect.options).some((o) => o.value === currentVal)) {
+    const pendingDate = AppState.pendingSavedFilters?.anchorDate;
+    if (
+      pendingDate &&
+      (sortedDates.includes(pendingDate) ||
+        Array.from(anchorSelect.options || []).some((o) => o.value === pendingDate))
+    ) {
+      anchorSelect.value = pendingDate;
+      clearPendingSavedFilter("anchorDate");
+      hydratedAny = true;
+    } else if (Array.from(anchorSelect.options || []).some((o) => o.value === currentVal)) {
       anchorSelect.value = currentVal;
     } else {
       anchorSelect.value = "all";
     }
   }
+
+  return hydratedAny;
 }
 
 export function populateModelFilterDropdowns() {
@@ -223,10 +1115,20 @@ export function populateModelFilterDropdowns() {
     opts += `<option value="${escapeHtml(m.run_id)}">${escapeHtml(m.badge_label || m.run_id)} (${escapeHtml(m.run_tag || m.run_id)})${escapeHtml(roleTag)}</option>`;
   });
 
+  const pendingModel = AppState.pendingSavedFilters?.modelRun;
   if (trackedSel) {
     const cur = trackedSel.value || "all";
     trackedSel.innerHTML = opts;
-    if (Array.from(trackedSel.options).some((o) => o.value === cur)) trackedSel.value = cur;
+    if (
+      pendingModel &&
+      (models.some((m) => m.run_id === pendingModel) ||
+        Array.from(trackedSel.options || []).some((o) => o.value === pendingModel))
+    ) {
+      trackedSel.value = pendingModel;
+      clearPendingSavedFilter("modelRun");
+    } else if (Array.from(trackedSel.options || []).some((o) => o.value === cur)) {
+      trackedSel.value = cur;
+    }
   }
   if (filterModelSel) {
     const cur = filterModelSel.value || "all";
@@ -247,14 +1149,19 @@ export function setTrackedHorizon(horizon) {
   });
   const thMetric = document.getElementById("thTrackedMetricTitle");
   if (thMetric) {
-    thMetric.textContent = AppState.trackedViewMode === "volatility"
-      ? `${AppState.activeHorizon} Volatility Spread`
-      : `${AppState.activeHorizon} Median (50%)`;
+    thMetric.textContent =
+      AppState.trackedViewMode === "volatility"
+        ? `${AppState.activeHorizon} Volatility Spread`
+        : AppState.trackedViewMode === "cone_sharpe"
+        ? `${AppState.activeHorizon} Cone Sharpe`
+        : AppState.trackedViewMode === "win_prob"
+        ? `${AppState.activeHorizon} Win Prob P(r>0)`
+        : `${AppState.activeHorizon} Median (50%)`;
   }
-  renderTrackedStocksTable();
+  applyAllDashboardFilters();
 }
 
-export function setTrackedViewMode(mode) {
+export function setTrackedViewMode(mode, { skipApply = false } = {}) {
   AppState.trackedViewMode = mode;
   const btnDir = document.getElementById("btnModeDirectional");
   const btnVol = document.getElementById("btnModeVolatility");
@@ -395,7 +1302,9 @@ export function setTrackedViewMode(mode) {
   if (maxInput) maxInput.value = "";
   if (customRow) customRow.style.display = "none";
 
-  renderTrackedStocksTable();
+  if (!skipApply) {
+    applyAllDashboardFilters();
+  }
 }
 
 export function toggleSort2d() {
@@ -407,15 +1316,20 @@ export function toggleSort2d() {
   else next = "desc";
 
   if (sortSelect) sortSelect.value = next;
-  renderTrackedStocksTable();
+  applyAllDashboardFilters();
 }
 
 export function clearTrackedTableFilters() {
+  const dashS = document.getElementById("dashFilterSearch");
   const t = document.getElementById("filterTrackedTicker");
   const n = document.getElementById("filterTrackedName");
   const sec = document.getElementById("filterTrackedSector");
   const m = document.getElementById("filterTrackedModel");
   const tm = document.getElementById("trackedModelFilterSelect");
+  const pm = document.getElementById("predHistoryModelSelect");
+  const phs = document.getElementById("predHistorySourceSelect");
+  const u = document.getElementById("parquetUniverseSelect");
+  const pqS = document.getElementById("parquetSearchInput");
   const p = document.getElementById("filterTrackedPredsHits");
   const a = document.getElementById("filterTrackedAnchorDate");
   const r = document.getElementById("filterTracked2dRange");
@@ -428,15 +1342,42 @@ export function clearTrackedTableFilters() {
   const minIcEl = document.getElementById("filterTrackedMinIc");
   const minHrEl = document.getElementById("filterTrackedMinHitRate");
   const keepUnrEl = document.getElementById("filterTrackedKeepUnrated");
+  const scrIcEl = document.getElementById("filterScreenMinIc");
+  const scrHrEl = document.getElementById("filterScreenMinHitRate");
+  const scrUnrEl = document.getElementById("filterScreenKeepUnrated");
 
   const prevModel = tm?.value || m?.value || "all";
-  const needsOverviewReload = prevModel !== "all";
+  const prevSource = getOverviewSourceQueryParam();
+  const prevUniverse = u?.value || "all";
+  const prevSearch = (dashS?.value ?? pqS?.value ?? "").trim();
+  const prevSector = sec?.value || "all";
+  const prevShortlist = Boolean(AppState.shortlistFilterActive);
+  const prevMinIc = minIcEl?.value?.trim() || "";
+  const prevMinHr = minHrEl?.value?.trim() || "";
 
+  const needsOverviewReload = prevModel !== "all" || prevSource !== "all";
+  const hasLoadedParquet = parquetSearchReqId > 0 || (AppState.parquetTickers?.length || 0) > 0;
+  const needsParquetReload = Boolean(
+    prevUniverse !== "all" ||
+      prevSearch !== "" ||
+      (hasLoadedParquet &&
+        (prevModel !== "all" ||
+          prevSector !== "all" ||
+          prevShortlist ||
+          prevMinIc !== "" ||
+          prevMinHr !== ""))
+  );
+
+  if (dashS) dashS.value = "";
   if (t) t.value = "";
   if (n) n.value = "";
   if (sec) sec.value = "all";
   if (m) m.value = "all";
   if (tm) tm.value = "all";
+  if (pm) pm.value = "all";
+  if (phs) phs.value = "all";
+  if (u) u.value = "all";
+  if (pqS) pqS.value = "";
   if (p) p.value = "all";
   if (a) a.value = "all";
   if (r) r.value = "all";
@@ -449,24 +1390,33 @@ export function clearTrackedTableFilters() {
   if (minIcEl) minIcEl.value = "";
   if (minHrEl) minHrEl.value = "";
   if (keepUnrEl) keepUnrEl.checked = false;
+  if (scrIcEl) scrIcEl.value = "";
+  if (scrHrEl) scrHrEl.value = "";
+  if (scrUnrEl) scrUnrEl.checked = false;
 
   AppState.shortlistFilterActive = false;
+  AppState.activeFilterPresetName = "";
+  AppState.pendingSavedFilters = null;
   document.getElementById("btnFilterShortlist")?.classList.remove("active");
+  renderDashboardPresetDropdown();
 
-  if (needsOverviewReload) {
-    return loadOverview();
-  }
-  renderTrackedStocksTable();
+  return applyAllDashboardFilters({
+    reloadOverview: needsOverviewReload,
+    reloadParquet: needsParquetReload,
+  });
 }
+
+// ---------------------------------------------------------------------------
+// Panel 1: Tracked Stocks Table
+// ---------------------------------------------------------------------------
 
 export function renderTrackedStocksTable() {
   const tbody = document.getElementById("trackedStocksTbody");
   if (!tbody || !AppState.overview) return;
 
   const allStocks = AppState.overview.tracked_stocks || [];
-  const mode = AppState.trackedViewMode || "directional";
-  const isVolMode = mode === "volatility";
-  const curHorizon = AppState.activeHorizon || "2d";
+  const f = getDashboardFilters();
+  const { mode, horizon: curHorizon, minBound, maxBound } = f;
 
   const thMetric = document.getElementById("thTrackedMetricTitle");
   if (thMetric) {
@@ -480,225 +1430,91 @@ export function renderTrackedStocksTable() {
         : `${curHorizon} Median (50%)`;
   }
 
-  // Column filter inputs
-  const tickerQ = (document.getElementById("filterTrackedTicker")?.value || "").trim().toUpperCase();
-  const nameQ = (document.getElementById("filterTrackedName")?.value || "").trim().toUpperCase();
-  const sectorFilter = document.getElementById("filterTrackedSector")?.value || "all";
-  const modelFilter = document.getElementById("filterTrackedModel")?.value || document.getElementById("trackedModelFilterSelect")?.value || "all";
-  const predsFilter = document.getElementById("filterTrackedPredsHits")?.value || "all";
-  const anchorFilter = document.getElementById("filterTrackedAnchorDate")?.value || "all";
-
-  // Range & Custom inputs
-  const range2d = document.getElementById("filterTracked2dRange")?.value || "all";
-  const minInputVal = document.getElementById("filterTracked2dMin")?.value?.trim();
-  const maxInputVal = document.getElementById("filterTracked2dMax")?.value?.trim();
-
-  let minBound = null;
-  let maxBound = null;
-
-  if (mode === "volatility") {
-    if (range2d === "vol_gt_6") {
-      minBound = 6.0;
-    } else if (range2d === "vol_3_6") {
-      minBound = 3.0;
-      maxBound = 6.0;
-    } else if (range2d === "vol_lt_3") {
-      maxBound = 3.0;
-    } else if (range2d === "vol_gt_8") {
-      minBound = 8.0;
-    } else if (range2d === "vol_4_8") {
-      minBound = 4.0;
-      maxBound = 8.0;
-    } else if (range2d === "custom") {
-      if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
-        minBound = Number(minInputVal);
-      }
-      if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
-        maxBound = Number(maxInputVal);
-      }
-    }
-  } else if (mode === "cone_sharpe") {
-    if (range2d === "sharpe_gt_50") {
-      minBound = 0.50;
-    } else if (range2d === "sharpe_gt_35") {
-      minBound = 0.35;
-    } else if (range2d === "sharpe_0_35") {
-      minBound = 0.00;
-      maxBound = 0.35;
-    } else if (range2d === "sharpe_neg") {
-      maxBound = 0.00;
-    } else if (range2d === "custom") {
-      if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
-        minBound = Number(minInputVal);
-      }
-      if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
-        maxBound = Number(maxInputVal);
-      }
-    }
-  } else if (mode === "win_prob") {
-    if (range2d === "prob_gt_70") {
-      minBound = 70.0;
-    } else if (range2d === "prob_gt_60") {
-      minBound = 60.0;
-    } else if (range2d === "prob_50_60") {
-      minBound = 50.0;
-      maxBound = 60.0;
-    } else if (range2d === "prob_lt_50") {
-      maxBound = 50.0;
-    } else if (range2d === "custom") {
-      if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
-        minBound = Number(minInputVal);
-      }
-      if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
-        maxBound = Number(maxInputVal);
-      }
-    }
-  } else {
-    if (range2d === "0.5_1.0") {
-      minBound = 0.50;
-      maxBound = 1.00;
-    } else if (range2d === "pos") {
-      minBound = 0.00;
-    } else if (range2d === "neg") {
-      maxBound = 0.00;
-    } else if (range2d === "gt_2") {
-      minBound = 2.00;
-    } else if (range2d === "1.0_2.0") {
-      minBound = 1.00;
-      maxBound = 2.00;
-    } else if (range2d === "0.0_0.5") {
-      minBound = 0.00;
-      maxBound = 0.50;
-    } else if (range2d === "m0.5_0.0") {
-      minBound = -0.50;
-      maxBound = 0.00;
-    } else if (range2d === "m1.0_m0.5") {
-      minBound = -1.00;
-      maxBound = -0.50;
-    } else if (range2d === "lt_m1") {
-      maxBound = -1.00;
-    } else if (range2d === "custom") {
-      if (minInputVal !== "" && minInputVal !== undefined && !isNaN(Number(minInputVal))) {
-        minBound = Number(minInputVal);
-      }
-      if (maxInputVal !== "" && maxInputVal !== undefined && !isNaN(Number(maxInputVal))) {
-        maxBound = Number(maxInputVal);
-      }
-    }
-  }
-
-  // Top header filter controls (legacy / complementary)
-  const topFilterCat = document.getElementById("trackedFilterSelect")?.value || "all";
-  const topSearchQ = (document.getElementById("trackedSearchInput")?.value || "").trim().toUpperCase();
-
-  // Backtest reliability (IC / Directional Hit Rate) filters
-  const rawTrackedMinIc = document.getElementById("filterTrackedMinIc")?.value?.trim();
-  const rawTrackedMinHr = document.getElementById("filterTrackedMinHitRate")?.value?.trim();
-  const trackedMinIc = rawTrackedMinIc !== "" && rawTrackedMinIc !== undefined ? Number(rawTrackedMinIc) : null;
-  const trackedMinHrPct = rawTrackedMinHr !== "" && rawTrackedMinHr !== undefined ? Number(rawTrackedMinHr) : null;
-  const trackedKeepUnrated = Boolean(document.getElementById("filterTrackedKeepUnrated")?.checked);
-
-  function getItemMetricVal(item, horizon) {
-    const hMetrics = getHorizonMetrics(item, horizon);
-    if (mode === "volatility") {
-      return hMetrics.spreadPct;
-    } else if (mode === "cone_sharpe") {
-      if (!isFiniteNumeric(hMetrics.ret_50)) return null;
-      const sp = (isFiniteNumeric(hMetrics.ret_90) && isFiniteNumeric(hMetrics.ret_10))
-        ? Math.max(0.001, Number(hMetrics.ret_90) - Number(hMetrics.ret_10))
-        : 0.04;
-      return Math.round((Number(hMetrics.ret_50) / sp) * 100) / 100;
-    } else if (mode === "win_prob") {
-      return computeHorizonWinProbPct(hMetrics);
-    } else {
-      return hMetrics.medPct;
-    }
-  }
-
   const list = allStocks.filter((item) => {
     // Shortlist filter
-    if (AppState.shortlistFilterActive && !isShortlisted(item.ticker)) {
+    if (f.shortlistOnly && !isShortlisted(item.ticker)) {
       return false;
     }
 
     // Model filter
-    if (modelFilter !== "all") {
+    if (f.modelRun !== "all") {
       const rId = item.latest_run_id || "default";
-      if (rId !== modelFilter) return false;
+      if (rId !== f.modelRun) return false;
     }
 
-    // 1. Ticker column search box
-    if (tickerQ) {
+    // Universe filter
+    if (!matchesUniverseFilter(item.universe, f.universeLower)) {
+      return false;
+    }
+
+    // Unified search filter
+    if (f.searchUpper) {
       const match =
-        (item.ticker || "").toUpperCase().includes(tickerQ) ||
-        (item.universe || "").toUpperCase().includes(tickerQ);
+        (item.ticker || "").toUpperCase().includes(f.searchUpper) ||
+        (item.name || "").toUpperCase().includes(f.searchUpper) ||
+        (item.sector || "").toUpperCase().includes(f.searchUpper) ||
+        (item.universe || "").toUpperCase().includes(f.searchUpper);
       if (!match) return false;
     }
 
-    // 2. Name column search box
-    if (nameQ) {
-      const match = (item.name || "").toUpperCase().includes(nameQ);
+    // Legacy separate ticker/name search inputs (test compatibility)
+    if (f.legacyTickerQ) {
+      const match =
+        (item.ticker || "").toUpperCase().includes(f.legacyTickerQ) ||
+        (item.universe || "").toUpperCase().includes(f.legacyTickerQ);
       if (!match) return false;
     }
-
-    // 3. Sector column dropdown
-    if (sectorFilter !== "all") {
-      if (item.sector !== sectorFilter) return false;
+    if (f.legacyNameQ) {
+      if (!(item.name || "").toUpperCase().includes(f.legacyNameQ)) return false;
     }
 
-    // 4. Predictions / Hits column dropdown
-    if (predsFilter !== "all") {
-      if (predsFilter === "manual" && item.manual_count <= 0) return false;
-      if (predsFilter === "screen" && item.screen_hit_count <= 0) return false;
-      if (predsFilter.startsWith("cat:")) {
-        const catKey = predsFilter.slice(4).toLowerCase();
-        const hasCat = (item.screen_categories || []).some((c) =>
-          c.toLowerCase().includes(catKey)
-        );
+    // Sector filter
+    if (f.sector !== "all") {
+      if (item.sector !== f.sector) return false;
+    }
+
+    // Legacy Predictions / Hits dropdown
+    if (f.legacyPredsFilter !== "all") {
+      if (f.legacyPredsFilter === "manual" && item.manual_count <= 0) return false;
+      if (f.legacyPredsFilter === "screen" && item.screen_hit_count <= 0) return false;
+      if (f.legacyPredsFilter.startsWith("cat:")) {
+        const catKey = f.legacyPredsFilter.slice(4).toLowerCase();
+        const hasCat = (item.screen_categories || []).some((c) => c.toLowerCase().includes(catKey));
         if (!hasCat) return false;
       }
     }
 
-    // Top filter category
-    if (topFilterCat !== "all") {
-      if (topFilterCat === "manual" && item.manual_count <= 0) return false;
-      if (topFilterCat === "screen" && item.screen_hit_count <= 0) return false;
+    // Unified Source & Signal filter
+    if (f.sourceSignal !== "all") {
+      if (f.sourceSignal === "manual" && item.manual_count <= 0) return false;
+      if (f.sourceSignal === "screen" && item.screen_hit_count <= 0) return false;
       if (
-        ["bullish", "bearish", "volatility", "index"].includes(topFilterCat) &&
-        !(item.screen_categories || []).some((c) => c.toLowerCase().includes(topFilterCat))
+        ["bullish", "bearish", "volatility", "index"].includes(f.sourceSignal) &&
+        !(item.screen_categories || []).some((c) => c.toLowerCase().includes(f.sourceSignal))
       ) {
         return false;
       }
     }
 
-    // 5. Latest Anchor date dropdown
-    if (anchorFilter !== "all") {
-      if (formatDate(item.latest_anchor_date) !== anchorFilter) return false;
+    // Anchor date filter
+    if (f.anchorDate !== "all") {
+      if (formatDate(item.latest_anchor_date) !== f.anchorDate) return false;
     }
 
-    // Top search input
-    if (topSearchQ) {
-      const match =
-        (item.ticker || "").toUpperCase().includes(topSearchQ) ||
-        (item.name || "").toUpperCase().includes(topSearchQ) ||
-        (item.sector || "").toUpperCase().includes(topSearchQ);
-      if (!match) return false;
-    }
-
-    // 6. Metric Range filter for currently selected horizon
+    // Metric Range filter for currently selected horizon & mode
     if (minBound !== null || maxBound !== null) {
-      const val = getItemMetricVal(item, curHorizon);
+      const val = computeItemMetricVal(item, curHorizon, mode);
       if (val === null) return false;
       if (minBound !== null && val < minBound) return false;
       if (maxBound !== null && val > maxBound) return false;
     }
 
-    // 7. Backtest Reliability (Min IC / Min Directional Hit Rate %) filter
+    // Backtest Reliability (Min IC / Min Directional Hit Rate %) filter
     if (
       !passesReliabilityFilter(item.reliability, {
-        minIc: trackedMinIc,
-        minHitRatePct: trackedMinHrPct,
-        keepUnrated: trackedKeepUnrated,
+        minIc: f.minIc,
+        minHitRatePct: f.minHitRatePct,
+        keepUnrated: f.keepUnrated,
       })
     ) {
       return false;
@@ -708,25 +1524,24 @@ export function renderTrackedStocksTable() {
   });
 
   // Sort by Metric
-  const sort2d = document.getElementById("filterTracked2dSort")?.value || "none";
-  if (sort2d === "desc" || sort2d === "asc") {
+  if (f.metricSort === "desc" || f.metricSort === "asc") {
     list.sort((a, b) => {
-      const vA = getItemMetricVal(a, curHorizon);
-      const vB = getItemMetricVal(b, curHorizon);
+      const vA = computeItemMetricVal(a, curHorizon, mode);
+      const vB = computeItemMetricVal(b, curHorizon, mode);
       if (vA === null && vB === null) return 0;
       if (vA === null) return 1;
       if (vB === null) return -1;
-      return sort2d === "desc" ? vB - vA : vA - vB;
+      return f.metricSort === "desc" ? vB - vA : vA - vB;
     });
   }
 
   // Update sort indicator icon in header
   const sortIcon = document.getElementById("sortIndicator2d");
   if (sortIcon) {
-    if (sort2d === "desc") {
+    if (f.metricSort === "desc") {
       sortIcon.textContent = "▼";
       sortIcon.title = `Sorted: Highest ${curHorizon} First`;
-    } else if (sort2d === "asc") {
+    } else if (f.metricSort === "asc") {
       sortIcon.textContent = "▲";
       sortIcon.title = `Sorted: Lowest ${curHorizon} First`;
     } else {
@@ -735,7 +1550,7 @@ export function renderTrackedStocksTable() {
     }
   }
 
-  // Update filter count badge
+  // Update filter count badge & KPI subtitle
   const badgeEl = document.getElementById("trackedFilterCountBadge");
   if (badgeEl) {
     badgeEl.style.display = "inline-block";
@@ -747,10 +1562,17 @@ export function renderTrackedStocksTable() {
       badgeEl.className = "badge badge-universe tracked-count-badge";
     }
   }
+  const kpiTrackedSub = document.getElementById("kpiTrackedStocksSub");
+  if (kpiTrackedSub) {
+    kpiTrackedSub.textContent =
+      list.length < allStocks.length
+        ? `Showing ${list.length} of ${allStocks.length} matching filters`
+        : "Active in Stock_app DB";
+  }
 
   // Synchronize rapid navigation list
   AppState.activeNavigationList = list.map((x) => x.ticker);
-  AppState.activeNavigationContext = AppState.shortlistFilterActive ? "shortlist" : "tracked";
+  AppState.activeNavigationContext = f.shortlistOnly ? "shortlist" : "tracked";
 
   if (!list.length) {
     tbody.innerHTML = `
@@ -817,15 +1639,17 @@ export function renderTrackedStocksTable() {
             <div class="range-span-sm font-mono text-muted">${p10} – ${p90}</div>
           </div>`;
       } else if (mode === "cone_sharpe") {
-        const val = getItemMetricVal(item, curHorizon);
+        const val = computeItemMetricVal(item, curHorizon, mode);
         metricCell = `<div class="col-nowrap">${fmtConeSharpe(val)} <span class="text-muted" style="font-size:11px;">Sharpe</span></div>`;
         rangeCell = `<span class="text-muted range-span font-mono">${fmtPct(hMetrics.ret_50)} • ${p10}–${p90}</span>`;
       } else if (mode === "win_prob") {
-        const val = getItemMetricVal(item, curHorizon);
+        const val = computeItemMetricVal(item, curHorizon, mode);
         metricCell = `<div class="col-nowrap">${fmtWinProb(val)}</div>`;
         rangeCell = `<span class="text-muted range-span font-mono">${fmtRetBadge(hMetrics.ret_50)} (${p10}–${p90})</span>`;
       } else {
-        const skewStr = hMetrics.skew ? `<span class="skew-indicator" title="Upside/Downside Skew Ratio">${Number(hMetrics.skew).toFixed(2)}x</span>` : "";
+        const skewStr = hMetrics.skew
+          ? `<span class="skew-indicator" title="Upside/Downside Skew Ratio">${Number(hMetrics.skew).toFixed(2)}x</span>`
+          : "";
         metricCell = `<div class="col-nowrap">${fmtRetBadge(hMetrics.ret_50)}${skewStr}</div>`;
         rangeCell = `<span class="text-muted range-span font-mono">${p10} – ${p90}</span>`;
       }
@@ -844,7 +1668,7 @@ export function renderTrackedStocksTable() {
           <td class="col-nowrap">${renderModelBadge(item.latest_run_id)}</td>
           <td>${badges.join(" ")}</td>
           <td class="col-nowrap">${formatDate(item.latest_anchor_date)}</td>
-          <td class="col-nowrap">$${Number(item.latest_anchor_close).toFixed(2)}</td>
+          <td class="col-nowrap">${fmtUsdPrice(item.latest_anchor_close)}</td>
           <td class="col-nowrap">${metricCell}</td>
           <td class="col-nowrap">${rangeCell}</td>
           <td class="col-nowrap">${renderTickerReliabilityBadge(item.reliability, { compact: true })}</td>
@@ -859,6 +1683,10 @@ export function renderTrackedStocksTable() {
     .join("");
 }
 
+// ---------------------------------------------------------------------------
+// Panel 2: ML_stock Parquet Memory Explorer
+// ---------------------------------------------------------------------------
+
 export async function searchParquetMemory() {
   const reqId = ++parquetSearchReqId;
   if (parquetSearchAbortController) {
@@ -867,16 +1695,60 @@ export async function searchParquetMemory() {
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   parquetSearchAbortController = controller;
 
-  const q = document.getElementById("parquetSearchInput")?.value || "";
+  const f = getDashboardFilters();
+  const q =
+    document.getElementById("dashFilterSearch")?.value ??
+    document.getElementById("parquetSearchInput")?.value ??
+    "";
   const universe = document.getElementById("parquetUniverseSelect")?.value || "all";
+  const modelRun = document.getElementById("trackedModelFilterSelect")?.value || "all";
+  const pendingSectorBefore =
+    f.sector === "all" && AppState.pendingSavedFilters?.sector
+      ? AppState.pendingSavedFilters.sector
+      : null;
+  const effectiveSector = f.sector !== "all" ? f.sector : pendingSectorBefore || "all";
+  const hasReliabilityFilter = f.minIc !== null || f.minHitRatePct !== null;
+  const limit = hasReliabilityFilter ? 1500 : 120;
+
+  const modelParam = modelRun && modelRun !== "all" ? `&model_run=${encodeURIComponent(modelRun)}` : "";
+  const sectorParam =
+    effectiveSector && effectiveSector !== "all"
+      ? `&sector=${encodeURIComponent(effectiveSector)}`
+      : "";
+  const shortlistParam = f.shortlistOnly ? "&shortlist=1" : "";
+
   try {
     const data = await apiFetch(
-      `/api/parquet/search?q=${encodeURIComponent(q)}&universe=${encodeURIComponent(universe)}&limit=120`,
+      `/api/parquet/search?q=${encodeURIComponent(q)}&universe=${encodeURIComponent(universe)}&limit=${limit}${modelParam}${sectorParam}${shortlistParam}`,
       controller ? { signal: controller.signal } : {}
     );
     if (reqId !== parquetSearchReqId) return;
     AppState.parquetTickers = data.tickers || [];
-    renderParquetTable();
+    const hydrated = populateTrackedFilterDropdowns({
+      preserveExistingSectors: effectiveSector !== "all",
+    });
+    pendingParquetSettled = true;
+    if (pendingOverviewSettled && pendingParquetSettled) {
+      AppState.pendingSavedFilters = null;
+    } else if (pendingSectorBefore && !hydrated) {
+      clearPendingSavedFilter("sector");
+    }
+
+    if (hydrated) {
+      renderDashboardFilterSummary();
+      renderTrackedStocksTable();
+      renderParquetTable();
+      renderScreeningHistory();
+      renderPredictionHistory();
+      if (AppState.activeScreenRun) {
+        renderScreenRunInspector();
+      }
+    } else if (pendingSectorBefore && AppState.parquetTickers.length === 0) {
+      // Saved sector no longer exists in Parquet; re-query unfiltered Parquet memory once
+      return searchParquetMemory();
+    } else {
+      renderParquetTable();
+    }
   } catch (err) {
     if (err?.name === "AbortError" || reqId !== parquetSearchReqId) return;
     showToast("Parquet search error: " + err.message, true);
@@ -890,14 +1762,61 @@ export async function searchParquetMemory() {
 export function renderParquetTable() {
   const tbody = document.getElementById("parquetSearchTbody");
   if (!tbody) return;
-  const rows = AppState.parquetTickers || [];
+  const allRows = AppState.parquetTickers || [];
+  const f = getDashboardFilters();
+  const trackedMeta = getTrackedMetadataMap();
+
+  const rows = allRows.filter((r) => {
+    const sym = String(r?.ticker || "").trim().toUpperCase();
+    const rel = r.reliability ?? trackedMeta.get(sym)?.reliability ?? null;
+
+    if (f.shortlistOnly && !isShortlisted(r.ticker)) return false;
+    if (!matchesUniverseFilter(r.universe, f.universeLower)) return false;
+    if (f.sector !== "all" && r.sector !== f.sector) return false;
+    if (f.searchUpper) {
+      const match =
+        (r.ticker || "").toUpperCase().includes(f.searchUpper) ||
+        (r.name || "").toUpperCase().includes(f.searchUpper) ||
+        (r.sector || "").toUpperCase().includes(f.searchUpper) ||
+        (r.universe || "").toUpperCase().includes(f.searchUpper);
+      if (!match) return false;
+    }
+    if (
+      !passesReliabilityFilter(rel, {
+        minIc: f.minIc,
+        minHitRatePct: f.minHitRatePct,
+        keepUnrated: f.keepUnrated,
+      })
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const badgeEl = document.getElementById("parquetFilterCountBadge");
+  if (badgeEl) {
+    badgeEl.style.display = "inline-block";
+    if (rows.length < allRows.length) {
+      badgeEl.textContent = `Showing ${rows.length} of ${allRows.length}`;
+      badgeEl.className = "badge badge-manual tracked-count-badge";
+    } else {
+      badgeEl.textContent = `${allRows.length} loaded`;
+      badgeEl.className = "badge badge-universe tracked-count-badge";
+    }
+  }
+
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:18px;" class="text-muted">No matching tickers found in Parquet memory.</td></tr>`;
+    const resetHtml = allRows.length
+      ? `<button type="button" class="btn btn-xs btn-secondary" style="margin-left:8px;" data-action="reset-filters">Reset Filters</button>`
+      : "";
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:18px;" class="text-muted">No matching tickers found in Parquet memory.${resetHtml}</td></tr>`;
     return;
   }
 
   tbody.innerHTML = rows
     .map((r) => {
+      const sym = String(r?.ticker || "").trim().toUpperCase();
+      const rel = r.reliability ?? trackedMeta.get(sym)?.reliability ?? null;
       const safeTicker = escapeHtml(r.ticker);
       const safeName = escapeHtml(r.name || "--");
       const safeSector = escapeHtml(r.sector || "--");
@@ -915,6 +1834,7 @@ export function renderParquetTable() {
               : `<span class="text-muted">None yet</span>`
           }
         </td>
+        <td class="col-nowrap">${renderTickerReliabilityBadge(rel, { compact: true })}</td>
         <td class="col-nowrap">
           <div class="row-actions">
             <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}">View Chart</button>
@@ -926,12 +1846,58 @@ export function renderParquetTable() {
     .join("");
 }
 
+// ---------------------------------------------------------------------------
+// Right Panel Tab 1: Screening Call History
+// ---------------------------------------------------------------------------
+
 export function renderScreeningHistory() {
   const container = document.getElementById("screeningHistoryList");
   if (!container || !AppState.overview) return;
-  const runs = AppState.overview.screening_history || [];
-  if (!runs.length) {
+  const allRuns = AppState.overview.screening_history || [];
+  const f = getDashboardFilters();
+
+  const runs = allRuns.filter((run) => {
+    if (f.sourceSignal === "manual") return false;
+    if (f.modelRun !== "all" && (run.run_id || "default") !== f.modelRun) return false;
+    if (f.universeLower !== "all" && !matchesUniverseFilter(run.universe, f.universeLower)) {
+      return false;
+    }
+    if (f.anchorDate !== "all" && formatDate(run.created_at) !== f.anchorDate) {
+      return false;
+    }
+    if (f.searchUpper) {
+      const bullTickers = (run.top_bullish_preview || []).map((x) => String(x?.ticker || "").toUpperCase());
+      const bearTickers = (run.top_bearish_preview || []).map((x) => String(x?.ticker || "").toUpperCase());
+      const volTickers = (run.top_volatility_preview || []).map((x) => String(x?.ticker || "").toUpperCase());
+      const match =
+        String(run.universe || "").toUpperCase().includes(f.searchUpper) ||
+        String(run.run_id || "").toUpperCase().includes(f.searchUpper) ||
+        `#${run.id}`.includes(f.searchUpper) ||
+        bullTickers.some((t) => t.includes(f.searchUpper)) ||
+        bearTickers.some((t) => t.includes(f.searchUpper)) ||
+        volTickers.some((t) => t.includes(f.searchUpper));
+      if (!match) return false;
+    }
+    return true;
+  });
+
+  const countBadge = document.getElementById("screenHistoryCountBadge");
+  if (countBadge) {
+    countBadge.textContent = runs.length < allRuns.length ? `${runs.length}/${allRuns.length}` : `${allRuns.length}`;
+    countBadge.classList.toggle("is-filtered", runs.length < allRuns.length);
+  }
+
+  if (!allRuns.length) {
     container.innerHTML = `<div class="text-muted" style="padding:18px;text-align:center;">No screening calls recorded yet. Click <strong>+ New Screen</strong> to run a universe screen.</div>`;
+    return;
+  }
+
+  if (!runs.length) {
+    container.innerHTML = `
+      <div class="text-muted" style="padding:18px;text-align:center;">
+        No screening calls match the current dashboard filters.
+        <button type="button" class="btn btn-xs btn-secondary" style="margin-left:8px;" data-action="reset-filters">Reset Filters</button>
+      </div>`;
     return;
   }
 
@@ -952,7 +1918,7 @@ export function renderScreeningHistory() {
               <strong>Screen #${run.id}</strong>
               <span class="badge badge-universe">${safeUniverse}</span>
               ${renderModelBadge(run.run_id)}
-              <span class="text-muted" style="font-size:11.5px;">Top ${run.top_n} • Min $${Number(run.min_price).toFixed(2)} • ${run.total_screened} screened (${run.duration_sec}s)</span>
+              <span class="text-muted" style="font-size:11.5px;">Top ${run.top_n} • Min ${fmtUsdPrice(run.min_price)} • ${run.total_screened} screened (${run.duration_sec}s)</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;">
               <span class="text-muted" style="font-size:11px;">${formatDate(run.created_at)}</span>
@@ -968,19 +1934,99 @@ export function renderScreeningHistory() {
     .join("");
 }
 
+// ---------------------------------------------------------------------------
+// Right Panel Tab 2: Specific Prediction Call History
+// ---------------------------------------------------------------------------
+
 export function renderPredictionHistory() {
   const tbody = document.getElementById("predHistoryTbody");
   if (!tbody || !AppState.overview) return;
   const preds = AppState.overview.prediction_history || [];
-  const modelFilter = document.getElementById("predHistoryModelSelect")?.value || "all";
+  const f = getDashboardFilters();
+  const trackedMeta = getTrackedMetadataMap();
+  const { horizon: curHorizon, mode, minBound, maxBound } = f;
+
+  const thActiveMed = document.getElementById("thPredHistoryActiveMed");
+  if (thActiveMed) {
+    thActiveMed.textContent = `${curHorizon} Med`;
+  }
 
   const filtered = preds.filter((p) => {
-    if (modelFilter !== "all" && (p.run_id || "default") !== modelFilter) return false;
+    const sym = String(p?.ticker || "").trim().toUpperCase();
+    const meta = trackedMeta.get(sym);
+    const sector = p.sector || meta?.sector || "";
+    const universe = p.universe || meta?.universe || "";
+    const name = p.name || meta?.name || "";
+    const rel = p.reliability ?? meta?.reliability ?? null;
+
+    if (f.shortlistOnly && !isShortlisted(p.ticker)) return false;
+    if (f.modelRun !== "all" && (p.run_id || "default") !== f.modelRun) return false;
+    if (f.universeLower !== "all" && !matchesUniverseFilter(universe, f.universeLower)) return false;
+    if (f.sector !== "all" && sector !== f.sector) return false;
+    if (f.anchorDate !== "all" && formatDate(p.anchor_date) !== f.anchorDate) return false;
+
+    if (f.sourceSignal !== "all") {
+      if (f.sourceSignal === "manual" && p.source !== "manual") return false;
+      if (f.sourceSignal === "screen" && p.source !== "screen") return false;
+      if (["bullish", "bearish", "volatility", "index"].includes(f.sourceSignal)) {
+        const cat = String(p.screen_category || "").toLowerCase();
+        if (p.source !== "screen" || !cat.includes(f.sourceSignal)) return false;
+      }
+    }
+
+    if (f.searchUpper) {
+      const match =
+        sym.includes(f.searchUpper) ||
+        name.toUpperCase().includes(f.searchUpper) ||
+        sector.toUpperCase().includes(f.searchUpper) ||
+        universe.toUpperCase().includes(f.searchUpper) ||
+        String(p.run_id || "").toUpperCase().includes(f.searchUpper) ||
+        String(p.screen_category || "").toUpperCase().includes(f.searchUpper);
+      if (!match) return false;
+    }
+
+    if (minBound !== null || maxBound !== null) {
+      const val = computeItemMetricVal({ latest_summary: p.summary || {} }, curHorizon, mode);
+      if (val === null) return false;
+      if (minBound !== null && val < minBound) return false;
+      if (maxBound !== null && val > maxBound) return false;
+    }
+
+    if (
+      !passesReliabilityFilter(rel, {
+        minIc: f.minIc,
+        minHitRatePct: f.minHitRatePct,
+        keepUnrated: f.keepUnrated,
+      })
+    ) {
+      return false;
+    }
+
     return true;
   });
 
+  if (f.metricSort === "desc" || f.metricSort === "asc") {
+    filtered.sort((a, b) => {
+      const vA = computeItemMetricVal({ latest_summary: a.summary || {} }, curHorizon, mode);
+      const vB = computeItemMetricVal({ latest_summary: b.summary || {} }, curHorizon, mode);
+      if (vA === null && vB === null) return 0;
+      if (vA === null) return 1;
+      if (vB === null) return -1;
+      return f.metricSort === "desc" ? vB - vA : vA - vB;
+    });
+  }
+
+  const countBadge = document.getElementById("predHistoryCountBadge");
+  if (countBadge) {
+    countBadge.textContent = filtered.length < preds.length ? `${filtered.length}/${preds.length}` : `${preds.length}`;
+    countBadge.classList.toggle("is-filtered", filtered.length < preds.length);
+  }
+
   if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:18px;" class="text-muted">No predictions match current filters.</td></tr>`;
+    const resetHtml = preds.length
+      ? `<button type="button" class="btn btn-xs btn-secondary" style="margin-left:8px;" data-action="reset-filters">Reset Filters</button>`
+      : "";
+    tbody.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:18px;" class="text-muted">No predictions match current filters.${resetHtml}</td></tr>`;
     return;
   }
 
@@ -988,9 +2034,12 @@ export function renderPredictionHistory() {
     .map((p) => {
       const sum = p.summary || {};
       const h = sum.horizons || {};
+      const sym = String(p?.ticker || "").trim().toUpperCase();
+      const rel = p.reliability ?? trackedMeta.get(sym)?.reliability ?? null;
       const safeTicker = escapeHtml(p.ticker);
       const predId = Number(p.id);
-      const r2d = sum.cum2d_ret_50 ?? h["2d"]?.ret_50;
+      const activeH = getHorizonMetrics({ latest_summary: sum }, curHorizon);
+      const rActive = activeH.ret_50;
       const r3d = sum.cum3d_ret_50 ?? h["3d"]?.ret_50;
       const r5d = sum.cum5d_ret_50 ?? h["5d"]?.ret_50;
       const r20d = sum.cum20d_ret_50 ?? h["20d"]?.ret_50;
@@ -1012,9 +2061,10 @@ export function renderPredictionHistory() {
           <td class="col-nowrap">${renderModelBadge(p.run_id)}</td>
           <td>${renderCategoryBadges(p.source, p.screen_category)}</td>
           <td class="col-nowrap">${formatDate(p.anchor_date)}</td>
-          <td class="col-nowrap">$${Number(p.anchor_close).toFixed(2)}</td>
-          <td class="col-nowrap">${fmtRetBadge(r2d)}</td>
+          <td class="col-nowrap">${fmtUsdPrice(p.anchor_close)}</td>
+          <td class="col-nowrap">${fmtRetBadge(rActive)}</td>
           <td class="col-nowrap">${longCellHtml}</td>
+          <td class="col-nowrap">${renderTickerReliabilityBadge(rel, { compact: true })}</td>
           <td class="col-nowrap">
             <div class="row-actions">
               <button class="btn btn-xs active" data-action="open-stock" data-ticker="${safeTicker}" data-pred-id="${predId}">Overlay</button>
@@ -1030,6 +2080,7 @@ export async function deleteScreeningRun(runId) {
   if (!runId) return;
   if (!confirm(`Delete screening run #${runId}?`)) return;
   try {
+    cancelPendingScreenInspection();
     await apiFetch(`/api/screen/${runId}`, { method: "DELETE" });
     showToast(`Deleted screening run #${runId}`);
     if (AppState.activeScreenRun && AppState.activeScreenRun.id === Number(runId)) {

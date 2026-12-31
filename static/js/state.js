@@ -18,6 +18,12 @@ export const AppState = {
   shortlistTickers: new Set(),
   shortlistFilterActive: false,
 
+  // Persistent dashboard filter settings & named presets
+  dashboardFiltersHydrated: false,
+  dashboardFilterPresets: [],
+  activeFilterPresetName: "",
+  pendingSavedFilters: null,
+
   // Background active jobs
   activeJobs: [],
 
@@ -28,7 +34,6 @@ export const AppState = {
   selectedLeaderboardRunIds: new Set(), // Set of run IDs selected for ensemble or re-test
   activeLeaderboardMetric: "rolling_3m", // 'rolling_3m' | 'checkpoint'
   selectedModelDetail: null,
-  activeModelSubTab: "subtabBenchmark",
 
   // Ensemble preview & builder state
   ensemblePreviewResult: null,
@@ -181,14 +186,19 @@ export function showToast(msg, isError = false) {
 }
 
 export async function apiFetch(url, options = {}) {
+  const customHeaders = options.headers || {};
+  const hasContentType = Object.keys(customHeaders).some((k) => k.toLowerCase() === "content-type");
   const headers = {
-    "Content-Type": "application/json",
-    ...(options.headers || {}),
+    ...(options.body !== undefined && !hasContentType ? { "Content-Type": "application/json" } : {}),
+    ...customHeaders,
   };
   const resp = await fetch(url, {
     ...options,
     headers,
   });
+  if (resp.status === 204) {
+    return { ok: true };
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     const err = new Error(data.error || `Request failed (${resp.status})`);

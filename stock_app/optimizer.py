@@ -767,8 +767,6 @@ def build_spy_forward_returns(
             target_idx = i + step
             if target_idx < n_bars and math.isfinite(closes[target_idx]) and closes[target_idx] > 0.0:
                 m_map[d_str] = float((closes[target_idx] / p0) - 1.0)
-            elif i + 1 < n_bars and math.isfinite(closes[-1]) and closes[-1] > 0.0:
-                m_map[d_str] = float((closes[-1] / p0) - 1.0)
         out[m_int] = m_map
     return out
 
@@ -1925,6 +1923,8 @@ def optimize_ensemble_weights(
     oof_row_weights = np.zeros((N, M), dtype=np.float64)
     oof_valid_mask = np.zeros(N, dtype=bool)
     fold_weights: List[List[float]] = []
+    n_fitted_folds = 0
+    n_fallback_folds = 0
 
     date_splits = [sp for sp in np.array_split(unique_dates, actual_folds) if len(sp) > 0]
 
@@ -1947,12 +1947,14 @@ def optimize_ensemble_weights(
         if np.sum(train_mask) < 20 or np.sum(val_mask) < 5:
             # Fallback if split has too few samples (leak-free equal weights)
             fold_w = np.ones(M, dtype=np.float64) / M
+            n_fallback_folds += 1
         else:
             fold_w = _fit_mode(
                 [p[train_mask] for p in member_preds],
                 targets[train_mask],
                 dates_str[train_mask],
             )
+            n_fitted_folds += 1
 
         fold_weights.append([round(float(x), 5) for x in fold_w])
 
@@ -1987,6 +1989,15 @@ def optimize_ensemble_weights(
     # Fit final production weights on full dates dataset
     final_weights = _fit_mode(member_preds, targets, dates_str)
 
+    if n_fitted_folds == 0:
+        logger.warning(
+            "optimize_ensemble_weights: all %d CV folds fell back to equal weights "
+            "(num_unique_dates=%d, embargo=%d); marking oof_is_strictly_oos=False.",
+            n_fallback_folds,
+            num_unique_dates,
+            embargo,
+        )
+
     return {
         "weights": [round(float(x), 5) for x in final_weights],
         "equal_weights": equal_weights,
@@ -1997,5 +2008,7 @@ def optimize_ensemble_weights(
         "oof_row_weights": oof_row_weights,
         "oof_valid_mask": oof_valid_mask,
         "weights_are_fitted": True,
-        "oof_is_strictly_oos": bool(oof_valid_mask.all()),
+        "oof_is_strictly_oos": bool(oof_valid_mask.all() and n_fitted_folds > 0),
+        "cv_fitted_folds": n_fitted_folds,
+        "cv_fallback_folds": n_fallback_folds,
     }

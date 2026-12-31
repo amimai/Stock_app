@@ -63,11 +63,13 @@ export async function openStockDetail(ticker, preferredPredId = null, interval =
   if (!ticker) return false;
   const sym = ticker.trim().toUpperCase();
   const seq = ++stockDetailRequestSeq;
+  AppState.navigationSeq += 1;
   const navSeq = AppState.navigationSeq;
   const targetInterval = interval || AppState.activeInterval || "1d";
+  const barsToFetch = targetInterval === "1h" ? 420 : 360;
 
   try {
-    const data = await apiFetch(`/api/stock/${encodeURIComponent(sym)}?bars=360&interval=${encodeURIComponent(targetInterval)}&auto_fetch=1`);
+    const data = await apiFetch(`/api/stock/${encodeURIComponent(sym)}?bars=${barsToFetch}&interval=${encodeURIComponent(targetInterval)}&auto_fetch=1`);
     if (seq !== stockDetailRequestSeq || navSeq !== AppState.navigationSeq) return false;
     const prevInterval = AppState.activeInterval;
     const committedInterval = data.stock?.interval || targetInterval;
@@ -638,7 +640,12 @@ export async function runDetailStockPrediction() {
     }
     asOfDate = rawDate;
   }
-  const numSamples = parseInt(document.getElementById("detailNumSamples")?.value || "1", 10);
+  const rawSamples = document.getElementById("detailNumSamples")?.value?.trim() || "1";
+  const numSamples = Number(rawSamples);
+  if (!Number.isInteger(numSamples) || numSamples < 1 || numSamples > 100) {
+    showToast("Num Samples must be a whole number between 1 and 100.", true);
+    return;
+  }
   const mcDropout = Boolean(document.getElementById("detailMcDropout")?.checked);
   const modelRun = document.getElementById("detailModelSelect")?.value || null;
 
@@ -718,7 +725,12 @@ export async function submitPredictModal() {
     }
     asOfDate = rawDate;
   }
-  const numSamples = parseInt(document.getElementById("modalPredictSamples").value || "1", 10);
+  const rawSamples = document.getElementById("modalPredictSamples")?.value?.trim() || "1";
+  const numSamples = Number(rawSamples);
+  if (!Number.isInteger(numSamples) || numSamples < 1 || numSamples > 100) {
+    showToast("Num Samples must be a whole number between 1 and 100.", true);
+    return;
+  }
   const mcDropout = Boolean(document.getElementById("modalPredictMcDropout").checked);
   const refreshData = Boolean(document.getElementById("modalPredictRefreshData").checked);
   const modelRun = document.getElementById("modalPredictModel")?.value || null;

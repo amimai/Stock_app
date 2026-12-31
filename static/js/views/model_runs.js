@@ -96,9 +96,13 @@ function formatTestModeBadge(evalObj) {
   return `<span class="badge-testmode-single" title="Single-Screen (1-Pass) Rolling Backtest">1-Pass</span>${bookHtml}`;
 }
 
+let loadModelsRequestSeq = 0;
+
 export async function loadModels() {
+  const seq = ++loadModelsRequestSeq;
   try {
     const res = await apiFetch("/api/models");
+    if (seq !== loadModelsRequestSeq) return;
     AppState.availableModels = res.models || [];
     AppState.activeModelRunId = res.active_run_id || "default";
 
@@ -239,8 +243,9 @@ function syncLeaderboardSelectionCheckboxes() {
   const selectAllCb = document.getElementById("chkSelectAllModels");
   if (selectAllCb) {
     const models = AppState.availableModels || [];
-    selectAllCb.checked =
-      models.length > 0 && models.every((m) => AppState.selectedLeaderboardRunIds.has(m.run_id));
+    const selectedCount = models.filter((m) => AppState.selectedLeaderboardRunIds.has(m.run_id)).length;
+    selectAllCb.checked = models.length > 0 && selectedCount === models.length;
+    selectAllCb.indeterminate = selectedCount > 0 && selectedCount < models.length;
   }
 }
 
@@ -428,13 +433,13 @@ export async function optimizeAndPreviewEnsemble() {
   }
 
   try {
-    const btCfg = getBacktestSettingsPayload(fullUniverse || null);
+    const btCfg = getBacktestSettingsPayload(fullUniverse);
     const payload = {
       member_run_ids: selectedIds,
       optimizer_mode: optMode,
       manual_weights: manualWeights,
       ...btCfg,
-      full_universe: fullUniverse || btCfg.full_universe,
+      full_universe: fullUniverse,
       async_job: true,
     };
 
@@ -618,7 +623,10 @@ export function renderEnsemblePreviewResults(res) {
   }
 }
 
+let isSavingEnsemble = false;
+
 export async function saveEnsembleToCatalog() {
+  if (isSavingEnsemble) return;
   if (!AppState.ensemblePreviewResult) {
     showToast("Please optimize and preview the ensemble blend first.", true);
     return;
@@ -627,11 +635,14 @@ export async function saveEnsembleToCatalog() {
   const nameInput = document.getElementById("ensembleNameInput");
   const notesInput = document.getElementById("ensembleNotesInput");
   const setActiveCheck = document.getElementById("ensembleSetActiveCheck");
+  const saveBtn = document.getElementById("btnSaveEnsemble");
 
   const name = nameInput?.value?.trim() || `Ensemble (${(res.member_run_ids || []).length} members)`;
   const notes = notesInput?.value?.trim() || "";
   const activate = Boolean(setActiveCheck?.checked);
 
+  isSavingEnsemble = true;
+  if (saveBtn) saveBtn.disabled = true;
   try {
     const payload = {
       name,
@@ -652,6 +663,9 @@ export async function saveEnsembleToCatalog() {
     closeEnsembleBuilder();
   } catch (err) {
     showToast(`Failed saving ensemble: ${err.message}`, true);
+  } finally {
+    isSavingEnsemble = false;
+    if (saveBtn) saveBtn.disabled = false;
   }
 }
 
@@ -677,7 +691,10 @@ export async function deleteEnsemble(configId) {
   }
 }
 
+let isRetestingModels = false;
+
 export async function retestModels(runIds = null) {
+  if (isRetestingModels) return;
   let validRunIds = null;
   if (Array.isArray(runIds)) {
     validRunIds = runIds
@@ -689,6 +706,14 @@ export async function retestModels(runIds = null) {
     }
   }
 
+  const retestBtns = [
+    document.getElementById("btnRetestAllModels"),
+    document.getElementById("btnRetestSelectedModels"),
+    document.getElementById("btnBacktestSelectedSingle"),
+  ].filter(Boolean);
+
+  isRetestingModels = true;
+  retestBtns.forEach((b) => { b.disabled = true; });
   try {
     const btCfg = getBacktestSettingsPayload();
     const modeDesc = btCfg.screen_mode === "multi_pass" ? `${btCfg.num_passes}x multi-pass` : "1-pass";
@@ -728,6 +753,9 @@ export async function retestModels(runIds = null) {
     if (err?.code !== "JOB_SUPERSEDED" && err?.code !== "JOB_CANCELLED") {
       showToast(`Backtest failed: ${err.message}`, true);
     }
+  } finally {
+    isRetestingModels = false;
+    retestBtns.forEach((b) => { b.disabled = false; });
   }
 }
 
@@ -780,7 +808,9 @@ export function renderModelRunsView() {
 
     const selectAllCb = document.getElementById("chkSelectAllModels");
     if (selectAllCb) {
-      selectAllCb.checked = models.length > 0 && AppState.selectedLeaderboardRunIds.size === models.length;
+      const selectedCount = models.filter((m) => AppState.selectedLeaderboardRunIds.has(m.run_id)).length;
+      selectAllCb.checked = models.length > 0 && selectedCount === models.length;
+      selectAllCb.indeterminate = selectedCount > 0 && selectedCount < models.length;
       selectAllCb.onclick = (e) => selectAllModels(e.target.checked);
     }
   }
@@ -1092,6 +1122,28 @@ export async function inspectModelRun(runId, reRenderTable = true, forceFetch = 
   } catch (err) {
     if (seq !== inspectModelRequestSeq) return;
     console.error("Failed fetching model detail for", runId, err);
+    showToast(`Failed loading model details for ${runId}: ${err.message}`, true);
+    const prevRunId = AppState.selectedModelDetail?.run_id || null;
+    AppState.selectedLeaderboardRunId = prevRunId;
+    if (prevRunId) {
+      const prevModelObj = (AppState.availableModels || []).find((x) => x.run_id === prevRunId) || null;
+      if (activeBarId) activeBarId.textContent = prevRunId;
+      if (activeBarBadge) {
+        const prevChampHtml = prevModelObj?.champion_role
+          ? ` <span class="badge badge-champion">${escapeHtml(prevModelObj.champion_role)}</span>`
+          : "";
+        activeBarBadge.innerHTML = renderModelBadge(prevRunId, prevModelObj) + prevChampHtml;
+      }
+      document.querySelectorAll(".runs-leaderboard-table tbody tr").forEach((r) => {
+        r.classList.toggle("selected-run-row", r.dataset.runId === prevRunId);
+      });
+    } else {
+      if (activeBarId) activeBarId.textContent = "--";
+      if (activeBarBadge) activeBarBadge.innerHTML = "";
+      document.querySelectorAll(".runs-leaderboard-table tbody tr").forEach((r) => {
+        r.classList.remove("selected-run-row");
+      });
+    }
   }
 }
 
@@ -1118,8 +1170,16 @@ export function findBestReturnHorizon(
 }
 
 function parseHorizonStep(hKey) {
-  const num = parseInt(hKey, 10);
-  return isNaN(num) ? 999 : num;
+  const m = String(hKey || "").trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*([hdw])?$/);
+  if (!m) {
+    const num = parseInt(hKey, 10);
+    return isNaN(num) ? 999999 : num * 24;
+  }
+  const val = parseFloat(m[1]);
+  const unit = m[2] || "d";
+  if (unit === "h") return val;
+  if (unit === "w") return val * 24 * 7;
+  return val * 24;
 }
 
 function getDetailEvaluationsList(data) {

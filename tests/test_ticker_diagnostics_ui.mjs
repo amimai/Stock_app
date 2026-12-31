@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 // Minimal DOM harness for testing ES module views cleanly in Node
@@ -446,7 +447,7 @@ test("H7: empty !res.available keeps eval-select toolbar, resetTickerDiagnostics
 });
 
 test("H8 & M7: StockAppCharts.renderTickerAccuracyScatterChart escapes XSS, uses true nearest-point hit-testing, and hides tooltip on empty state", () => {
-  const chartsSource = fs.readFileSync(path.resolve("static/charts.js"), "utf8");
+  const chartsSource = fs.readFileSync(fileURLToPath(new URL("../static/charts.js", import.meta.url)), "utf8");
   const listeners = new Map();
   let hoverTooltipEl = null;
 
@@ -699,22 +700,16 @@ test("passesReliabilityFilter, Tracked Stocks table filter, and Screening Call I
   assert.equal(trackedKeepUnr.checked, false);
   assert.match(trackedTbody.innerHTML, /BAD_IC/);
 
-  // 3. Screening Call Inspector UI filter
+  // 3. Screening Call Inspector UI filter via unified top dashboard reliability controls
   const scrPanel = makeEl("screenRunInspectorPanel");
   const theadRow = makeEl("screenInspectorTheadRow");
   const tbody = makeEl("screenInspectorTbody");
   const scrMeta = makeEl("screenInspectorMeta");
-  const scrMinIc = makeEl("filterScreenMinIc");
-  const scrMinHr = makeEl("filterScreenMinHitRate");
-  const scrKeepUnr = makeEl("filterScreenKeepUnrated");
   const scrCount = makeEl("screenFilterCountBadge");
   domRegistry.set("screenRunInspectorPanel", scrPanel);
   domRegistry.set("screenInspectorTheadRow", theadRow);
   domRegistry.set("screenInspectorTbody", tbody);
   domRegistry.set("screenInspectorMeta", scrMeta);
-  domRegistry.set("filterScreenMinIc", scrMinIc);
-  domRegistry.set("filterScreenMinHitRate", scrMinHr);
-  domRegistry.set("filterScreenKeepUnrated", scrKeepUnr);
   domRegistry.set("screenFilterCountBadge", scrCount);
 
   AppState.activeScreenTab = "bullish";
@@ -730,6 +725,9 @@ test("passesReliabilityFilter, Tracked Stocks table filter, and Screening Call I
         { ticker: "BAD_HR", name: "Bad HR Co", last_close: 80.0, day1_ret_50: 0.01, cum2d_ret_50: 0.03 },
         { ticker: "UNR", name: "Unrated Co", last_close: 60.0, day1_ret_50: 0.01, cum2d_ret_50: 0.02 },
       ],
+      indexes: [
+        { ticker: "^GSPC", name: "S&P 500", last_close: 5900.0, day1_ret_50: 0.005, cum2d_ret_50: 0.01 },
+      ],
     },
     ticker_reliability: {
       GOOD: { ...strongRel, accuracy_tier: "strong", horizon: "2d", n_obs: 60 },
@@ -737,9 +735,9 @@ test("passesReliabilityFilter, Tracked Stocks table filter, and Screening Call I
     },
   };
 
-  scrMinIc.value = "0.05";
-  scrMinHr.value = "55";
-  scrKeepUnr.checked = false;
+  trackedMinIc.value = "0.05";
+  trackedMinHr.value = "55";
+  trackedKeepUnr.checked = false;
   renderScreenRunInspector();
   assert.match(tbody.innerHTML, /GOOD/);
   assert.doesNotMatch(tbody.innerHTML, /BAD_HR/);
@@ -747,5 +745,91 @@ test("passesReliabilityFilter, Tracked Stocks table filter, and Screening Call I
   assert.deepEqual(AppState.activeNavigationList, ["GOOD"]);
   assert.match(scrCount.textContent, /Showing 1 \/ 3/);
   assert.match(scrMeta.textContent, /Pre-filter: IC≥0\.00, HR≥50% \(excluded 14\)/);
+
+  // Unified reliability filter preserves Global Indexes subtab even when Keep Unrated is off
+  AppState.activeScreenTab = "indexes";
+  renderScreenRunInspector();
+  assert.match(tbody.innerHTML, /\^GSPC/);
+
+  // Clear unified reliability controls cleanly
+  clearTrackedTableFilters();
+  assert.equal(trackedMinIc.value, "");
+  assert.equal(trackedMinHr.value, "");
+  assert.equal(trackedKeepUnr.checked, false);
+});
+
+test("Low #11 & Low #12: Screening Inspector reliability badge uses trim+trackedMeta fallback and empty-state colspan matches header count", () => {
+  const scrPanel = makeEl("screenRunInspectorPanel");
+  const theadRow = makeEl("screenInspectorTheadRow");
+  const tbody = makeEl("screenInspectorTbody");
+  domRegistry.set("screenRunInspectorPanel", scrPanel);
+  domRegistry.set("screenInspectorTheadRow", theadRow);
+  domRegistry.set("screenInspectorTbody", tbody);
+
+  AppState.overview = {
+    tracked_stocks: [
+      {
+        ticker: "META_FB",
+        name: "Tracked Fallback Co",
+        sector: "Technology",
+        universe: "sp500",
+        reliability: {
+          horizon: "2d",
+          n_obs: 60,
+          ts_ic_spearman: 0.25,
+          dir_hit_rate: 0.64,
+          accuracy_tier: "strong",
+        },
+      },
+    ],
+  };
+
+  // 1. Low #11: ticker with surrounding whitespace and reliability only in trackedMeta (not run.ticker_reliability)
+  AppState.activeScreenRun = {
+    id: 40,
+    universe: "sp500",
+    created_at: "2026-12-20T00:00:00Z",
+    results: {
+      milestones: [1, 2],
+      top_bullish: [
+        { ticker: " META_FB ", name: "Tracked Fallback Co", last_close: 100, day1_ret_50: 0.01, cum2d_ret_50: 0.03 },
+      ],
+      top_volatility: [
+        { ticker: " META_FB ", name: "Tracked Fallback Co", last_close: 100, volatility_spread: 0.08, price_10: 95, price_50: 101, price_90: 108 },
+      ],
+    },
+    ticker_reliability: {},
+  };
+
+  AppState.activeScreenTab = "bullish";
+  renderScreenRunInspector();
+  assert.match(tbody.innerHTML, /IC \+0\.25/);
+  assert.match(tbody.innerHTML, /tier-strong/);
+
+  AppState.activeScreenTab = "volatility";
+  renderScreenRunInspector();
+  assert.match(tbody.innerHTML, /IC \+0\.25/);
+  assert.match(tbody.innerHTML, /tier-strong/);
+
+  // 2. Low #12: empty-state colspan matches exact <th> count for both single-pass and multi-pass runs
+  AppState.activeScreenTab = "bullish";
+  AppState.activeScreenRun = {
+    id: 41,
+    universe: "sp500",
+    num_passes: 1,
+    created_at: "2026-12-20T00:00:00Z",
+    results: { milestones: [1, 2, 5], top_bullish: [] },
+    ticker_reliability: {},
+  };
+  renderScreenRunInspector();
+  const singlePassThCount = (theadRow.innerHTML.match(/<th\b/g) || []).length;
+  assert.equal(singlePassThCount, 12 + 3);
+  assert.match(tbody.innerHTML, new RegExp(`colspan="${singlePassThCount}"`));
+
+  AppState.activeScreenRun.num_passes = 6;
+  renderScreenRunInspector();
+  const multiPassThCount = (theadRow.innerHTML.match(/<th\b/g) || []).length;
+  assert.equal(multiPassThCount, 12 + 3 + 1);
+  assert.match(tbody.innerHTML, new RegExp(`colspan="${multiPassThCount}"`));
 });
 

@@ -623,12 +623,18 @@ export function passesReliabilityFilter(rel, { minIc = null, minHitRatePct = nul
   if (!rec) return Boolean(keepUnrated);
 
   if (hasIc) {
-    if (!isFiniteNumeric(rec.ts_ic_spearman)) return Boolean(keepUnrated);
-    if (Number(rec.ts_ic_spearman) < Number(minIc)) return false;
+    if (!isFiniteNumeric(rec.ts_ic_spearman)) {
+      if (!keepUnrated) return false;
+    } else if (Number(rec.ts_ic_spearman) + 1e-12 < Number(minIc)) {
+      return false;
+    }
   }
   if (hasHr) {
-    if (!isFiniteNumeric(rec.dir_hit_rate)) return Boolean(keepUnrated);
-    if (Number(rec.dir_hit_rate) * 100 < Number(minHitRatePct)) return false;
+    if (!isFiniteNumeric(rec.dir_hit_rate)) {
+      if (!keepUnrated) return false;
+    } else if (Number(rec.dir_hit_rate) + 1e-9 < Number(minHitRatePct) / 100) {
+      return false;
+    }
   }
   return true;
 }

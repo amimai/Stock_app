@@ -337,6 +337,7 @@ class MarketDataService:
         self._raw_pool_dfs_cache: Dict[
             Tuple[str, int], Dict[str, pd.DataFrame]
         ] = {}
+        self._raw_pool_pool_size_cache: Dict[Tuple[str, int], int] = {}
         self._legacy_pool_slot: Optional[List[Tuple[str, np.ndarray]]] = None
 
     @property
@@ -416,6 +417,7 @@ class MarketDataService:
             self._market_pool_cache.clear()
             self._featurized_pool_cache.clear()
             self._raw_pool_dfs_cache.clear()
+            self._raw_pool_pool_size_cache.clear()
             self._legacy_pool_slot = None
         invalidate_fx_cache(self.data_dir)
 
@@ -661,8 +663,10 @@ class MarketDataService:
         universe: str = "all",
         limit: int = 100,
         interval: str = "1d",
+        sector: str = "all",
+        tickers: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Searches tickers stored in Parquet cache matching query and universe filters."""
+        """Searches tickers stored in Parquet cache matching query, universe, sector, and ticker filters."""
         interval = validate_interval(interval)
         if limit <= 0:
             return []
@@ -670,6 +674,16 @@ class MarketDataService:
         list_fn = getattr(self.loader, "list_stored_tickers", None)
         stored = list_fn(interval=interval) if callable(list_fn) else []
         stored_set = set(stored)
+
+        if tickers is not None:
+            allowed_tickers = {
+                str(t or "").strip().upper()
+                for t in tickers
+                if str(t or "").strip()
+            }
+            stored_set = {s for s in stored_set if s.upper() in allowed_tickers}
+            if not stored_set:
+                return []
 
         tracked_map: Dict[str, Dict[str, Any]] = {}
         if db is not None and hasattr(db, "get_tracked_stocks"):
@@ -682,11 +696,14 @@ class MarketDataService:
 
         q = query.strip().upper()
         u_filter = universe.strip().lower()
+        s_filter = (sector or "all").strip().lower()
 
         matches: List[Tuple[int, str, Dict[str, Any]]] = []
         for sym in sorted(stored_set):
             info = self.get_ticker_info(sym)
             if u_filter and u_filter != "all" and info["universe"].lower() != u_filter:
+                continue
+            if s_filter and s_filter != "all" and info["sector"].lower() != s_filter:
                 continue
             if q:
                 name_upper = info["name"].upper()
@@ -885,7 +902,8 @@ class MarketDataService:
         interval = validate_interval(interval)
         req_min_bars = max(1, int(min_bars))
         req_tail_bars = max(req_min_bars, int(tail_bars))
-        min_required_pool = min(32, len(candidates))
+        req_pool_size = len(candidates)
+        min_required_pool = min(32, req_pool_size)
 
         with self._lock:
             matching_entries = sorted(
@@ -897,6 +915,11 @@ class MarketDataService:
                 key=lambda item: item[0],
             )
             for cached_tail, cached_dfs in matching_entries:
+                cached_pool_size = self._raw_pool_pool_size_cache.get(
+                    (interval, cached_tail), len(cached_dfs)
+                )
+                if cached_pool_size < req_pool_size:
+                    continue
                 if cached_tail == req_tail_bars:
                     eligible = {
                         sym: df
@@ -921,6 +944,10 @@ class MarketDataService:
         def _load_one(sym: str) -> Tuple[str, Optional[pd.DataFrame]]:
             try:
                 df_c = self.loader.load(ticker=sym, interval=interval, auto_fetch=False)
+                if interval == "1d" and df_c is not None and not df_c.empty:
+                    df_c, _ = filter_completed_daily_bars(
+                        sym, df_c, allow_partial_daily=False
+                    )
                 if df_c is not None and not df_c.empty and len(df_c) >= req_min_bars:
                     return sym, (
                         df_c.iloc[-req_tail_bars:]
@@ -942,17 +969,25 @@ class MarketDataService:
                     iv == interval
                     and cached_tail > req_tail_bars
                     and len(dfs) >= min_required_pool
+                    and self._raw_pool_pool_size_cache.get((iv, cached_tail), len(dfs)) >= req_pool_size
                     for (iv, cached_tail), dfs in self._raw_pool_dfs_cache.items()
                 )
-                if not has_larger_superset:
+                existing_same_size = self._raw_pool_pool_size_cache.get(
+                    (interval, req_tail_bars), 0
+                )
+                if not has_larger_superset and req_pool_size >= existing_same_size:
                     smaller_keys = [
                         k
                         for k in self._raw_pool_dfs_cache
-                        if k[0] == interval and k[1] < req_tail_bars
+                        if k[0] == interval
+                        and k[1] < req_tail_bars
+                        and self._raw_pool_pool_size_cache.get(k, len(self._raw_pool_dfs_cache[k])) <= req_pool_size
                     ]
                     for k in smaller_keys:
                         self._raw_pool_dfs_cache.pop(k, None)
+                        self._raw_pool_pool_size_cache.pop(k, None)
                     self._raw_pool_dfs_cache[(interval, req_tail_bars)] = raw_dfs
+                    self._raw_pool_pool_size_cache[(interval, req_tail_bars)] = req_pool_size
         return raw_dfs
 
     def load_market_pool_as_of(
@@ -1123,8 +1158,20 @@ class MarketDataService:
                 and cached_feat is not None
                 and sym in cached_feat
             ):
-                feat_df = cached_feat[sym]
-            elif has_cs:
+                cand_feat = cached_feat[sym]
+                if (
+                    cand_feat is not None
+                    and not cand_feat.empty
+                    and not eval_df.empty
+                    and cand_feat.index[-1] == eval_df.index[-1]
+                    and (
+                        "Close" not in cand_feat.columns
+                        or "Close" not in eval_df.columns
+                        or abs(float(cand_feat["Close"].iloc[-1]) - float(eval_df["Close"].iloc[-1])) <= 1e-6
+                    )
+                ):
+                    feat_df = cand_feat
+            if (feat_df is None or feat_df.empty) and has_cs:
                 tail_bars = max(220, lookback + 60)
                 candidates = self.get_candidate_pool_tickers(
                     "", max_pool_size=min(80, pool_target_size), interval=interval

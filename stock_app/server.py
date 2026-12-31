@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import inspect
 import json
 import logging
 import math
@@ -20,9 +19,16 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+import uuid
 
 from stock_app.cones import parse_target_horizon
-from stock_app.config import DB_PATH, HOST, PORT, STATIC_DIR
+from stock_app.config import (
+    DB_PATH,
+    HOST,
+    PORT,
+    STATIC_DIR,
+    filter_supported_kwargs as _filter_supported_kwargs,
+)
 from stock_app.market_data import (
     validate_interval,
     validate_ticker,
@@ -88,10 +94,44 @@ def _attach_screening_reliability(bridge: Any, run_data: Any) -> Any:
             run_data["ticker_reliability"] = {}
             return run_data
         if all_syms and hasattr(bridge, "get_tickers_reliability_batch"):
-            run_data["ticker_reliability"] = bridge.get_tickers_reliability_batch(
-                list(all_syms),
-                config_id=run_data.get("run_id") or getattr(bridge, "active_run_id", None),
+            rel_filter = res_obj.get("reliability_filter")
+            rel_filter_active = isinstance(rel_filter, dict) and bool(rel_filter.get("active"))
+
+            rel_horizon: Optional[str] = None
+            if rel_filter_active and rel_filter.get("horizon"):
+                rel_horizon = str(rel_filter["horizon"]).strip() or None
+            elif res_obj.get("target_horizon") is not None:
+                raw_th = str(res_obj.get("target_horizon")).strip()
+                if raw_th:
+                    rel_horizon = f"{raw_th}{screen_hunit}" if raw_th.isdigit() else raw_th
+
+            rel_config_id = (
+                (str(rel_filter.get("matched_config_id") or "").strip() if rel_filter_active else "")
+                or run_data.get("run_id")
+                or getattr(bridge, "active_run_id", None)
             )
+            batch_fn = bridge.get_tickers_reliability_batch
+            batch_kwargs = _filter_supported_kwargs(
+                batch_fn,
+                {
+                    "config_id": rel_config_id,
+                    "horizon": rel_horizon,
+                    "allow_model_fallback": not rel_filter_active,
+                },
+            )
+            rel_map = batch_fn(list(all_syms), **batch_kwargs) or {}
+            if (
+                rel_filter_active
+                and rel_config_id
+                and str(rel_config_id).strip().lower() != "all"
+                and isinstance(rel_map, dict)
+            ):
+                rel_map = {
+                    k: v
+                    for k, v in rel_map.items()
+                    if not (isinstance(v, dict) and v.get("is_active_model_match") is False)
+                }
+            run_data["ticker_reliability"] = rel_map
         else:
             run_data["ticker_reliability"] = {}
     except Exception as rel_exc:
@@ -127,41 +167,126 @@ def get_default_context() -> Tuple[Any, Any]:
         return db, bridge
 
 
-def _filter_supported_kwargs(
-    fn: Callable[..., Any],
-    kwargs: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Filters kwargs to those accepted by `fn` using inspect.signature.
+def _parse_int(
+    val: Any,
+    name: str,
+    *,
+    default: Optional[int] = None,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+    allow_none: bool = False,
+) -> Optional[int]:
+    """Strictly parses an integer parameter, rejecting bool/None/non-finite/out-of-range."""
+    if val is None:
+        if allow_none:
+            return default
+        raise ValueError(f"Field '{name}' must be an integer, not null.")
+    if isinstance(val, bool):
+        raise ValueError(f"Field '{name}' must be an integer, not a boolean.")
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            if allow_none:
+                return default
+            raise ValueError(f"Field '{name}' must be a valid integer.")
+        try:
+            parsed = int(s)
+        except ValueError as exc:
+            raise ValueError(f"Field '{name}' must be a valid integer.") from exc
+    elif isinstance(val, int):
+        parsed = val
+    elif isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"Field '{name}' must be an integer.")
+        parsed = int(val)
+    else:
+        raise ValueError(f"Field '{name}' must be a valid integer.")
+    if min_val is not None and parsed < min_val:
+        raise ValueError(f"Field '{name}' must be >= {min_val}.")
+    if max_val is not None and parsed > max_val:
+        raise ValueError(f"Field '{name}' must be <= {max_val}.")
+    return parsed
 
-    Preserves compatibility with legacy/stub bridge callables that omit newer
-    optional parameters, without wrapping the invocation in `except TypeError`
-    (which would swallow real internal bugs and re-run expensive backtests).
-    """
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return kwargs
 
-    params = sig.parameters.values()
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return kwargs
+def _parse_float(
+    val: Any,
+    name: str,
+    *,
+    default: Optional[float] = None,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    exclusive_min: bool = False,
+    allow_none: bool = False,
+) -> Optional[float]:
+    """Strictly parses a finite float parameter, rejecting bool/None/NaN/Inf/out-of-range."""
+    if val is None:
+        if allow_none:
+            return default
+        raise ValueError(f"Field '{name}' must be a finite number, not null.")
+    if isinstance(val, bool):
+        raise ValueError(f"Field '{name}' must be a finite number, not a boolean.")
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            if allow_none:
+                return default
+            raise ValueError(f"Field '{name}' must be a finite number.")
+        try:
+            parsed = float(s)
+        except ValueError as exc:
+            raise ValueError(f"Field '{name}' must be a finite number.") from exc
+    elif isinstance(val, (int, float)):
+        parsed = float(val)
+    else:
+        raise ValueError(f"Field '{name}' must be a finite number.")
+    if not math.isfinite(parsed):
+        raise ValueError(f"Field '{name}' must be a finite number.")
+    if min_val is not None:
+        if exclusive_min and parsed <= min_val:
+            raise ValueError(f"Field '{name}' must be > {min_val}.")
+        if not exclusive_min and parsed < min_val:
+            raise ValueError(f"Field '{name}' must be >= {min_val}.")
+    if max_val is not None and parsed > max_val:
+        raise ValueError(f"Field '{name}' must be <= {max_val}.")
+    return parsed
 
-    accepted = {
-        name
-        for name, p in sig.parameters.items()
-        if p.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    }
-    dropped = [k for k in kwargs if k not in accepted]
-    if dropped:
-        logger.debug(
-            "Filtering unsupported kwargs %s for %r",
-            dropped,
-            getattr(fn, "__qualname__", repr(fn)),
-        )
-    return {k: v for k, v in kwargs.items() if k in accepted}
+
+def _parse_body_int(
+    body: Dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> int:
+    if key not in body:
+        return default
+    res = _parse_int(body[key], key, min_val=min_val, max_val=max_val, allow_none=False)
+    assert res is not None
+    return res
+
+
+def _parse_body_float(
+    body: Dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    exclusive_min: bool = False,
+) -> float:
+    if key not in body:
+        return default
+    res = _parse_float(
+        body[key],
+        key,
+        min_val=min_val,
+        max_val=max_val,
+        exclusive_min=exclusive_min,
+        allow_none=False,
+    )
+    assert res is not None
+    return res
 
 
 def _parse_host_header(host_hdr: str) -> Optional[Tuple[str, Optional[int]]]:
@@ -194,6 +319,9 @@ _sanitize_json_value = sanitize_for_json
 class StockAppHTTPServer(ThreadingHTTPServer):
     """Threading HTTP server with dependency-injected database, bridge, and static directory."""
 
+    daemon_threads = True
+    block_on_close = False
+
     def __init__(
         self,
         server_address: Tuple[str, int],
@@ -202,8 +330,11 @@ class StockAppHTTPServer(ThreadingHTTPServer):
         bridge: Optional[Any] = None,
         static_dir: Optional[Path] = None,
         bind_and_activate: bool = True,
+        max_concurrent_requests: int = 64,
     ) -> None:
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+        self.max_concurrent_requests = max(1, int(max_concurrent_requests))
+        self._req_semaphore = threading.BoundedSemaphore(self.max_concurrent_requests)
         if db is None or bridge is None:
             def_db, def_bridge = get_default_context()
             if db is None:
@@ -218,6 +349,36 @@ class StockAppHTTPServer(ThreadingHTTPServer):
         self.db = db
         self.bridge = bridge
         self.static_dir = Path(static_dir) if static_dir is not None else STATIC_DIR
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._req_semaphore.acquire(blocking=False):
+            try:
+                body = b'{"ok": false, "error": "Server busy: too many concurrent requests"}'
+                header = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                )
+                request.settimeout(2.0)
+                request.sendall(header + body)
+            except Exception as exc:
+                logger.debug("Failed writing 503 busy response: %s", exc)
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._req_semaphore.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_semaphore.release()
 
     def server_close(self) -> None:
         try:
@@ -262,6 +423,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
     """Handles REST API requests and serves static frontend files."""
 
     server_version = "StockAppHTTP/1.0"
+    timeout = 30.0
 
     @property
     def db(self) -> Any:
@@ -349,16 +511,13 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def _validate_csrf(self) -> bool:
-        """Validates Origin or Host header on state-changing requests to mitigate CSRF."""
-        origin = (self.headers.get("Origin") or "").strip()
-        if not origin:
-            return True
-        if origin.lower() == "null":
+    def _match_origin_to_host(self, raw_url: str, *, allow_path: bool = False) -> bool:
+        """Checks whether an Origin or Referer URL matches the request Host header."""
+        if raw_url.lower() == "null":
             return False
 
         try:
-            parsed_origin = urlsplit(origin)
+            parsed_origin = urlsplit(raw_url)
             origin_scheme = parsed_origin.scheme.lower()
             origin_hostname = parsed_origin.hostname.lower() if parsed_origin.hostname else ""
             origin_port = parsed_origin.port
@@ -371,7 +530,11 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
             or parsed_origin.netloc.endswith(":")
             or parsed_origin.username is not None
             or parsed_origin.password is not None
-            or parsed_origin.path not in ("", "/")
+        ):
+            return False
+
+        if not allow_path and (
+            parsed_origin.path not in ("", "/")
             or parsed_origin.query
             or parsed_origin.fragment
         ):
@@ -379,7 +542,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
 
         host_hdr = (self.headers.get("Host") or "").strip()
         if not host_hdr:
-            return True
+            return False
 
         parsed_host = _parse_host_header(host_hdr)
         if parsed_host is None:
@@ -399,6 +562,18 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 return True
 
         return False
+
+    def _validate_csrf(self) -> bool:
+        """Validates Origin (or Referer fallback) against Host header on state-changing requests."""
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            return self._match_origin_to_host(origin, allow_path=False)
+
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            return self._match_origin_to_host(referer, allow_path=True)
+
+        return True
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -434,37 +609,97 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 tracked_stocks = self.db.get_tracked_stocks(
                     model_run=model_run, resolution=resolution
                 )
+                pred_limit = _parse_int(
+                    qs.get("pred_limit", ["150"])[0], "pred_limit", min_val=1, max_val=5000
+                )
+                assert pred_limit is not None
+                prediction_history = self.db.get_prediction_history(
+                    limit=pred_limit,
+                    source=source_filter,
+                    model_run=model_run,
+                    resolution=resolution,
+                )
+                tracked_meta = {
+                    str(s.get("ticker") or "").strip().upper(): s
+                    for s in tracked_stocks
+                    if s.get("ticker")
+                }
+                for p in prediction_history:
+                    sym = str(p.get("ticker") or "").strip().upper()
+                    meta = tracked_meta.get(sym)
+                    if meta:
+                        if not p.get("name") and meta.get("name"):
+                            p["name"] = meta["name"]
+                        if not p.get("sector") and meta.get("sector"):
+                            p["sector"] = meta["sector"]
+                        if not p.get("universe") and meta.get("universe"):
+                            p["universe"] = meta["universe"]
+
                 try:
-                    if tracked_stocks and hasattr(self.bridge, "get_tickers_reliability_batch"):
-                        rel_cfg = (
-                            model_run
-                            if (model_run and model_run != "all")
-                            else status.get("active_run_id", self.bridge.active_run_id)
+                    req_res_norm = str(resolution or "").strip().lower()
+                    if (
+                        req_res_norm != "1h"
+                        and (tracked_stocks or prediction_history)
+                        and hasattr(self.bridge, "get_tickers_reliability_batch")
+                    ):
+                        def _is_hourly_row(item: Dict[str, Any]) -> bool:
+                            r_val = str(
+                                item.get("latest_resolution")
+                                or item.get("resolution")
+                                or ""
+                            ).strip().lower()
+                            hu_val = str(
+                                item.get("latest_horizon_unit")
+                                or item.get("horizon_unit")
+                                or ""
+                            ).strip().lower()
+                            return r_val == "1h" or hu_val == "h"
+
+                        all_rel_tickers = list(
+                            {
+                                str(item.get("ticker") or "").strip().upper()
+                                for item in (*tracked_stocks, *prediction_history)
+                                if item.get("ticker") and not _is_hourly_row(item)
+                            }
                         )
-                        rel_map = self.bridge.get_tickers_reliability_batch(
-                            [str(s.get("ticker") or "") for s in tracked_stocks if s.get("ticker")],
-                            config_id=rel_cfg,
-                        )
+                        rel_map: Dict[str, Any] = {}
+                        if all_rel_tickers:
+                            rel_cfg = (
+                                model_run
+                                if (model_run and model_run != "all")
+                                else status.get("active_run_id", self.bridge.active_run_id)
+                            )
+                            rel_map = self.bridge.get_tickers_reliability_batch(
+                                all_rel_tickers,
+                                config_id=rel_cfg,
+                            )
                         for s in tracked_stocks:
                             sym = str(s.get("ticker") or "").strip().upper()
-                            s["reliability"] = rel_map.get(sym)
+                            s["reliability"] = None if _is_hourly_row(s) else rel_map.get(sym)
+                        for p in prediction_history:
+                            sym = str(p.get("ticker") or "").strip().upper()
+                            p["reliability"] = None if _is_hourly_row(p) else rel_map.get(sym)
+                    elif req_res_norm == "1h":
+                        for s in tracked_stocks:
+                            s["reliability"] = None
+                        for p in prediction_history:
+                            p["reliability"] = None
                 except Exception as rel_exc:
-                    logger.debug("Could not attach tracked stocks reliability: %s", rel_exc)
+                    logger.debug("Could not attach overview reliability: %s", rel_exc)
 
+                screen_limit = _parse_int(
+                    qs.get("screen_limit", ["50"])[0], "screen_limit", min_val=1, max_val=5000
+                )
+                assert screen_limit is not None
                 return self._send_json(
                     {
                         "ok": True,
                         "status": status,
                         "active_run_id": status.get("active_run_id", self.bridge.active_run_id),
                         "tracked_stocks": tracked_stocks,
-                        "prediction_history": self.db.get_prediction_history(
-                            limit=int(qs.get("pred_limit", ["150"])[0]),
-                            source=source_filter,
-                            model_run=model_run,
-                            resolution=resolution,
-                        ),
+                        "prediction_history": prediction_history,
                         "screening_history": self.db.get_screening_history(
-                            limit=int(qs.get("screen_limit", ["50"])[0]),
+                            limit=screen_limit,
                             model_run=model_run,
                             resolution=resolution,
                         ),
@@ -498,8 +733,17 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json({"ok": True, "items": items, "count": len(items)})
 
+            if path == "/api/preferences/dashboard-filters":
+                settings = (
+                    self.db.get_dashboard_filter_settings()
+                    if hasattr(self.db, "get_dashboard_filter_settings")
+                    else {"active": {}, "activePresetName": "", "presets": [], "updated_at": ""}
+                )
+                return self._send_json({"ok": True, "settings": settings})
+
             if path == "/api/jobs":
-                limit = int(qs.get("limit", ["20"])[0])
+                limit = _parse_int(qs.get("limit", ["20"])[0], "limit", min_val=1, max_val=500)
+                assert limit is not None
                 jobs = (
                     self.bridge.jobs.list_jobs(limit=limit)
                     if hasattr(self.bridge, "jobs") and hasattr(self.bridge.jobs, "list_jobs")
@@ -539,11 +783,20 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 run_a = qs.get("run_a", [""])[0].strip()
                 run_b = qs.get("run_b", [""])[0].strip()
                 horizon = qs.get("horizon", [""])[0].strip() or None
-                min_obs = int(qs.get("min_obs", ["15"])[0])
+                min_obs = _parse_int(qs.get("min_obs", ["15"])[0], "min_obs", min_val=1, max_val=10000)
+                assert min_obs is not None
                 eval_id_a_raw = qs.get("eval_id_a", [""])[0].strip()
                 eval_id_b_raw = qs.get("eval_id_b", [""])[0].strip()
-                eval_id_a = int(eval_id_a_raw) if eval_id_a_raw else None
-                eval_id_b = int(eval_id_b_raw) if eval_id_b_raw else None
+                eval_id_a = (
+                    _parse_int(eval_id_a_raw, "eval_id_a", min_val=1, max_val=2147483647)
+                    if eval_id_a_raw
+                    else None
+                )
+                eval_id_b = (
+                    _parse_int(eval_id_b_raw, "eval_id_b", min_val=1, max_val=2147483647)
+                    if eval_id_b_raw
+                    else None
+                )
                 comp_res = self.bridge.compare_models_ticker_diagnostics(
                     run_a=run_a,
                     run_b=run_b,
@@ -585,10 +838,18 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 if sub_path.endswith("/ticker-diagnostics"):
                     diag_run_id = sub_path[: -len("/ticker-diagnostics")].strip("/")
                     eval_id_raw = qs.get("evaluation_id", [""])[0].strip()
-                    eval_id = int(eval_id_raw) if eval_id_raw else None
+                    eval_id = (
+                        _parse_int(eval_id_raw, "evaluation_id", min_val=1, max_val=2147483647)
+                        if eval_id_raw
+                        else None
+                    )
                     horizon = qs.get("horizon", [""])[0].strip() or None
                     min_obs_raw = qs.get("min_obs", [""])[0].strip()
-                    min_obs = int(min_obs_raw) if min_obs_raw else None
+                    min_obs = (
+                        _parse_int(min_obs_raw, "min_obs", min_val=1, max_val=10000)
+                        if min_obs_raw
+                        else None
+                    )
                     sector = qs.get("sector", [""])[0].strip() or None
                     region = qs.get("region", [""])[0].strip() or None
                     tier = qs.get("tier", [""])[0].strip() or None
@@ -634,7 +895,8 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
 
                 if sub_path.endswith("/evaluations"):
                     eval_run_id = sub_path[: -len("/evaluations")].strip("/")
-                    limit = int(qs.get("limit", ["25"])[0])
+                    limit = _parse_int(qs.get("limit", ["25"])[0], "limit", min_val=1, max_val=500)
+                    assert limit is not None
                     if hasattr(self.bridge, "get_model_evaluations"):
                         eval_res = self.bridge.get_model_evaluations(eval_run_id, limit=limit)
                     else:
@@ -662,16 +924,68 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/parquet/search":
                 q = qs.get("q", [""])[0]
                 universe = qs.get("universe", ["all"])[0]
-                limit = int(qs.get("limit", ["150"])[0])
+                limit = max(1, min(2500, int(qs.get("limit", ["150"])[0])))
                 interval = validate_interval(qs.get("interval", ["1d"])[0])
-                items = self.bridge.search_parquet_tickers(
-                    query=q, universe=universe, limit=limit, interval=interval
+                model_run = qs.get("model_run", ["all"])[0]
+                sector = qs.get("sector", ["all"])[0].strip() or "all"
+                shortlist_flag = qs.get("shortlist", ["0"])[0].strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
                 )
+                tickers_filter: Optional[List[str]] = None
+                if shortlist_flag:
+                    sl_items = (
+                        self.db.list_shortlist()
+                        if hasattr(self.db, "list_shortlist")
+                        else []
+                    )
+                    tickers_filter = [
+                        str(it.get("ticker") or "").strip().upper()
+                        for it in sl_items
+                        if it.get("ticker")
+                    ]
+                search_fn = self.bridge.search_parquet_tickers
+                search_kwargs = _filter_supported_kwargs(
+                    search_fn,
+                    {
+                        "query": q,
+                        "universe": universe,
+                        "limit": limit,
+                        "interval": interval,
+                        "sector": sector,
+                        "tickers": tickers_filter,
+                    },
+                )
+                items = search_fn(**search_kwargs)
+                try:
+                    if (
+                        items
+                        and interval != "1h"
+                        and hasattr(self.bridge, "get_tickers_reliability_batch")
+                    ):
+                        rel_cfg = (
+                            model_run
+                            if (model_run and model_run != "all")
+                            else getattr(self.bridge, "active_run_id", "default")
+                        )
+                        rel_map = self.bridge.get_tickers_reliability_batch(
+                            [str(it.get("ticker") or "") for it in items if it.get("ticker")],
+                            config_id=rel_cfg,
+                        )
+                        for it in items:
+                            sym = str(it.get("ticker") or "").strip().upper()
+                            it["reliability"] = rel_map.get(sym)
+                except Exception as rel_exc:
+                    logger.debug("Could not attach parquet search reliability: %s", rel_exc)
                 return self._send_json({"ok": True, "tickers": items, "count": len(items)})
 
             if path.startswith("/api/stock/"):
                 ticker = validate_ticker(unquote(path[len("/api/stock/") :]))
-                bars_limit = int(qs.get("bars", ["360"])[0])
+                bars_limit = _parse_int(
+                    qs.get("bars", ["360"])[0], "bars", min_val=1, max_val=10000
+                )
+                assert bars_limit is not None
                 auto_fetch = qs.get("auto_fetch", ["0"])[0] in ("1", "true", "yes")
                 model_run = qs.get("model_run", ["all"])[0]
                 interval = validate_interval(qs.get("interval", ["1d"])[0])
@@ -734,6 +1048,44 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
 
+            if path == "/api/preferences/dashboard-filters":
+                active_payload = body.get("active", body.get("filters"))
+                if not isinstance(active_payload, dict):
+                    return self._send_error_json(
+                        "Field 'active' must be a JSON object.",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                active_preset_name = body.get("activePresetName")
+                if active_preset_name is not None and not isinstance(active_preset_name, str):
+                    return self._send_error_json(
+                        "Field 'activePresetName' must be a string.",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                settings = self.db.save_dashboard_filter_settings(
+                    active=active_payload,
+                    active_preset_name=active_preset_name,
+                )
+                return self._send_json({"ok": True, "settings": settings})
+
+            if path == "/api/preferences/dashboard-filters/presets":
+                preset_name = body.get("name")
+                if not isinstance(preset_name, str):
+                    return self._send_error_json(
+                        "Field 'name' must be a string.",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                filters_payload = body.get("filters", body.get("active"))
+                if not isinstance(filters_payload, dict):
+                    return self._send_error_json(
+                        "Field 'filters' must be a JSON object.",
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                settings = self.db.save_dashboard_filter_preset(
+                    name=preset_name,
+                    filters=filters_payload,
+                )
+                return self._send_json({"ok": True, "settings": settings})
+
             if path == "/api/models/select":
                 run_id = str(body.get("run_id", "")).strip()
                 if not run_id:
@@ -762,21 +1114,34 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
 
                 optimizer_mode = str(body.get("optimizer_mode", "composite_ic_calib")).strip()
                 manual_weights = body.get("manual_weights")
-                trading_days = int(body.get("trading_days", 63))
-                queries_per_date = int(body.get("queries_per_date", 256))
+                trading_days = _parse_body_int(body, "trading_days", 63, min_val=1, max_val=2520)
+                queries_per_date = _parse_body_int(body, "queries_per_date", 256, min_val=1, max_val=10000)
                 full_universe = bool(body.get("full_universe", False))
-                top_k = int(body.get("top_k", 5))
+                top_k = _parse_body_int(body, "top_k", 5, min_val=1, max_val=500)
                 save_config = body.get("save_config")
                 force_recompute = bool(body.get("force_recompute", False))
                 screen_mode = str(body.get("screen_mode", "single")).strip()
-                num_passes = int(body.get("num_passes", 1))
-                cohort_fraction = float(body.get("cohort_fraction", 1.0))
+                num_passes = _parse_body_int(body, "num_passes", 1, min_val=1, max_val=50)
+                cohort_fraction = _parse_body_float(
+                    body, "cohort_fraction", 1.0, min_val=0.0, max_val=1.0, exclusive_min=True
+                )
                 ranking_mode = str(body.get("ranking_mode", "q50")).strip()
-                risk_free_rate = float(body.get("risk_free_rate", 0.04))
+                risk_free_rate = _parse_body_float(body, "risk_free_rate", 0.04, min_val=-0.5, max_val=1.0)
                 compare_single_vs_multipass = bool(body.get("compare_single_vs_multipass", False))
-                long_k = int(body["long_k"]) if body.get("long_k") is not None else None
-                short_k = int(body.get("short_k", 0) or 0)
-                short_borrow_rate = float(body.get("short_borrow_rate", 0.005))
+                long_k = (
+                    _parse_int(body["long_k"], "long_k", min_val=0, max_val=500)
+                    if body.get("long_k") is not None
+                    else None
+                )
+                short_k = (
+                    _parse_int(body["short_k"], "short_k", min_val=0, max_val=500)
+                    if body.get("short_k") is not None
+                    else 0
+                )
+                assert short_k is not None
+                short_borrow_rate = _parse_body_float(
+                    body, "short_borrow_rate", 0.005, min_val=0.0, max_val=1.0
+                )
                 compare_long_short = bool(body.get("compare_long_short", False))
                 async_job = bool(body.get("async_job", False))
 
@@ -834,7 +1199,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         f"Field 'name' must be <= {MAX_ENSEMBLE_NAME_LEN} chars without control characters."
                     )
 
-                eval_res = body.get("evaluation_result") or {}
+                raw_eval_res = body.get("evaluation_result")
+                if raw_eval_res is not None and not isinstance(raw_eval_res, dict):
+                    return self._send_error_json(
+                        "Field 'evaluation_result' must be a JSON object."
+                    )
+                eval_res = raw_eval_res or {}
                 members = body.get("members") or []
                 if not members:
                     m_ids = body.get("member_run_ids") or eval_res.get("member_run_ids") or []
@@ -846,9 +1216,13 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         for idx, rid in enumerate(m_ids):
                             w_val = 1.0 / len(m_ids)
                             if isinstance(w_raw, list) and idx < len(w_raw):
-                                w_val = float(w_raw[idx])
+                                w_parsed = _parse_float(w_raw[idx], "weights", min_val=0.0, max_val=1e6)
+                                assert w_parsed is not None
+                                w_val = w_parsed
                             elif isinstance(w_raw, dict) and rid in w_raw:
-                                w_val = float(w_raw[rid])
+                                w_parsed = _parse_float(w_raw[rid], "weights", min_val=0.0, max_val=1e6)
+                                assert w_parsed is not None
+                                w_val = w_parsed
                             members.append({"run_id": str(rid), "weight": w_val})
 
                 if not isinstance(members, list) or not members:
@@ -870,7 +1244,8 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 else:
                     slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ens"
                     ts = time.strftime("%Y%m%d_%H%M%S")
-                    config_id = f"ens_{ts}_{slug}"[:128]
+                    suffix = uuid.uuid4().hex[:6]
+                    config_id = f"ens_{ts}_{suffix}_{slug}"[:128]
 
                 optimizer_mode = str(
                     body.get("optimizer_mode") or eval_res.get("optimizer_mode") or "composite_ic_calib"
@@ -951,6 +1326,8 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 )
 
                 # If preview evaluation_result was included, persist its 3M evaluation immediately
+                evaluation_saved: Optional[bool] = None
+                evaluation_warning: Optional[str] = None
                 if (
                     isinstance(eval_res, dict)
                     and eval_res.get("window_start")
@@ -958,9 +1335,16 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 ):
                     try:
                         ens_m = eval_res.get("ensemble_metrics") or eval_res.get("ensemble_metrics_top5") or {}
-                        prim_h = eval_res.get("primary_horizon", "2d")
-                        prim_d = (eval_res.get("per_horizon") or {}).get(prim_h, {})
+                        if not isinstance(ens_m, dict):
+                            raise ValueError("evaluation_result.ensemble_metrics must be an object.")
+                        prim_h = str(eval_res.get("primary_horizon", "2d"))
+                        per_h_raw = eval_res.get("per_horizon")
+                        prim_d = per_h_raw.get(prim_h, {}) if isinstance(per_h_raw, dict) else {}
+                        if not isinstance(prim_d, dict):
+                            prim_d = {}
                         bt_raw = eval_res.get("backtest") or {}
+                        if not isinstance(bt_raw, dict):
+                            bt_raw = {}
                         metrics_payload = {
                             **ens_m,
                             "ic": ens_m.get("ic", ens_m.get("ic_median")),
@@ -984,7 +1368,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             "sortino": ens_m.get("sortino", prim_d.get("sortino")),
                             "calmar": ens_m.get("calmar", prim_d.get("calmar")),
                             "max_drawdown": ens_m.get("max_drawdown", prim_d.get("max_drawdown")),
-                            "per_horizon": eval_res.get("per_horizon"),
+                            "per_horizon": per_h_raw if isinstance(per_h_raw, dict) else None,
                             "backtest": {**bt_raw, "horizons": bt_raw.get("top5", {})},
                             "delta_ic": eval_res.get("ic_lift_vs_best_single"),
                             "ic_lift_vs_best_single": eval_res.get("ic_lift_vs_best_single"),
@@ -998,9 +1382,62 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                         raw_top_k = eval_res.get("top_k")
                         if raw_top_k is None:
                             raw_top_k = eval_res.get("long_k")
-                        eval_top_k = int(raw_top_k) if raw_top_k is not None else 5
+                        eval_top_k = (
+                            _parse_int(raw_top_k, "evaluation_result.top_k", min_val=0, max_val=500)
+                            if raw_top_k is not None
+                            else 5
+                        )
+                        assert eval_top_k is not None
                         raw_long_k = eval_res.get("long_k")
-                        eval_long_k = int(raw_long_k) if raw_long_k is not None else eval_top_k
+                        eval_long_k = (
+                            _parse_int(raw_long_k, "evaluation_result.long_k", min_val=0, max_val=500)
+                            if raw_long_k is not None
+                            else eval_top_k
+                        )
+                        assert eval_long_k is not None
+                        ev_trading_days = _parse_int(
+                            eval_res.get("trading_days", 63),
+                            "evaluation_result.trading_days",
+                            min_val=1,
+                            max_val=2520,
+                        )
+                        ev_queries = _parse_int(
+                            eval_res.get("queries_per_date", 256),
+                            "evaluation_result.queries_per_date",
+                            min_val=1,
+                            max_val=10000,
+                        )
+                        ev_num_passes = _parse_int(
+                            eval_res.get("num_passes", 1),
+                            "evaluation_result.num_passes",
+                            min_val=1,
+                            max_val=50,
+                        )
+                        ev_cohort_frac = _parse_float(
+                            eval_res.get("cohort_fraction", 1.0),
+                            "evaluation_result.cohort_fraction",
+                            min_val=0.0,
+                            max_val=1.0,
+                            exclusive_min=True,
+                        )
+                        ev_rf = _parse_float(
+                            eval_res.get("risk_free_rate", 0.04),
+                            "evaluation_result.risk_free_rate",
+                            min_val=-0.5,
+                            max_val=1.0,
+                        )
+                        ev_short_k = _parse_int(
+                            eval_res.get("short_k", 0) if eval_res.get("short_k") is not None else 0,
+                            "evaluation_result.short_k",
+                            min_val=0,
+                            max_val=500,
+                        )
+                        ev_borrow = _parse_float(
+                            eval_res.get("short_borrow_rate", 0.005),
+                            "evaluation_result.short_borrow_rate",
+                            min_val=0.0,
+                            max_val=1.0,
+                        )
                         preview_tok = eval_res.get("preview_ticker_token")
                         cached_rows: Optional[List[Dict[str, Any]]] = None
                         if (
@@ -1016,23 +1453,23 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             kind="ensemble",
                             window_start=str(eval_res["window_start"]),
                             window_end=str(eval_res.get("window_end", eval_res["window_start"])),
-                            trading_days=int(eval_res.get("trading_days", 63)),
-                            queries_per_date=int(eval_res.get("queries_per_date", 256)),
+                            trading_days=ev_trading_days,
+                            queries_per_date=ev_queries,
                             top_k=eval_top_k,
                             is_strictly_oos=bool(eval_res.get("is_strictly_oos", True)),
                             metrics=metrics_payload,
-                            equity_curves=eval_res.get("equity_curves") or {},
+                            equity_curves=eval_res.get("equity_curves") if isinstance(eval_res.get("equity_curves"), dict) else {},
                             members_snapshot=eval_res.get("constituents") or members,
                             screen_mode=str(eval_res.get("screen_mode", "single")),
-                            num_passes=int(eval_res.get("num_passes", 1)),
-                            cohort_fraction=float(eval_res.get("cohort_fraction", 1.0)),
+                            num_passes=ev_num_passes,
+                            cohort_fraction=ev_cohort_frac,
                             ranking_mode=str(eval_res.get("ranking_mode", "q50")),
-                            risk_free_rate=float(eval_res.get("risk_free_rate", 0.04)),
+                            risk_free_rate=ev_rf,
                             eval_source=str(eval_res.get("eval_source", "rolling_backtest")),
                             position_mode=str(eval_res.get("position_mode", "long_only")),
                             long_k=eval_long_k,
-                            short_k=int(eval_res.get("short_k", 0)),
-                            short_borrow_rate=float(eval_res.get("short_borrow_rate", 0.005)),
+                            short_k=ev_short_k,
+                            short_borrow_rate=ev_borrow,
                         )
                         if cached_rows:
                             save_ev_kwargs["ticker_rows"] = cached_rows
@@ -1052,13 +1489,21 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                                 window_end=str(eval_res.get("window_end", eval_res["window_start"])),
                                 ticker_rows=cached_rows,
                             )
+                        evaluation_saved = True
                     except Exception as eval_exc:
+                        evaluation_saved = False
+                        evaluation_warning = "Ensemble config saved, but persisting preview evaluation failed."
                         logger.warning("Failed persisting preview evaluation on ensemble save: %s", eval_exc)
 
                 if activate and cfg and cfg.get("config_id"):
                     self.bridge.set_active_model(cfg["config_id"])
 
-                return self._send_json({"ok": True, "config": cfg})
+                resp_payload: Dict[str, Any] = {"ok": True, "config": cfg}
+                if evaluation_saved is not None:
+                    resp_payload["evaluation_saved"] = evaluation_saved
+                if evaluation_warning:
+                    resp_payload["evaluation_warning"] = evaluation_warning
+                return self._send_json(resp_payload)
 
             if path == "/api/backtest/run":
                 run_ids = body.get("run_ids") or []
@@ -1067,20 +1512,33 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(run_ids, list) or not run_ids:
                     return self._send_error_json("Field 'run_ids' must be a non-empty list.")
 
-                trading_days = int(body.get("trading_days", 63))
-                queries_per_date = int(body.get("queries_per_date", 256))
+                trading_days = _parse_body_int(body, "trading_days", 63, min_val=1, max_val=2520)
+                queries_per_date = _parse_body_int(body, "queries_per_date", 256, min_val=1, max_val=10000)
                 full_universe = bool(body.get("full_universe", False))
-                top_k = int(body.get("top_k", 5))
+                top_k = _parse_body_int(body, "top_k", 5, min_val=1, max_val=500)
                 force_recompute = bool(body.get("force_recompute", False))
                 screen_mode = str(body.get("screen_mode", "single")).strip()
-                num_passes = int(body.get("num_passes", 1))
-                cohort_fraction = float(body.get("cohort_fraction", 1.0))
+                num_passes = _parse_body_int(body, "num_passes", 1, min_val=1, max_val=50)
+                cohort_fraction = _parse_body_float(
+                    body, "cohort_fraction", 1.0, min_val=0.0, max_val=1.0, exclusive_min=True
+                )
                 ranking_mode = str(body.get("ranking_mode", "q50")).strip()
-                risk_free_rate = float(body.get("risk_free_rate", 0.04))
+                risk_free_rate = _parse_body_float(body, "risk_free_rate", 0.04, min_val=-0.5, max_val=1.0)
                 compare_single_vs_multipass = bool(body.get("compare_single_vs_multipass", False))
-                long_k = int(body["long_k"]) if body.get("long_k") is not None else None
-                short_k = int(body.get("short_k", 0) or 0)
-                short_borrow_rate = float(body.get("short_borrow_rate", 0.005))
+                long_k = (
+                    _parse_int(body["long_k"], "long_k", min_val=0, max_val=500)
+                    if body.get("long_k") is not None
+                    else None
+                )
+                short_k = (
+                    _parse_int(body["short_k"], "short_k", min_val=0, max_val=500)
+                    if body.get("short_k") is not None
+                    else 0
+                )
+                assert short_k is not None
+                short_borrow_rate = _parse_body_float(
+                    body, "short_borrow_rate", 0.005, min_val=0.0, max_val=1.0
+                )
                 compare_long_short = bool(body.get("compare_long_short", False))
                 async_job = bool(body.get("async_job", False))
 
@@ -1128,20 +1586,33 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     return self._send_json({"ok": True, "result": res})
 
             if path == "/api/backtest/retest-all":
-                trading_days = int(body.get("trading_days", 63))
-                queries_per_date = int(body.get("queries_per_date", 256))
+                trading_days = _parse_body_int(body, "trading_days", 63, min_val=1, max_val=2520)
+                queries_per_date = _parse_body_int(body, "queries_per_date", 256, min_val=1, max_val=10000)
                 full_universe = bool(body.get("full_universe", False))
-                top_k = int(body.get("top_k", 5))
+                top_k = _parse_body_int(body, "top_k", 5, min_val=1, max_val=500)
                 force_recompute = bool(body.get("force_recompute", True))
                 screen_mode = str(body.get("screen_mode", "single")).strip()
-                num_passes = int(body.get("num_passes", 1))
-                cohort_fraction = float(body.get("cohort_fraction", 1.0))
+                num_passes = _parse_body_int(body, "num_passes", 1, min_val=1, max_val=50)
+                cohort_fraction = _parse_body_float(
+                    body, "cohort_fraction", 1.0, min_val=0.0, max_val=1.0, exclusive_min=True
+                )
                 ranking_mode = str(body.get("ranking_mode", "q50")).strip()
-                risk_free_rate = float(body.get("risk_free_rate", 0.04))
+                risk_free_rate = _parse_body_float(body, "risk_free_rate", 0.04, min_val=-0.5, max_val=1.0)
                 compare_single_vs_multipass = bool(body.get("compare_single_vs_multipass", False))
-                long_k = int(body["long_k"]) if body.get("long_k") is not None else None
-                short_k = int(body.get("short_k", 0) or 0)
-                short_borrow_rate = float(body.get("short_borrow_rate", 0.005))
+                long_k = (
+                    _parse_int(body["long_k"], "long_k", min_val=0, max_val=500)
+                    if body.get("long_k") is not None
+                    else None
+                )
+                short_k = (
+                    _parse_int(body["short_k"], "short_k", min_val=0, max_val=500)
+                    if body.get("short_k") is not None
+                    else 0
+                )
+                assert short_k is not None
+                short_borrow_rate = _parse_body_float(
+                    body, "short_borrow_rate", 0.005, min_val=0.0, max_val=1.0
+                )
                 compare_long_short = bool(body.get("compare_long_short", False))
 
                 async_job_val = body.get("async_job", True)
@@ -1212,11 +1683,12 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 sector = body.get("sector")
                 universe = body.get("universe")
                 anchor_price = body.get("anchor_price")
-                if anchor_price is not None:
-                    try:
-                        anchor_price = float(anchor_price)
-                    except (ValueError, TypeError):
-                        anchor_price = None
+                if anchor_price is not None and str(anchor_price).strip() != "":
+                    anchor_price = _parse_float(
+                        anchor_price, "anchor_price", min_val=0.0, max_val=1e9
+                    )
+                else:
+                    anchor_price = None
                 source_config_id = body.get("source_config_id")
                 raw_note = body.get("note")
                 note = str(raw_note).strip() if raw_note is not None else None
@@ -1240,8 +1712,8 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                             universe = info.get("universe")
                         if anchor_price is None and info.get("last_close") is not None:
                             anchor_price = float(info["last_close"])
-                    except Exception:
-                        pass
+                    except Exception as info_exc:
+                        logger.debug("Could not auto-populate shortlist ticker info for %s: %s", ticker, info_exc)
 
                 if not hasattr(self.db, "upsert_shortlist_item"):
                     return self._send_error_json(
@@ -1269,7 +1741,7 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                 as_of_date = body.get("as_of_date") or None
                 if as_of_date:
                     as_of_date = str(as_of_date).strip()[:32]
-                num_samples = int(body.get("num_samples", 1))
+                num_samples = _parse_body_int(body, "num_samples", 1, min_val=1, max_val=100)
                 mc_dropout = bool(body.get("mc_dropout", False))
                 market_resampling = bool(body.get("market_resampling", True))
                 refresh_data = bool(body.get("refresh_data", False))
@@ -1302,9 +1774,9 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     universes = [validate_universe_name(u) for u in universes]
                 else:
                     raise ValueError("Field 'universes' must be a string or list of strings.")
-                top_n = int(body.get("top_n", 10))
-                min_price = float(body.get("min_price", 5.0))
-                min_adv_usd = float(body.get("min_adv_usd", 0.0))
+                top_n = _parse_body_int(body, "top_n", 10, min_val=1, max_val=500)
+                min_price = _parse_body_float(body, "min_price", 5.0, min_val=0.0, max_val=1e9)
+                min_adv_usd = _parse_body_float(body, "min_adv_usd", 0.0, min_val=0.0, max_val=1e15)
                 refresh_data = bool(body.get("refresh_data", False))
                 save_all = bool(body.get("save_all_screened", False))
                 model_run = body.get("model_run")
@@ -1312,29 +1784,35 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
                     model_run = str(model_run).strip()
                 ensemble_members = body.get("ensemble_members")
                 interval = validate_interval(body.get("interval", "1d"), allow_auto=True)
-                num_passes = int(body.get("num_passes", 1))
-                cohort_fraction = float(body.get("cohort_fraction", 0.5))
+                num_passes = _parse_body_int(body, "num_passes", 1, min_val=1, max_val=50)
+                cohort_fraction = _parse_body_float(
+                    body, "cohort_fraction", 0.5, min_val=0.0, max_val=1.0, exclusive_min=True
+                )
                 ranking_mode = str(body.get("ranking_mode", "q50")).strip()
                 target_horizon = parse_target_horizon(body.get("target_horizon"))
                 require_term_alignment = bool(body.get("require_term_alignment", False))
-                max_per_sector = int(body.get("max_per_sector", 0))
+                max_per_sector = _parse_body_int(body, "max_per_sector", 0, min_val=0, max_val=500)
                 allow_partial_daily = bool(body.get("allow_partial_daily", False))
                 raw_min_ic = body.get("min_ticker_ic")
-                min_ticker_ic = (
-                    float(raw_min_ic)
-                    if (raw_min_ic is not None and str(raw_min_ic).strip() != "")
-                    else None
+                if isinstance(raw_min_ic, str) and raw_min_ic.strip() == "":
+                    raw_min_ic = None
+                min_ticker_ic = _parse_float(
+                    raw_min_ic,
+                    "min_ticker_ic",
+                    min_val=-1.0,
+                    max_val=1.0,
+                    allow_none=True,
                 )
-                if min_ticker_ic is not None and (not math.isfinite(min_ticker_ic) or min_ticker_ic < -1.0 or min_ticker_ic > 1.0):
-                    raise ValueError("Field 'min_ticker_ic' must be between -1.0 and 1.0.")
                 raw_min_hr = body.get("min_ticker_hit_rate")
-                min_ticker_hit_rate = (
-                    float(raw_min_hr)
-                    if (raw_min_hr is not None and str(raw_min_hr).strip() != "")
-                    else None
+                if isinstance(raw_min_hr, str) and raw_min_hr.strip() == "":
+                    raw_min_hr = None
+                min_ticker_hit_rate = _parse_float(
+                    raw_min_hr,
+                    "min_ticker_hit_rate",
+                    min_val=0.0,
+                    max_val=1.0,
+                    allow_none=True,
                 )
-                if min_ticker_hit_rate is not None and (not math.isfinite(min_ticker_hit_rate) or min_ticker_hit_rate < 0.0 or min_ticker_hit_rate > 1.0):
-                    raise ValueError("Field 'min_ticker_hit_rate' must be between 0.0 and 1.0.")
                 keep_unrated_reliability = bool(body.get("keep_unrated_reliability", False))
                 async_job = bool(body.get("async_job", False))
 
@@ -1444,7 +1922,8 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
+        raw_path = parsed.path
+        path = raw_path.rstrip("/")
 
         if not self._validate_csrf():
             return self._send_error_json(
@@ -1452,6 +1931,22 @@ class StockAppRequestHandler(BaseHTTPRequestHandler):
             )
 
         try:
+            presets_prefix = "/api/preferences/dashboard-filters/presets/"
+            if raw_path.startswith(presets_prefix):
+                raw_name = unquote(raw_path[len(presets_prefix) :]).strip()
+                if not raw_name:
+                    return self._send_error_json(
+                        "Preset name cannot be empty", status=HTTPStatus.BAD_REQUEST
+                    )
+                try:
+                    settings = self.db.delete_dashboard_filter_preset(raw_name)
+                except KeyError as exc:
+                    return self._send_error_json(
+                        exc.args[0] if exc.args else str(exc),
+                        status=HTTPStatus.NOT_FOUND,
+                    )
+                return self._send_json({"ok": True, "settings": settings})
+
             if path.startswith("/api/prediction/"):
                 raw_id = path[len("/api/prediction/") :]
                 try:

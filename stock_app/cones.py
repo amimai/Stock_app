@@ -497,11 +497,21 @@ def build_cone_and_summary(
     return cone, summary
 
 
-def _normalize_ts_for_compare(ts: Any) -> pd.Timestamp:
-    """Normalizes any timestamp/datetime to a timezone-naive UTC timestamp for comparison."""
+def _normalize_ts_for_compare(ts: Any, naive_tz: Optional[str] = None) -> pd.Timestamp:
+    """Normalizes any timestamp/datetime to a timezone-naive UTC timestamp for comparison.
+
+    When ``naive_tz`` is provided (e.g. ``"America/New_York"``), timezone-naive inputs
+    are localized to ``naive_tz`` before converting to UTC.
+    """
     t = pd.to_datetime(ts)
     if t.tzinfo is not None:
         return t.tz_convert("UTC").tz_localize(None)
+    if naive_tz:
+        try:
+            localized = t.tz_localize(naive_tz, ambiguous=True, nonexistent="shift_forward")
+            return localized.tz_convert("UTC").tz_localize(None)
+        except Exception:
+            pass
     return t
 
 
@@ -619,8 +629,12 @@ def enrich_prediction_with_realized(
     # Locate anchor index
     anchor_idx: Optional[int] = None
     if horizon_unit == "h" and anchor_timestamp:
-        anchor_comp = _normalize_ts_for_compare(anchor_timestamp)
-        df_comps = [_normalize_ts_for_compare(ts) for ts in df.index]
+        anchor_raw_ts = pd.to_datetime(anchor_timestamp)
+        df_has_tz = getattr(df.index, "tz", None) is not None
+        anchor_has_tz = anchor_raw_ts.tzinfo is not None
+        naive_tz = "America/New_York" if (anchor_has_tz != df_has_tz) else None
+        anchor_comp = _normalize_ts_for_compare(anchor_raw_ts, naive_tz=naive_tz)
+        df_comps = [_normalize_ts_for_compare(ts, naive_tz=naive_tz) for ts in df.index]
         for idx, t_comp in enumerate(df_comps):
             if t_comp == anchor_comp:
                 anchor_idx = idx
@@ -833,7 +847,7 @@ def enrich_prediction_with_realized(
             adj_c50 = _adj_pred_price("q50")
             pred_c50 = adj_c50 if adj_c50 is not None else float(effective_anchor_close)
             r_q50 = r_map.get("q50")
-            pred_r50 = float(r_q50) if (r_q50 is not None and pd.notna(r_q50)) else 0.0
+            pred_r50 = _finite_float_or(r_q50, 0.0)
 
             error_pct = None
             if act_c is not None and effective_anchor_close > 0:

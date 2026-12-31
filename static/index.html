@@ -41,18 +41,196 @@
       <button class="btn btn-primary" id="btnOpenPredictModal">+ Run Stock Prediction</button>
     </div>
   </header>
-  <div id="globalJobBanner" class="job-banner hidden" role="status" aria-live="polite"></div>
+  <div id="globalJobBanner" class="job-banner hidden"></div>
 
   <!-- Main Content Container -->
   <main class="main-container">
     <!-- ==================== VIEW 1: MAIN DASHBOARD ==================== -->
     <section id="dashboardView" class="view-section">
+      <!-- Unified Top Dashboard Filter Panel (drives all dashboard views) -->
+      <div class="panel dashboard-filter-panel" id="dashboardFilterPanel">
+        <div class="dash-filter-header">
+          <div class="dash-filter-title-wrap">
+            <span class="dash-filter-title">Dashboard Filters</span>
+            <span id="dashActiveFilterCount" class="badge badge-universe">All data</span>
+            <span id="dashFilterSaveStatus" class="dash-filter-save-status hidden" aria-live="polite"></span>
+            <span class="dash-filter-scope-hint">Applies across Tracked Stocks, Parquet Explorer, Call Histories &amp; Screening Inspector</span>
+          </div>
+          <div class="dash-filter-header-actions">
+            <div class="dash-filter-preset-group">
+              <select id="dashFilterPresetSelect" class="input-select dash-preset-select" title="Load a saved dashboard filter preset">
+                <option value="">Saved Presets...</option>
+              </select>
+              <button type="button" id="btnSaveDashFilters" class="btn btn-xs btn-secondary" title="Save current filter settings (retained across app restarts)">💾 Save</button>
+              <button type="button" id="btnOpenPresetSaveBar" class="btn btn-xs btn-secondary" title="Save current filter settings as a named preset">+ Preset</button>
+              <button type="button" id="btnDeleteDashPreset" class="btn btn-xs btn-secondary hidden" title="Delete selected saved preset">&times;</button>
+            </div>
+            <button type="button" class="btn btn-xs btn-shortlist-filter" id="btnFilterShortlist" title="Filter all dashboard tables to Shortlisted stocks only">
+              ★ Shortlist <span class="badge shortlist-count-badge">0</span>
+            </button>
+            <button type="button" id="btnClearTrackedFilters" class="btn btn-xs btn-secondary" title="Reset all dashboard filters">Reset All</button>
+            <button type="button" id="btnToggleDashFilters" class="btn btn-xs btn-secondary" aria-expanded="true" title="Collapse or expand filter controls">▾ Hide</button>
+          </div>
+        </div>
+
+        <!-- Inline Named Preset Save Bar (toggled by + Preset) -->
+        <div id="dashPresetSaveBar" class="dash-preset-save-bar hidden">
+          <label for="dashPresetNameInput" class="muted-label">Save current filters as preset:</label>
+          <input
+            type="text"
+            id="dashPresetNameInput"
+            class="input-sm"
+            maxlength="60"
+            placeholder="e.g. High IC US Bullish"
+            autocomplete="off"
+          />
+          <button type="button" id="btnConfirmSavePreset" class="btn btn-xs btn-primary">Save Preset</button>
+          <button type="button" id="btnCancelSavePreset" class="btn btn-xs btn-secondary">Cancel</button>
+        </div>
+
+        <!-- Active Filter Chips Strip (shown when filters are active) -->
+        <div id="dashActiveFilterChips" class="dash-filter-chips hidden" aria-live="polite"></div>
+
+        <!-- Rationalized Filter Controls Body -->
+        <div id="dashFilterBody" class="dash-filter-body">
+          <!-- Row 1: Scope & Identity -->
+          <div class="dash-filter-row">
+            <div class="dash-filter-field dash-filter-search-field">
+              <label for="dashFilterSearch">Search</label>
+              <input
+                type="text"
+                id="dashFilterSearch"
+                class="input-sm"
+                placeholder="Ticker, company, or sector..."
+                autocomplete="off"
+              />
+            </div>
+            <div class="dash-filter-field">
+              <label for="trackedModelFilterSelect">Model Run</label>
+              <select id="trackedModelFilterSelect" class="input-select input-sm" title="Filter all dashboard panels by Model Checkpoint">
+                <option value="all">All Models</option>
+              </select>
+            </div>
+            <div class="dash-filter-field">
+              <label for="parquetUniverseSelect">Universe</label>
+              <select id="parquetUniverseSelect" class="input-select input-sm" title="Filter all dashboard panels by Market Universe">
+                <option value="all">All Universes</option>
+                <option value="sp500">S&amp;P 500</option>
+                <option value="nasdaq100">Nasdaq-100</option>
+                <option value="russell2000">Russell 2000</option>
+                <option value="ftse100">FTSE 100</option>
+                <option value="dax40">DAX 40</option>
+                <option value="cac40">CAC 40</option>
+                <option value="stoxx50">EURO STOXX 50</option>
+                <option value="nikkei225">Nikkei 225</option>
+                <option value="kospi200">KOSPI 200</option>
+                <option value="hsi">Hang Seng</option>
+                <option value="etf_proxies">ETF Proxies</option>
+                <option value="indexes">Global Indexes</option>
+              </select>
+            </div>
+            <div class="dash-filter-field">
+              <label for="filterTrackedSector">Sector</label>
+              <select id="filterTrackedSector" class="input-select input-sm" title="Filter all dashboard panels by Sector">
+                <option value="all">All Sectors</option>
+              </select>
+            </div>
+            <div class="dash-filter-field">
+              <label for="trackedFilterSelect">Source &amp; Signal</label>
+              <select id="trackedFilterSelect" class="input-select input-sm" title="Filter by prediction source or screening signal category">
+                <option value="all">All Sources &amp; Signals</option>
+                <option value="manual">Manual Predictions</option>
+                <option value="screen">All Screen Hits</option>
+                <option value="bullish">Bullish Hits</option>
+                <option value="bearish">Bearish Hits</option>
+                <option value="volatility">Volatility Plays</option>
+                <option value="index">Aggregate Indexes</option>
+              </select>
+            </div>
+            <div class="dash-filter-field">
+              <label for="filterTrackedAnchorDate">Anchor Date</label>
+              <select id="filterTrackedAnchorDate" class="input-select input-sm" title="Filter by prediction or screening date">
+                <option value="all">All Dates</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Row 2: Forecast Horizon, Analysis Mode, Metric Range/Sort, & Backtest Reliability -->
+          <div class="dash-filter-row dash-filter-row-secondary">
+            <div class="dash-filter-field dash-filter-field-auto">
+              <label>Horizon</label>
+              <div class="btn-group toggle-group horizon-pills-group" id="trackedHorizonToggle" role="group" aria-label="Forecast Horizon">
+                <button type="button" class="btn btn-xs horizon-pill" data-horizon="0d" title="0-day intraday session close milestone">0d</button>
+                <button type="button" class="btn btn-xs horizon-pill" data-horizon="1d" title="1-day forecast milestone">1d</button>
+                <button type="button" class="btn btn-xs horizon-pill active" data-horizon="2d" title="2-day forecast milestone">2d</button>
+                <button type="button" class="btn btn-xs horizon-pill" data-horizon="3d" title="3-day forecast milestone">3d</button>
+                <button type="button" class="btn btn-xs horizon-pill" data-horizon="5d" title="5-day forecast milestone">5d</button>
+                <button type="button" class="btn btn-xs horizon-pill" data-horizon="20d" title="20-day forecast milestone">20d</button>
+              </div>
+            </div>
+
+            <div class="dash-filter-field dash-filter-field-auto">
+              <label>Analysis Mode</label>
+              <div class="btn-group toggle-group" id="trackedModeToggle" role="group" aria-label="Analysis Mode">
+                <button type="button" class="btn btn-xs active" id="btnModeDirectional" title="Directional Plays (Focus on Median % return and direction)">🎯 Directional</button>
+                <button type="button" class="btn btn-xs" id="btnModeConeSharpe" title="Cone Sharpe Ratio (Expected Return / Forecast Dispersion)">📐 Sharpe</button>
+                <button type="button" class="btn btn-xs" id="btnModeWinProb" title="Piecewise-Linear Win Probability P(Return > 0)">🎲 Win Prob</button>
+                <button type="button" class="btn btn-xs" id="btnModeVolatility" title="Volatility Plays (Focus on prediction band ranges, combined % spread, and expected moves)">⚡ Volatility</button>
+                <button type="button" class="info-tip-badge" data-tooltip-key="mode_cone_sharpe" title="Ranking Mode &amp; Strategy Guide">ⓘ</button>
+              </div>
+            </div>
+
+            <div class="dash-filter-field dash-filter-metric-field">
+              <label for="filterTracked2dRange">Metric Filter &amp; Sort</label>
+              <div class="dash-metric-inline">
+                <select id="filterTracked2dRange" class="input-select input-sm" title="Filter by return range">
+                  <option value="all">All Ranges</option>
+                  <option value="0.5_1.0">0.50% to 1.00%</option>
+                  <option value="pos">Positive (&gt; 0%)</option>
+                  <option value="neg">Negative (&lt; 0%)</option>
+                  <option value="gt_2">&gt; +2.00%</option>
+                  <option value="1.0_2.0">+1.00% to +2.00%</option>
+                  <option value="0.0_0.5">0.00% to +0.50%</option>
+                  <option value="m0.5_0.0">-0.50% to 0.00%</option>
+                  <option value="m1.0_m0.5">-1.00% to -0.50%</option>
+                  <option value="lt_m1">&lt; -1.00%</option>
+                  <option value="custom">Custom Range...</option>
+                </select>
+                <div id="filterTracked2dCustomRow" class="custom-range-inputs" style="display:none;">
+                  <input type="number" id="filterTracked2dMin" class="input-sm range-num" step="0.1" placeholder="Min %" title="Minimum percentage" />
+                  <span class="range-sep">to</span>
+                  <input type="number" id="filterTracked2dMax" class="input-sm range-num" step="0.1" placeholder="Max %" title="Maximum percentage" />
+                </div>
+                <select id="filterTracked2dSort" class="input-select input-sm" title="Sort by active metric">
+                  <option value="none">Sort: Default</option>
+                  <option value="desc">Sort: High → Low (Desc)</option>
+                  <option value="asc">Sort: Low → High (Asc)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="dash-filter-field dash-filter-rel-field">
+              <label for="filterTrackedMinIc" title="Filter out stocks with low historical rolling 63d backtest Spearman IC or Directional Hit Rate (diagnostic indicator — avoid overfitting to short windows)">
+                Backtest Reliability
+              </label>
+              <div class="dash-rel-inline">
+                <input type="number" id="filterTrackedMinIc" class="input-sm range-num" step="0.01" min="-1" max="1" placeholder="Min IC" title="Hide stocks with backtest Spearman IC below this threshold" />
+                <input type="number" id="filterTrackedMinHitRate" class="input-sm range-num" step="1" min="0" max="100" placeholder="Min HR %" title="Hide stocks with backtest Directional Hit Rate (%) below this threshold" />
+                <label class="filter-unrated-toggle" title="Keep stocks without persisted backtest IC/HR history">
+                  <input type="checkbox" id="filterTrackedKeepUnrated" /> Keep unrated
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- KPI Summary Strip -->
       <div class="kpi-strip">
         <div class="kpi-card">
           <div class="kpi-label">Tracked Stocks (Predictions / Hits)</div>
           <div class="kpi-value" id="kpiTrackedStocks">0</div>
-          <div class="kpi-sub">Active in Stock_app DB</div>
+          <div class="kpi-sub" id="kpiTrackedStocksSub">Active in Stock_app DB</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Specific Prediction Calls</div>
@@ -83,55 +261,25 @@
                 <p class="panel-desc">Click any stock to inspect its market chart, historical predictions side menu, and probability cones.</p>
               </div>
               <div class="panel-controls">
-                <div class="btn-group toggle-group horizon-pills-group" id="trackedHorizonToggle" role="group" aria-label="Forecast Horizon">
-                  <button type="button" class="btn btn-xs horizon-pill" data-horizon="0d" title="0-day intraday session close milestone">0d</button>
-                  <button type="button" class="btn btn-xs horizon-pill" data-horizon="1d" title="1-day forecast milestone">1d</button>
-                  <button type="button" class="btn btn-xs horizon-pill active" data-horizon="2d" title="2-day forecast milestone">2d</button>
-                  <button type="button" class="btn btn-xs horizon-pill" data-horizon="3d" title="3-day forecast milestone">3d</button>
-                  <button type="button" class="btn btn-xs horizon-pill" data-horizon="5d" title="5-day forecast milestone">5d</button>
-                  <button type="button" class="btn btn-xs horizon-pill" data-horizon="20d" title="20-day forecast milestone">20d</button>
-                </div>
-                <div class="btn-group toggle-group" id="trackedModeToggle" role="group" aria-label="Analysis Mode">
-                  <button type="button" class="btn btn-xs active" id="btnModeDirectional" title="Directional Plays (Focus on Median % return and direction)">🎯 Directional</button>
-                  <button type="button" class="btn btn-xs" id="btnModeConeSharpe" title="Cone Sharpe Ratio (Expected Return / Forecast Dispersion)">📐 Cone Sharpe</button>
-                  <button type="button" class="btn btn-xs" id="btnModeWinProb" title="Piecewise-Linear Win Probability P(Return > 0)">🎲 Win Prob</button>
-                  <button type="button" class="btn btn-xs" id="btnModeVolatility" title="Volatility Plays (Focus on prediction band ranges, combined % spread, and expected moves)">⚡ Volatility</button>
-                  <button type="button" class="info-tip-badge" data-tooltip-key="mode_cone_sharpe" title="Ranking Mode &amp; Strategy Guide">ⓘ</button>
-                </div>
-                <button type="button" class="btn btn-xs btn-shortlist-filter" id="btnFilterShortlist" title="Filter to Shortlisted stocks only">
-                  ★ Shortlist <span class="badge shortlist-count-badge">0</span>
-                </button>
                 <button type="button" class="btn btn-xs btn-shortlist-action" id="btnScreenShortlistPanel" title="Run Market Screener on your Shortlisted stocks">
                   ⚡ Screen Shortlist
                 </button>
-                <select id="trackedModelFilterSelect" class="input-select" title="Filter by Model Checkpoint">
-                  <option value="all">All Models</option>
-                </select>
-                <select id="trackedFilterSelect" class="input-select">
-                  <option value="all">All Sources</option>
-                  <option value="manual">Manual Predictions</option>
-                  <option value="screen">Screen Hits</option>
-                  <option value="bullish">Bullish Hits</option>
-                  <option value="bearish">Bearish Hits</option>
-                  <option value="volatility">Volatility Plays</option>
-                  <option value="index">Aggregate Indexes</option>
-                </select>
-                <input type="text" id="trackedSearchInput" class="input-sm" placeholder="Filter list..." />
               </div>
             </div>
             <div class="table-wrap table-scroll-panel1">
               <table class="data-table table-fixed" id="trackedStocksTable">
                 <colgroup>
-                  <col style="width: 7%; min-width: 65px;" />
+                  <col style="width: 9%; min-width: 82px;" />
                   <col style="width: 11%; min-width: 95px;" />
                   <col style="width: 9%; min-width: 85px;" />
-                  <col style="width: 9%; min-width: 85px;" />
+                  <col style="width: 9%; min-width: 80px;" />
                   <col style="width: 10%; min-width: 95px;" />
-                  <col style="width: 8%; min-width: 75px;" />
-                  <col style="width: 7%; min-width: 65px;" />
-                  <col style="width: 16%; min-width: 145px;" id="colTrackedMetric" />
-                  <col style="width: 13%; min-width: 115px;" id="colTrackedRange" />
-                  <col style="width: 10%; min-width: 90px;" />
+                  <col style="width: 7%; min-width: 72px;" />
+                  <col style="width: 6%; min-width: 62px;" />
+                  <col style="width: 11%; min-width: 105px;" id="colTrackedMetric" />
+                  <col style="width: 10%; min-width: 100px;" id="colTrackedRange" />
+                  <col style="width: 10%; min-width: 96px;" />
+                  <col style="width: 8%; min-width: 86px;" />
                 </colgroup>
                 <thead>
                   <tr class="header-titles">
@@ -152,77 +300,6 @@
                     <th title="Historical rolling backtest reliability (Spearman IC &amp; Directional Hit Rate)">Reliability</th>
                     <th>Actions</th>
                   </tr>
-                  <tr class="table-filter-row">
-                    <th>
-                      <input type="text" id="filterTrackedTicker" class="col-filter-input" placeholder="Search ticker..." autocomplete="off" />
-                    </th>
-                    <th>
-                      <input type="text" id="filterTrackedName" class="col-filter-input" placeholder="Search name..." autocomplete="off" />
-                    </th>
-                    <th>
-                      <select id="filterTrackedSector" class="col-filter-select" title="Filter by sector">
-                        <option value="all">All Sectors</option>
-                      </select>
-                    </th>
-                    <th>
-                      <select id="filterTrackedModel" class="col-filter-select" title="Filter by model run">
-                        <option value="all">All Models</option>
-                      </select>
-                    </th>
-                    <th>
-                      <select id="filterTrackedPredsHits" class="col-filter-select" title="Filter by predictions or screen hit values">
-                        <option value="all">All Values</option>
-                      </select>
-                    </th>
-                    <th>
-                      <select id="filterTrackedAnchorDate" class="col-filter-select" title="Filter by anchor date">
-                        <option value="all">All Dates</option>
-                      </select>
-                    </th>
-                    <th class="filter-empty"><span class="text-muted" style="font-size:11px;">—</span></th>
-                    <th>
-                      <div class="col-filter-2d-box">
-                        <div class="filter-controls-inline">
-                          <select id="filterTracked2dRange" class="col-filter-select" title="Filter by return range">
-                            <option value="all">All Ranges</option>
-                            <option value="0.5_1.0">0.50% to 1.00%</option>
-                            <option value="pos">Positive (&gt; 0%)</option>
-                            <option value="neg">Negative (&lt; 0%)</option>
-                            <option value="gt_2">&gt; +2.00%</option>
-                            <option value="1.0_2.0">+1.00% to +2.00%</option>
-                            <option value="0.0_0.5">0.00% to +0.50%</option>
-                            <option value="m0.5_0.0">-0.50% to 0.00%</option>
-                            <option value="m1.0_m0.5">-1.00% to -0.50%</option>
-                            <option value="lt_m1">&lt; -1.00%</option>
-                            <option value="custom">Custom Range...</option>
-                          </select>
-                          <select id="filterTracked2dSort" class="col-filter-select" title="Sort by Median return">
-                            <option value="none">Sort: Default</option>
-                            <option value="desc">Sort: High → Low (Desc)</option>
-                            <option value="asc">Sort: Low → High (Asc)</option>
-                          </select>
-                        </div>
-                        <div id="filterTracked2dCustomRow" class="custom-range-inputs" style="display:none;">
-                          <input type="number" id="filterTracked2dMin" class="col-filter-input range-num" step="0.1" placeholder="Min %" title="Minimum percentage" />
-                          <span class="range-sep">to</span>
-                          <input type="number" id="filterTracked2dMax" class="col-filter-input range-num" step="0.1" placeholder="Max %" title="Maximum percentage" />
-                        </div>
-                      </div>
-                    </th>
-                    <th class="filter-empty"><span class="text-muted" style="font-size:11px;">—</span></th>
-                    <th>
-                      <div class="col-filter-rel-box">
-                        <input type="number" id="filterTrackedMinIc" class="col-filter-input range-num" step="0.01" min="-1" max="1" placeholder="Min IC" title="Filter out stocks with backtest Spearman IC below this threshold" />
-                        <input type="number" id="filterTrackedMinHitRate" class="col-filter-input range-num" step="1" min="0" max="100" placeholder="Min HR %" title="Filter out stocks with backtest Directional Hit Rate (%) below this threshold" />
-                        <label class="filter-unrated-toggle" title="Keep stocks without persisted backtest IC/HR history">
-                          <input type="checkbox" id="filterTrackedKeepUnrated" /> Unrated
-                        </label>
-                      </div>
-                    </th>
-                    <th class="filter-action-th">
-                      <button type="button" id="btnClearTrackedFilters" class="btn btn-xs btn-reset-filters" title="Reset all column filters">Reset</button>
-                    </th>
-                  </tr>
                 </thead>
                 <tbody id="trackedStocksTbody"></tbody>
               </table>
@@ -233,26 +310,15 @@
           <div class="panel">
             <div class="panel-header">
               <div class="panel-header-title-group">
-                <h2 class="panel-title">2. ML_stock Parquet Memory Explorer</h2>
-                <p class="panel-desc">Search all cached tickers in <code>ML_stock/data/raw</code> to inspect in detail or run new predictions.</p>
+                <h2 class="panel-title">2. ML_stock Parquet Memory Explorer <span id="parquetFilterCountBadge" class="badge badge-universe tracked-count-badge"></span></h2>
+                <p class="panel-desc">Browse cached tickers in <code>ML_stock/data/raw</code> — automatically filtered by the top Dashboard Filters bar.</p>
               </div>
               <div class="panel-controls">
-                <select id="parquetUniverseSelect" class="input-select">
-                  <option value="all">All Universes</option>
-                  <option value="sp500">S&amp;P 500</option>
-                  <option value="nasdaq100">Nasdaq-100</option>
-                  <option value="ftse100">FTSE 100</option>
-                  <option value="dax40">DAX 40</option>
-                  <option value="nikkei225">Nikkei 225</option>
-                  <option value="kospi200">KOSPI 200</option>
-                  <option value="indexes">Global Indexes</option>
-                </select>
-                <input type="text" id="parquetSearchInput" class="input-sm" placeholder="Search ticker, company, sector..." />
-                <button class="btn btn-sm btn-secondary" id="btnParquetSearch">Search</button>
+                <button class="btn btn-xs btn-secondary" id="btnParquetSearch" title="Reload Parquet memory search results">⟳ Refresh</button>
               </div>
             </div>
             <div class="table-wrap table-scroll-md">
-              <table class="data-table" style="min-width: 680px;">
+              <table class="data-table" style="min-width: 720px;">
                 <thead>
                   <tr>
                     <th>Ticker</th>
@@ -260,6 +326,7 @@
                     <th>Sector</th>
                     <th>Universe</th>
                     <th>Stored Predictions</th>
+                    <th title="Historical rolling backtest reliability (Spearman IC &amp; Directional Hit Rate)">Reliability</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
@@ -274,8 +341,8 @@
           <div class="panel">
             <div class="panel-header">
               <div class="tabs-bar">
-                <button class="tab-btn active" data-tab="tabScreeningHistory">Screening Call History</button>
-                <button class="tab-btn" data-tab="tabPredictionHistory">Specific Prediction Call History</button>
+                <button class="tab-btn active" data-tab="tabScreeningHistory">Screening Call History <span id="screenHistoryCountBadge" class="badge badge-tab-count"></span></button>
+                <button class="tab-btn" data-tab="tabPredictionHistory">Specific Prediction Call History <span id="predHistoryCountBadge" class="badge badge-tab-count"></span></button>
               </div>
               <div class="panel-controls">
                 <button class="btn btn-sm btn-shortlist-action" id="btnQuickScreenShortlist" title="Open Market Screener pre-configured for your Shortlist">★ Screen Shortlist <span class="badge shortlist-count-badge">0</span></button>
@@ -290,18 +357,6 @@
 
             <!-- Tab 2: Specific Prediction Calls History -->
             <div id="tabPredictionHistory" class="tab-pane hidden">
-              <div class="subfilter-bar">
-                <span class="muted-label">Source:</span>
-                <select id="predHistorySourceSelect" class="input-select">
-                  <option value="all">All Sources (Manual + Screen)</option>
-                  <option value="manual">Manual Predictions Only</option>
-                  <option value="screen">Screen Hits Only</option>
-                </select>
-                <span class="muted-label" style="margin-left:6px;">Model:</span>
-                <select id="predHistoryModelSelect" class="input-select">
-                  <option value="all">All Models</option>
-                </select>
-              </div>
               <div class="table-wrap table-scroll-lg">
                 <table class="data-table">
                   <thead>
@@ -312,8 +367,9 @@
                       <th>Source</th>
                       <th>Anchor Date</th>
                       <th>Anchor Px</th>
-                      <th>2d Med</th>
+                      <th id="thPredHistoryActiveMed">2d Med</th>
                       <th id="thPredHistoryLongMed" title="Longer-term milestone median forecast (5d for m1235 models, 20d for m12520 models)">5d / 20d Med</th>
+                      <th title="Historical rolling backtest reliability (Spearman IC &amp; Directional Hit Rate)">Reliability</th>
                       <th>Inspect</th>
                     </tr>
                   </thead>
@@ -327,7 +383,10 @@
           <div id="screenRunInspectorPanel" class="panel hidden">
             <div class="panel-header">
               <div class="panel-header-title-group">
-                <h2 class="panel-title" id="screenInspectorTitle">Screening Call Details</h2>
+                <h2 class="panel-title">
+                  <span id="screenInspectorTitle">Screening Call Details</span>
+                  <span id="screenFilterCountBadge" class="badge badge-universe tracked-count-badge"></span>
+                </h2>
                 <p class="panel-desc" id="screenInspectorMeta"></p>
               </div>
               <div class="panel-controls">
@@ -340,16 +399,6 @@
               <button class="subtab-btn" data-screentab="volatility">Top Volatility</button>
               <button class="subtab-btn" data-screentab="indexes">Global Indexes</button>
               <button class="subtab-btn" data-screentab="macro" id="subtabScreenMacro">Macro &amp; Global Indexes</button>
-            </div>
-            <div class="subfilter-bar screen-rel-filter-bar">
-              <span class="muted-label">Filter Reliability:</span>
-              <input type="number" id="filterScreenMinIc" class="input-sm range-num" step="0.01" min="-1" max="1" placeholder="Min IC (e.g. 0.05)" title="Hide stocks with historical backtest Spearman IC below this value" />
-              <input type="number" id="filterScreenMinHitRate" class="input-sm range-num" step="1" min="0" max="100" placeholder="Min HR % (e.g. 52)" title="Hide stocks with historical backtest Directional Hit Rate (%) below this value" />
-              <label class="checkbox-inline" style="font-size:11.5px;" title="Include stocks that have no persisted backtest IC/HR history">
-                <input type="checkbox" id="filterScreenKeepUnrated" /> Keep unrated
-              </label>
-              <button type="button" id="btnResetScreenRelFilters" class="btn btn-xs btn-secondary">Reset</button>
-              <span id="screenFilterCountBadge" class="badge badge-universe" style="margin-left:auto;"></span>
             </div>
             <div class="table-wrap table-scroll-md">
               <table class="data-table" style="min-width: 720px;">
@@ -963,7 +1012,7 @@
   </main>
 
   <!-- ==================== MODAL: RUN MARKET SCREENING ==================== -->
-  <div id="screenModal" class="modal-backdrop hidden">
+  <div id="screenModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
         <h3>Run ML_stock Market Screener</h3>
@@ -1130,7 +1179,7 @@
   </div>
 
   <!-- ==================== MODAL: RUN SPECIFIC STOCK PREDICTION ==================== -->
-  <div id="predictModal" class="modal-backdrop hidden">
+  <div id="predictModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
         <h3>Run Specific Stock Prediction</h3>

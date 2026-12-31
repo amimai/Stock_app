@@ -9,10 +9,11 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
+import copy
 import logging
+import math
 import threading
 import time
-import traceback
 from typing import Any, Callable, Dict, List, Optional
 import uuid
 
@@ -51,7 +52,12 @@ class JobContext:
         partial: Any = None,
     ) -> None:
         """Updates progress state safely under lock and checks for cancellation."""
-        raw_p = float(progress)
+        try:
+            raw_p = float(progress)
+        except (TypeError, ValueError):
+            raw_p = 0.0
+        if not math.isfinite(raw_p):
+            raw_p = 0.0
         if raw_p > 1.0 and raw_p <= 100.0:
             raw_p = raw_p / 100.0
         clamped_progress = max(0.0, min(1.0, raw_p))
@@ -82,6 +88,7 @@ class JobManager:
         self._cancel_events: Dict[str, threading.Event] = {}
         self._futures: Dict[str, Future[Any]] = {}
         self._start_times: Dict[str, float] = {}
+        self._shutdown: bool = False
         self._lock = threading.RLock()
 
     def _prune_retained_jobs_locked(self) -> None:
@@ -137,15 +144,7 @@ class JobManager:
             "result": None,
             "partial": None,
             "error": None,
-            "traceback": None,
         }
-
-        with self._lock:
-            self._jobs[job_id] = dict(job_snapshot)
-            self._cancel_events[job_id] = cancel_event
-
-            # Evict oldest terminal jobs if exceeding max retention (never evict active jobs)
-            self._prune_retained_jobs_locked()
 
         ctx = JobContext(job_id=job_id, manager=self)
 
@@ -176,18 +175,26 @@ class JobManager:
                 res = fn(ctx)
                 ctx.check_cancelled()
 
+                sanitized_res = sanitize_for_json(res)
                 rounded_dur = round(time.perf_counter() - start_time, 3)
                 now_done = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 with self._lock:
                     job = self._jobs.get(job_id)
                     if job:
-                        job["status"] = "completed"
-                        job["progress"] = 1.0
-                        job["message"] = "Completed"
-                        job["completed_at"] = now_done
-                        job["duration_sec"] = rounded_dur
-                        job["elapsed_sec"] = rounded_dur
-                        job["result"] = sanitize_for_json(res)
+                        if cancel_event.is_set() or job.get("status") == "cancelled":
+                            job["status"] = "cancelled"
+                            job["message"] = "Job cancelled by user"
+                            job["completed_at"] = now_done
+                            job["duration_sec"] = rounded_dur
+                            job["elapsed_sec"] = rounded_dur
+                        else:
+                            job["status"] = "completed"
+                            job["progress"] = 1.0
+                            job["message"] = "Completed"
+                            job["completed_at"] = now_done
+                            job["duration_sec"] = rounded_dur
+                            job["elapsed_sec"] = rounded_dur
+                            job["result"] = sanitized_res
                     self._start_times.pop(job_id, None)
                     self._prune_retained_jobs_locked()
             except JobCancelledError as e:
@@ -206,25 +213,32 @@ class JobManager:
             except Exception as exc:
                 rounded_dur = round(time.perf_counter() - start_time, 3)
                 now_fail = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                tb = traceback.format_exc()
-                logger.error("Job %s (%s) failed: %s", job_id, job_type, exc)
+                logger.error("Job %s (%s) failed: %s", job_id, job_type, exc, exc_info=True)
                 with self._lock:
                     job = self._jobs.get(job_id)
                     if job:
                         job["status"] = "failed"
                         job["message"] = f"Failed: {exc}"
                         job["error"] = str(exc)
-                        job["traceback"] = tb
                         job["completed_at"] = now_fail
                         job["duration_sec"] = rounded_dur
                         job["elapsed_sec"] = rounded_dur
                     self._start_times.pop(job_id, None)
                     self._prune_retained_jobs_locked()
 
-        future = self._executor.submit(_worker)
         with self._lock:
-            if job_id in self._jobs:
-                self._futures[job_id] = future
+            if self._shutdown:
+                raise RuntimeError("JobManager has been shut down")
+            self._jobs[job_id] = dict(job_snapshot)
+            self._cancel_events[job_id] = cancel_event
+            self._prune_retained_jobs_locked()
+            try:
+                future = self._executor.submit(_worker)
+            except Exception:
+                self._jobs.pop(job_id, None)
+                self._cancel_events.pop(job_id, None)
+                raise
+            self._futures[job_id] = future
 
         return dict(job_snapshot)
 
@@ -235,7 +249,7 @@ class JobManager:
 
         Caller must hold self._lock.
         """
-        snap = dict(job)
+        snap = copy.deepcopy(job)
         if snap.get("status") == "running":
             started_perf = self._start_times.get(job_id)
             if started_perf is not None:
@@ -297,9 +311,10 @@ class JobManager:
         total_steps: int = 0,
         partial: Any = None,
     ) -> None:
+        sanitized_partial = sanitize_for_json(partial) if partial is not None else None
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job:
+            if not job or job.get("status") in self._TERMINAL_STATUSES:
                 return
             job["progress"] = progress
             if message:
@@ -308,7 +323,7 @@ class JobManager:
             job["current_step"] = current_step
             job["total_steps"] = total_steps
             if partial is not None:
-                job["partial"] = sanitize_for_json(partial)
+                job["partial"] = sanitized_partial
 
     def _is_job_cancelled(self, job_id: str) -> bool:
         with self._lock:
@@ -317,6 +332,8 @@ class JobManager:
 
     def shutdown(self, wait: bool = False) -> None:
         """Shuts down the underlying ThreadPoolExecutor."""
+        with self._lock:
+            self._shutdown = True
         self._executor.shutdown(wait=wait)
 
     def __enter__(self) -> JobManager:

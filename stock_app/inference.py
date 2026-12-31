@@ -1620,11 +1620,7 @@ class InferenceEngine:
                             eval_1d.iloc[:-1] if len(eval_1d) > 1 else eval_1d
                         )
                     prior_close = float(df_1d_completed["Close"].dropna().iloc[-1])
-                    completed_as_of = (
-                        to_yyyy_mm_dd(df_1d_completed.index[-1])
-                        if as_of_date
-                        else None
-                    )
+                    completed_as_of = to_yyyy_mm_dd(df_1d_completed.index[-1])
                     p_ret, _, _, _, _ = self._execute_daily_forward(
                         scr,
                         sym,

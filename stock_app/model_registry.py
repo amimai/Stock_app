@@ -468,6 +468,7 @@ class ModelRegistry:
                     try:
                         spy_dates, spy_closes = self._get_spy_series()
                         use_spy = False
+                        has_real_dates = sample_dates_arr is not None
 
                         if sample_dates_arr is not None:
                             use_spy = bool(spy_dates and any(d in set(spy_dates) for d in date_list))
@@ -491,6 +492,7 @@ class ModelRegistry:
                                 if len(cand_dates) == num_dates:
                                     date_list = cand_dates
                                     use_spy = True
+                                    has_real_dates = True
                             if not date_list:
                                 date_list = [
                                     d.strftime("%Y-%m-%d")
@@ -590,7 +592,7 @@ class ModelRegistry:
                             "trading_days": len(date_list),
                             "queries_per_date": q_per_date,
                             "top_k": 5,
-                            "is_strictly_oos": True,
+                            "is_strictly_oos": bool(has_real_dates),
                             "metrics": synth_metrics,
                             "equity_curves": synth_curves,
                             "evaluated_at": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
@@ -1488,7 +1490,7 @@ class ModelRegistry:
                 pass
 
         has_checkpoint = ckpt_path.exists() and self._is_contained_path(
-            ckpt_path, allow_default=(clean_id in ("", "root_default"))
+            ckpt_path, allow_default=(clean_id in ("", "default", "root", "root_default"))
         )
         summary_data, npz_info, extrap_data = self.enrich_and_normalize_summary(
             clean_id, folder, ckpt_path, raw_summary

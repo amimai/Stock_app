@@ -1,3 +1,5 @@
+import { escapeHtml } from "./formatters.js";
+
 /**
  * Interactive Strategy & Mode Tooltips for Stock_app.
  * Renders floating, viewport-clamped strategy guidance cards (position: fixed, z-index: 2000).
@@ -361,6 +363,10 @@ export function showTooltipForButton(btn, { pinned = false } = {}) {
 }
 
 function positionTooltip(btn, card) {
+  if (!btn || btn.isConnected === false) {
+    hideTooltip();
+    return;
+  }
   const rect = btn.getBoundingClientRect();
   const cardWidth = Math.min(380, window.innerWidth - 24);
   card.style.width = cardWidth + "px";
@@ -457,19 +463,16 @@ export function initTooltips() {
     }
   });
 
-  window.addEventListener("scroll", () => {
+  const repositionOrHide = () => {
     if (activeTargetBtn && tooltipContainer && !tooltipContainer.classList.contains("hidden")) {
+      if (activeTargetBtn.isConnected === false) {
+        hideTooltip();
+        return;
+      }
       positionTooltip(activeTargetBtn, tooltipContainer);
     }
-  }, { passive: true });
-}
+  };
 
-function escapeHtml(str) {
-  if (str === null || str === undefined) return "";
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+  window.addEventListener("scroll", repositionOrHide, { capture: true, passive: true });
+  window.addEventListener("resize", repositionOrHide, { passive: true });
 }

@@ -33,12 +33,20 @@
 
   function setupHiDPICanvas(canvas, logicalHeight) {
     const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.parentElement.getBoundingClientRect();
-    const width = Math.max(320, rect.width - 24);
+    const parent = canvas.parentElement;
+    const rect = parent && typeof parent.getBoundingClientRect === "function"
+      ? parent.getBoundingClientRect()
+      : { width: canvas.clientWidth || 640 };
+    const isHiddenZeroWidth = rect.width === 0;
+    const width = isHiddenZeroWidth ? Math.max(320, canvas.clientWidth || 640) : Math.max(320, rect.width - 24);
     const height = logicalHeight || parseInt(canvas.getAttribute("height") || "380", 10);
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
-    canvas.style.width = width + "px";
+    if (!isHiddenZeroWidth) {
+      canvas.style.width = width + "px";
+    } else {
+      canvas.style.width = "100%";
+    }
     canvas.style.height = height + "px";
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -260,10 +268,12 @@
         const ptKey = resolveConePointKey(pt, pred);
         if (!keyToIndex.has(ptKey)) return;
         const p = pt.prices || {};
-        const lo = p.q05 || p.q10 || p.q50;
-        const hi = p.q95 || p.q90 || p.q50;
-        if (lo && lo < minP) minP = lo;
-        if (hi && hi > maxP) maxP = hi;
+        const loCandidates = [toFiniteNumber(p.q05), toFiniteNumber(p.q10), toFiniteNumber(p.q50)];
+        const hiCandidates = [toFiniteNumber(p.q95), toFiniteNumber(p.q90), toFiniteNumber(p.q50)];
+        const lo = loCandidates.find((v) => Number.isFinite(v));
+        const hi = hiCandidates.find((v) => Number.isFinite(v));
+        if (Number.isFinite(lo) && lo < minP) minP = lo;
+        if (Number.isFinite(hi) && hi > maxP) maxP = hi;
       });
     });
 
@@ -333,7 +343,7 @@
       const xFn = (pt) => xForSlot(keyToIndex.get(resolveConePointKey(pt, pred)));
 
       // 90% Tail Band [5%-95%]
-      const has90 = dCone.some((pt) => pt.prices && Number.isFinite(Number(pt.prices.q05)) && Number.isFinite(Number(pt.prices.q95)));
+      const has90 = dCone.some((pt) => pt.prices && Number.isFinite(toFiniteNumber(pt.prices.q05)) && Number.isFinite(toFiniteNumber(pt.prices.q95)));
       if (has90) {
         drawBandPolygon(
           ctx,
@@ -552,7 +562,8 @@
     }
 
     const useReturn = unitMode === "return";
-    const anchorClose = Number(pred.anchor_close || 1);
+    const parsedAnchor = toFiniteNumber(pred.anchor_close);
+    const anchorClose = Number.isFinite(parsedAnchor) && parsedAnchor > 0 ? parsedAnchor : NaN;
     const dailyCone = pred.cone.daily_cone;
     const ctxBars = pred.context_bars || [];
     const unit = pred.horizon_unit || pred.cone?.horizon_unit || "d";
@@ -1762,6 +1773,11 @@
   function hideChartHoverTooltip() {
     const tipEl = document.getElementById("stockAppChartHoverTooltip");
     if (tipEl) tipEl.style.display = "none";
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      document.querySelectorAll(".chart-hover-tooltip").forEach((el) => {
+        el.classList?.add?.("hidden");
+      });
+    }
   }
 
   function ensureHoverTooltipEl() {

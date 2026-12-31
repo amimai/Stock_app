@@ -271,13 +271,8 @@ export function buildModelTickerDiagnosticsHtml(res, modelsList = null) {
 
   const availHorizons = Array.isArray(res.available_horizons) ? res.available_horizons : [];
 
-  // Build CSV export URL
-  const csvParams = new URLSearchParams();
-  if (res.evaluation_id) csvParams.set("evaluation_id", String(res.evaluation_id));
-  if (res.horizon) csvParams.set("horizon", String(res.horizon));
-  if (res.min_obs) csvParams.set("min_obs", String(res.min_obs));
-  csvParams.set("format", "csv");
-  const csvUrl = `/api/models/${encodeURIComponent(res.run_id)}/ticker-diagnostics?${csvParams.toString()}`;
+  // Build CSV export URL (preserving active filters)
+  const csvUrl = buildTickerDiagCsvUrl(res);
 
   const horizonPillsHtml = availHorizons
     .map(
@@ -374,52 +369,7 @@ export function buildModelTickerDiagnosticsHtml(res, modelsList = null) {
       )
       .join("");
 
-  const tableRowsHtml = visibleRows.length
-    ? visibleRows
-        .map((r) => {
-          const safeTicker = escapeHtml(r.ticker);
-          const safeName = escapeHtml(r.name || r.ticker);
-          const picksStr =
-            Number(r.topk_picks || 0) > 0
-              ? `${r.topk_picks} (${r.topk_long_picks || 0}L/${r.topk_short_picks || 0}S)`
-              : `<span class="text-muted">0</span>`;
-          const pickWrStr =
-            Number(r.topk_picks || 0) > 0 && isFiniteNumeric(r.topk_win_rate)
-              ? `${(Number(r.topk_win_rate) * 100).toFixed(0)}%`
-              : "--";
-          return `
-            <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}">
-              <td class="col-nowrap">
-                <strong>${safeTicker}</strong>
-                <div class="text-muted" style="font-size:10.5px;max-width:140px;overflow:hidden;text-overflow:ellipsis;" title="${safeName}">${safeName}</div>
-              </td>
-              <td class="col-nowrap" style="font-size:11.5px;">
-                ${escapeHtml(r.sector || "Unknown")}
-                <div class="text-muted" style="font-size:10.5px;">${escapeHtml(r.region || "AMER")} · ${escapeHtml(String(r.vol_bucket || "mid").toUpperCase())} vol</div>
-              </td>
-              <td class="col-nowrap font-mono">${r.n_obs} <span class="text-muted" style="font-size:10.5px;">(${isFiniteNumeric(r.n_eff) ? Number(r.n_eff).toFixed(1) : "--"})</span></td>
-              <td class="col-nowrap">${fmtIcCell(r.ts_ic_spearman)}</td>
-              <td class="col-nowrap">
-                ${fmtIcCell(r.ic_shrunk)}
-                <div class="text-muted font-mono" style="font-size:10px;">t=${fmtSigned(r.ic_t_stat, 2)}</div>
-              </td>
-              <td class="col-nowrap font-mono">
-                ${fmtPctPlain(r.dir_hit_rate)}
-                <div class="text-muted" style="font-size:10px;">Bal ${fmtPctPlain(r.balanced_hit_rate)} · Lift ${fmtPctPlain(r.hit_rate_lift, 1, true)}</div>
-              </td>
-              <td class="col-nowrap font-mono">${fmtPctPlain(r.sign_bias, 1, true)}</td>
-              <td class="col-nowrap font-mono">${fmtPctPlain(r.mae, 2)}</td>
-              <td class="col-nowrap font-mono">${fmtPctPlain(r.cov_80)}</td>
-              <td class="col-nowrap font-mono">
-                ${picksStr}
-                <div class="text-muted" style="font-size:10px;">WR ${pickWrStr} · ${fmtSimplePctBadge(r.topk_pnl_contrib)}</div>
-              </td>
-              <td class="col-nowrap">${renderAccuracyTierBadge(r.accuracy_tier)}</td>
-            </tr>
-          `;
-        })
-        .join("")
-    : `<tr><td colspan="11" style="text-align:center;padding:16px;" class="text-muted">No tickers match the current filter criteria.</td></tr>`;
+  const tableRowsHtml = buildTickerDiagRowsHtml(visibleRows);
 
   // Model-vs-Model comparison options
   const allModels = Array.isArray(modelsList) ? modelsList : AppState.availableModels || [];
@@ -449,7 +399,7 @@ export function buildModelTickerDiagnosticsHtml(res, modelsList = null) {
         <select class="input-select input-sm" data-diag-control="min-obs-select" title="Minimum observations required to qualify a ticker">${minObsOpts}</select>
       </div>
       <div class="ticker-diag-toolbar-group">
-        <a class="btn btn-xs btn-secondary" href="${escapeHtml(csvUrl)}" download>⬇ Export CSV</a>
+        <a class="btn btn-xs btn-secondary" data-diag-el="csv-link" href="${escapeHtml(csvUrl)}" download>⬇ Export CSV</a>
       </div>
     </div>
 
@@ -545,7 +495,7 @@ export function buildModelTickerDiagnosticsHtml(res, modelsList = null) {
     <!-- Layer C: Filterable & Searchable Ticker Table -->
     <div class="ticker-diag-section">
       <div class="ticker-diag-section-hdr">
-        <h4 class="ticker-diag-section-title">Individual Ticker Diagnostics (${filteredRows.length} matching${filteredRows.length > visibleRows.length ? `, showing top ${visibleRows.length}` : ""})</h4>
+        <h4 class="ticker-diag-section-title" data-diag-el="table-title">Individual Ticker Diagnostics (${filteredRows.length} matching${filteredRows.length > visibleRows.length ? `, showing top ${visibleRows.length}` : ""})</h4>
         <div class="btn-group" style="flex-wrap:wrap;">${presetButtonsHtml}</div>
       </div>
       <div class="ticker-diag-toolbar-group" style="margin-bottom:10px;">
@@ -569,16 +519,16 @@ export function buildModelTickerDiagnosticsHtml(res, modelsList = null) {
             ? `<span class="badge badge-universe">Universe: ${escapeHtml(diagState.universeFilter)}</span>`
             : ""
         }
-        ${
+        <button type="button" class="btn btn-xs btn-secondary${
           diagState.sectorFilter !== "all" ||
           diagState.regionFilter !== "all" ||
           diagState.volFilter !== "all" ||
           diagState.universeFilter !== "all" ||
           diagState.tierFilter !== "all" ||
           diagState.search
-            ? `<button type="button" class="btn btn-xs btn-secondary" data-diag-action="clear-filters">Reset Filters</button>`
-            : ""
-        }
+            ? ""
+            : " hidden"
+        }" data-diag-action="clear-filters">Reset Filters</button>
       </div>
       <div class="table-wrap table-scroll-md">
         <table class="data-table">
@@ -597,7 +547,7 @@ export function buildModelTickerDiagnosticsHtml(res, modelsList = null) {
               <th>Tier</th>
             </tr>
           </thead>
-          <tbody>${tableRowsHtml}</tbody>
+          <tbody data-diag-el="table-tbody">${tableRowsHtml}</tbody>
         </table>
       </div>
     </div>
@@ -894,18 +844,109 @@ export async function handleTickerDiagnosticsEvent(e) {
   if (e.type === "input" && ctrlEl && ctrlEl.dataset.diagControl === "search-input") {
     diagState.search = ctrlEl.value || "";
     if (diagState.payload) {
-      const selStart = ctrlEl.selectionStart;
-      renderModelTickerDiagnosticsPane(pane, diagState.payload);
-      const newInp = pane.querySelector('[data-diag-control="search-input"]');
-      if (newInp) {
-        newInp.focus();
-        if (typeof selStart === "number") newInp.setSelectionRange(selStart, selStart);
-      }
+      updateTickerDiagnosticsTableOnly(pane, diagState.payload);
     }
     return true;
   }
 
   return false;
+}
+
+function buildTickerDiagCsvUrl(res) {
+  const csvParams = new URLSearchParams();
+  if (res.evaluation_id) csvParams.set("evaluation_id", String(res.evaluation_id));
+  if (res.horizon) csvParams.set("horizon", String(res.horizon));
+  if (res.min_obs) csvParams.set("min_obs", String(res.min_obs));
+  if (diagState.sectorFilter && diagState.sectorFilter !== "all") csvParams.set("sector", String(diagState.sectorFilter));
+  if (diagState.regionFilter && diagState.regionFilter !== "all") csvParams.set("region", String(diagState.regionFilter));
+  if (diagState.tierFilter && diagState.tierFilter !== "all") csvParams.set("tier", String(diagState.tierFilter));
+  const q = String(diagState.search || "").trim();
+  if (q) csvParams.set("search", q);
+  csvParams.set("format", "csv");
+  return `/api/models/${encodeURIComponent(res.run_id)}/ticker-diagnostics?${csvParams.toString()}`;
+}
+
+function buildTickerDiagRowsHtml(visibleRows) {
+  return visibleRows.length
+    ? visibleRows
+        .map((r) => {
+          const safeTicker = escapeHtml(r.ticker);
+          const safeName = escapeHtml(r.name || r.ticker);
+          const picksStr =
+            Number(r.topk_picks || 0) > 0
+              ? `${r.topk_picks} (${r.topk_long_picks || 0}L/${r.topk_short_picks || 0}S)`
+              : `<span class="text-muted">0</span>`;
+          const pickWrStr =
+            Number(r.topk_picks || 0) > 0 && isFiniteNumeric(r.topk_win_rate)
+              ? `${(Number(r.topk_win_rate) * 100).toFixed(0)}%`
+              : "--";
+          return `
+            <tr class="clickable-row" data-action="open-stock" data-ticker="${safeTicker}">
+              <td class="col-nowrap">
+                <strong>${safeTicker}</strong>
+                <div class="text-muted" style="font-size:10.5px;max-width:140px;overflow:hidden;text-overflow:ellipsis;" title="${safeName}">${safeName}</div>
+              </td>
+              <td class="col-nowrap" style="font-size:11.5px;">
+                ${escapeHtml(r.sector || "Unknown")}
+                <div class="text-muted" style="font-size:10.5px;">${escapeHtml(r.region || "AMER")} · ${escapeHtml(String(r.vol_bucket || "mid").toUpperCase())} vol</div>
+              </td>
+              <td class="col-nowrap font-mono">${r.n_obs} <span class="text-muted" style="font-size:10.5px;">(${isFiniteNumeric(r.n_eff) ? Number(r.n_eff).toFixed(1) : "--"})</span></td>
+              <td class="col-nowrap">${fmtIcCell(r.ts_ic_spearman)}</td>
+              <td class="col-nowrap">
+                ${fmtIcCell(r.ic_shrunk)}
+                <div class="text-muted font-mono" style="font-size:10px;">t=${fmtSigned(r.ic_t_stat, 2)}</div>
+              </td>
+              <td class="col-nowrap font-mono">
+                ${fmtPctPlain(r.dir_hit_rate)}
+                <div class="text-muted" style="font-size:10px;">Bal ${fmtPctPlain(r.balanced_hit_rate)} · Lift ${fmtPctPlain(r.hit_rate_lift, 1, true)}</div>
+              </td>
+              <td class="col-nowrap font-mono">${fmtPctPlain(r.sign_bias, 1, true)}</td>
+              <td class="col-nowrap font-mono">${fmtPctPlain(r.mae, 2)}</td>
+              <td class="col-nowrap font-mono">${fmtPctPlain(r.cov_80)}</td>
+              <td class="col-nowrap font-mono">
+                ${picksStr}
+                <div class="text-muted" style="font-size:10px;">WR ${pickWrStr} · ${fmtSimplePctBadge(r.topk_pnl_contrib)}</div>
+              </td>
+              <td class="col-nowrap">${renderAccuracyTierBadge(r.accuracy_tier)}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `<tr><td colspan="11" style="text-align:center;padding:16px;" class="text-muted">No tickers match the current filter criteria.</td></tr>`;
+}
+
+function updateTickerDiagnosticsTableOnly(pane, res) {
+  if (!pane || !res) return;
+  const tbody = pane.querySelector?.('[data-diag-el="table-tbody"]');
+  if (!tbody) {
+    renderModelTickerDiagnosticsPane(pane, res);
+    return;
+  }
+  const allRows = Array.isArray(res.rows) ? res.rows : [];
+  const filteredRows = getFilteredPresetRows(allRows, res.min_obs);
+  const visibleRows = filteredRows.slice(0, 120);
+  tbody.innerHTML = buildTickerDiagRowsHtml(visibleRows);
+  const titleEl = pane.querySelector?.('[data-diag-el="table-title"]');
+  if (titleEl) {
+    titleEl.textContent = `Individual Ticker Diagnostics (${filteredRows.length} matching${filteredRows.length > visibleRows.length ? `, showing top ${visibleRows.length}` : ""})`;
+  }
+  const csvLink = pane.querySelector?.('[data-diag-el="csv-link"]');
+  if (csvLink) {
+    csvLink.href = buildTickerDiagCsvUrl(res);
+  }
+  const resetBtn = pane.querySelector?.('[data-diag-action="clear-filters"]');
+  if (resetBtn) {
+    const hasActiveFilters = Boolean(
+      diagState.sectorFilter !== "all" ||
+      diagState.regionFilter !== "all" ||
+      diagState.volFilter !== "all" ||
+      diagState.universeFilter !== "all" ||
+      diagState.tierFilter !== "all" ||
+      diagState.search
+    );
+    resetBtn.classList.toggle("hidden", !hasActiveFilters);
+  }
+  renderTickerDiagnosticsScatter(filteredRows);
 }
 
 export function renderEnsembleTickerDiagnosticsHtml(res) {

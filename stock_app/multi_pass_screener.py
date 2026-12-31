@@ -53,9 +53,13 @@ except ImportError:
         StockMetadataRegistry = None  # type: ignore[misc,assignment]
 
 try:
-    from src.models.market_query import MarketQueryPatchTST
+    from src.models.market_query import DualResMarketQueryPatchTST, MarketQueryPatchTST
 except ImportError:
-    MarketQueryPatchTST = None  # type: ignore[misc,assignment]
+    try:
+        from src.models.market_query import MarketQueryPatchTST
+    except ImportError:
+        MarketQueryPatchTST = None  # type: ignore[misc,assignment]
+    DualResMarketQueryPatchTST = None  # type: ignore[misc,assignment]
 
 from stock_app.optimizer import (
     blend_aligned_quantiles,
@@ -63,6 +67,7 @@ from stock_app.optimizer import (
     interpolate_win_probability,
     realign_daily_batch_to_intraday,
     realign_daily_to_intraday_anchor,
+    resolve_common_quantile_grid,
 )
 
 logger = logging.getLogger(__name__)
@@ -231,6 +236,15 @@ class MultiPassScreener:
         return pass_cohorts
 
     @classmethod
+    def _milestone_median_keys(cls, m: int) -> Tuple[str, ...]:
+        keys: Tuple[str, ...] = (f"ret_{m}d_50", f"ret_{m}h_50")
+        if m == 1:
+            keys = keys + ("day1_ret_50",)
+        elif m == 2:
+            keys = keys + ("cum2d_ret_50",)
+        return keys
+
+    @classmethod
     def _extract_horizon_quantiles(
         cls, row: Dict[str, Any], target_h: int
     ) -> Tuple[float, float, float]:
@@ -379,6 +393,31 @@ class MultiPassScreener:
                     s, ("ret_0d_50", "ret_0h_50"), r50
                 )
                 return -val if is_bearish else val
+            elif ranking_mode in ("conviction", "consensus"):
+                conv_keys = (
+                    ("bear_conviction_score", "conviction_score")
+                    if is_bearish
+                    else ("conviction_score",)
+                )
+                conv_raw = None
+                for ck in conv_keys:
+                    v = s.get(ck)
+                    if (
+                        v is not None
+                        and not isinstance(v, (bool, np.bool_))
+                        and isinstance(v, (int, float, np.floating, np.integer))
+                        and math.isfinite(float(v))
+                    ):
+                        conv_raw = float(v)
+                        break
+                if conv_raw is not None:
+                    if is_bearish:
+                        return (1, conv_raw, -r50) if r50 < 0 else (0, -r50, conv_raw)
+                    return (1, conv_raw, r50) if r50 > 0 else (0, r50, conv_raw)
+                # Fallback before conviction_score is aggregated (per-pass cohort ranking);
+                # return a 3-tuple so mixed finite/missing conviction rows never raise TypeError.
+                val = r50 / sp80
+                return (-1, -val if is_bearish else val, -r50 if is_bearish else r50)
             return -r50 if is_bearish else r50
 
         return sorted(candidates, key=_get_key, reverse=True)
@@ -456,9 +495,9 @@ class MultiPassScreener:
         for attr, expected in (("interval", "1h"), ("resolution", "1h"), ("horizon_unit", "h")):
             if str(getattr(screener, attr, "") or "").strip().lower() == expected:
                 return True
-        if run_id and self.registry is not None and hasattr(self.registry, "get_run_detail"):
+        if run_id and self.registry is not None and hasattr(self.registry, "get_model_detail"):
             try:
-                detail = self.registry.get_run_detail(run_id)
+                detail = self.registry.get_model_detail(run_id)
                 if isinstance(detail, dict) and (
                     str(detail.get("resolution") or "").lower() == "1h"
                     or str(detail.get("horizon_unit") or "").lower() == "h"
@@ -478,20 +517,35 @@ class MultiPassScreener:
         """Resolves whether this screening run is an ensemble and resolves constituent models."""
         members: List[Dict[str, Any]] = []
         is_ensemble = False
-        resolved_run_id = model_run or active_run_id or "default"
+        clean_model = (model_run or "").strip()
+        if not clean_model or clean_model == "active":
+            resolved_run_id = (active_run_id or "").strip() or "default"
+        else:
+            resolved_run_id = clean_model
+        if resolved_run_id == "root":
+            resolved_run_id = "default"
 
         if ensemble_members:
             is_ensemble = True
             members = list(ensemble_members)
-            resolved_run_id = model_run or "ad_hoc_ensemble"
-        elif resolved_run_id and (
-            resolved_run_id.startswith("ens")
-            or (hasattr(db, "get_model_config") and db.get_model_config(resolved_run_id))
-        ):
-            is_ensemble = True
-            cfg = db.get_model_config(resolved_run_id) if hasattr(db, "get_model_config") else None
-            if cfg and "members" in cfg:
-                members = cfg["members"]
+            resolved_run_id = (
+                clean_model
+                if clean_model and clean_model not in ("active", "default", "root")
+                else "ad_hoc_ensemble"
+            )
+        elif resolved_run_id:
+            cfg = (
+                db.get_model_config(resolved_run_id)
+                if (db is not None and hasattr(db, "get_model_config"))
+                else None
+            )
+            cfg_is_ensemble = isinstance(cfg, dict) and (
+                cfg.get("kind") == "ensemble" or bool(cfg.get("members"))
+            )
+            if resolved_run_id.startswith("ens") or cfg_is_ensemble:
+                is_ensemble = True
+                if isinstance(cfg, dict) and cfg.get("members"):
+                    members = list(cfg["members"])
 
         return is_ensemble, members, resolved_run_id
 
@@ -767,11 +821,15 @@ class MultiPassScreener:
             )
             loaded_screeners.append((s_single, 1.0, p_single, r_single))
             used_path = str(p_single)
+            used_run_id = r_single or used_run_id
             primary_screener = s_single
 
         # Determine resolution & horizon unit
         has_dual = any(self._is_dual_screener(s) for s, _, _, _ in loaded_screeners)
         has_pure_hourly = any(
+            self._is_pure_hourly_screener(s, r_m) for s, _, _, r_m in loaded_screeners
+        )
+        all_pure_hourly = all(
             self._is_pure_hourly_screener(s, r_m) for s, _, _, r_m in loaded_screeners
         )
         if interval == "auto":
@@ -783,6 +841,21 @@ class MultiPassScreener:
         saved_resolution = "dual_1d_1h" if has_dual else active_interval
         requires_hourly = has_dual or has_pure_hourly or (active_interval == "1h")
 
+        has_rel_filter = (
+            (min_ticker_ic is not None and not (isinstance(min_ticker_ic, str) and min_ticker_ic.strip() == ""))
+            or (
+                min_ticker_hit_rate is not None
+                and not (isinstance(min_ticker_hit_rate, str) and min_ticker_hit_rate.strip() == "")
+            )
+        )
+        if has_rel_filter and (not has_dual) and (
+            horizon_unit == "h" or active_interval == "1h" or all_pure_hourly
+        ):
+            raise ValueError(
+                "Historical per-ticker IC / Hit-Rate pre-filtering is currently only available for "
+                "daily (1d) and dual-resolution (dual_1d_1h) models, not pure hourly (1h) screens."
+            )
+
         if is_ensemble:
             milestones = sorted(
                 {
@@ -791,9 +864,16 @@ class MultiPassScreener:
                     for m in (s_m.hp.get("milestones") or [1, 2])
                 }
             )
+            member_q_grids = [
+                [float(q) for q in (getattr(s_m, "quantiles", None) or [0.10, 0.50, 0.90])]
+                for s_m, _, _, _ in loaded_screeners
+            ]
+            quantiles = resolve_common_quantile_grid(member_q_grids) or [
+                float(q) for q in primary_screener.quantiles
+            ]
         else:
             milestones = [int(m) for m in (primary_screener.hp.get("milestones") or [1, 2])]
-        quantiles = [float(q) for q in primary_screener.quantiles]
+            quantiles = [float(q) for q in primary_screener.quantiles]
         has_20d = 20 in milestones
         has_3d = 3 in milestones
         has_5d = 5 in milestones
@@ -850,6 +930,7 @@ class MultiPassScreener:
 
         # Optional historical backtest IC / hit-rate reliability pre-filter on equities only
         # (macro anchors and global indexes are always retained for market context).
+        rel_horizon = f"{target_h}{horizon_unit}"
         equity_symbols, reliability_filter_meta = filter_tickers_by_reliability(
             db=db,
             tickers=equity_symbols,
@@ -857,6 +938,7 @@ class MultiPassScreener:
             min_ticker_ic=min_ticker_ic,
             min_ticker_hit_rate=min_ticker_hit_rate,
             keep_unrated=keep_unrated_reliability,
+            horizon=rel_horizon,
         )
 
         # Refresh data if requested
@@ -871,12 +953,19 @@ class MultiPassScreener:
         ticker_quant_stats: Dict[str, Dict[str, Any]] = {}
         valid_equities: List[str] = []
 
+        primary_lookback = int(getattr(primary_screener, "lookback", 60))
+        min_daily_bars = (
+            max(20, math.ceil(primary_lookback / 7))
+            if (all_pure_hourly or horizon_unit == "h")
+            else primary_lookback
+        )
+
         def _precompute_stats(sym: str) -> Optional[Tuple[str, Dict[str, Any], bool]]:
             try:
                 df = self.market_data.loader.load(sym, interval="1d", auto_fetch=False)
                 if (df is None or df.empty) and len(all_pool) <= 50:
                     df = self.market_data.loader.load(sym, interval="1d", auto_fetch=True)
-                if df is None or df.empty or len(df) < getattr(primary_screener, "lookback", 60):
+                if df is None or df.empty or len(df) < min_daily_bars:
                     return None
                 stats = compute_ticker_quant_stats(df, sym, fx_rates=fx_rates)
                 return sym, stats, True
@@ -1170,8 +1259,12 @@ class MultiPassScreener:
                         den_series = pd.Series(0.0, index=base_df.index, dtype=np.float64)
                         for m_idx_df, w_m in indexed_members:
                             if col in m_idx_df.columns:
-                                vals = pd.to_numeric(m_idx_df[col], errors="coerce").reindex(base_df.index)
-                                valid = vals.notna()
+                                vals = (
+                                    pd.to_numeric(m_idx_df[col], errors="coerce")
+                                    .reindex(base_df.index)
+                                    .astype(np.float64)
+                                )
+                                valid = np.isfinite(vals)
                                 if valid.any():
                                     num_series.loc[valid] += vals.loc[valid] * w_m
                                     den_series.loc[valid] += w_m
@@ -1194,6 +1287,27 @@ class MultiPassScreener:
                             if m_match
                         }
                     )
+                    # Enforce monotonic non-crossing quantiles per (milestone, unit) post-blend
+                    for m_val, u_tag in blended_mu:
+                        q_cols_for_mu = sorted(
+                            (
+                                (int(qm.group(1)), c)
+                                for c in all_ret_cols
+                                for qm in [re.match(rf"^ret_{m_val}{u_tag}_(\d+)$", c)]
+                                if qm and c in base_df.columns
+                            ),
+                            key=lambda item: item[0],
+                        )
+                        if len(q_cols_for_mu) >= 2:
+                            col_names = [c for _, c in q_cols_for_mu]
+                            mat = base_df[col_names].to_numpy(dtype=np.float64, copy=True)
+                            for row_i in range(mat.shape[0]):
+                                row_vals = mat[row_i]
+                                fin_idx = np.where(np.isfinite(row_vals))[0]
+                                if len(fin_idx) >= 2:
+                                    row_vals[fin_idx] = np.sort(row_vals[fin_idx])
+                            base_df[col_names] = mat
+
                     for m_val, u_tag in blended_mu:
                         c10, c50, c90 = f"ret_{m_val}{u_tag}_10", f"ret_{m_val}{u_tag}_50", f"ret_{m_val}{u_tag}_90"
                         if c10 in base_df.columns and c90 in base_df.columns:
@@ -1204,7 +1318,8 @@ class MultiPassScreener:
                                 r_vals = pd.to_numeric(base_df[c_ret], errors="coerce")
                                 ok = valid_px & np.isfinite(r_vals)
                                 px_col = pd.Series(np.nan, index=base_df.index, dtype=np.float64)
-                                px_col.loc[ok] = np.round(last_px_s.loc[ok] * np.exp(r_vals.loc[ok]), 4)
+                                clamped_r = np.clip(r_vals.loc[ok], -20.0, 20.0)
+                                px_col.loc[ok] = np.round(last_px_s.loc[ok] * np.exp(clamped_r), 4)
                                 base_df[f"price_{m_val}{u_tag}_{q_tag}"] = px_col
 
                     # Compute index-aligned, NaN-safe ensemble sign agreement & median std
@@ -1238,7 +1353,8 @@ class MultiPassScreener:
                             if has_valid.any():
                                 pos_frac = pos_count[has_valid] / valid_count[has_valid]
                                 agreement[has_valid] = np.maximum(pos_frac, 1.0 - pos_frac)
-                                med_std[has_valid] = np.nanstd(vals[has_valid], axis=1)
+                                finite_vals = np.where(valid, vals, np.nan)
+                                med_std[has_valid] = np.nanstd(finite_vals[has_valid], axis=1)
 
                             base_df["ensemble_sign_agreement"] = pd.Series(
                                 agreement, index=base_df.index, dtype=np.float64
@@ -1290,14 +1406,21 @@ class MultiPassScreener:
                 if str(r["ticker"]).upper().strip() in cohort_set and not r.get("is_index", False)
             ]
 
-            # Rank cohort for top_hits recording
+            # Rank cohort for bullish and bearish top_hits recording
             ranked_cohort = self.rank_candidates(cohort_recs, ranking_mode=ranking_mode, ascending=False)
             pass_top_symbols = {str(r["ticker"]).upper().strip() for r in ranked_cohort[:top_n]}
+            ranked_bear_cohort = self.rank_candidates(
+                cohort_recs, ranking_mode=ranking_mode, ascending=True, direction="bear"
+            )
+            pass_bear_top_symbols = {
+                str(r["ticker"]).upper().strip() for r in ranked_bear_cohort[:top_n]
+            }
 
             # Store records
             for r in records:
                 sym = str(r["ticker"]).upper().strip()
                 r["is_top_hit"] = (sym in pass_top_symbols)
+                r["is_bear_top_hit"] = (sym in pass_bear_top_symbols)
                 if sym in equity_symbols:
                     stock_pass_results.setdefault(sym, []).append(r)
                 elif sym in index_symbols:
@@ -1315,6 +1438,8 @@ class MultiPassScreener:
             appearances = len(p_rows)
             top_hits = sum(1 for r in p_rows if r.get("is_top_hit", False))
             hit_rate = top_hits / max(1, appearances)
+            bear_top_hits = sum(1 for r in p_rows if r.get("is_bear_top_hit", False))
+            bear_hit_rate = bear_top_hits / max(1, appearances)
 
             # Average numeric fields across passes
             base_row = self._aggregate_pass_rows(p_rows)
@@ -1338,6 +1463,8 @@ class MultiPassScreener:
             base_row["appearances"] = appearances
             base_row["top_hits"] = top_hits
             base_row["hit_rate"] = hit_rate
+            base_row["bear_top_hits"] = bear_top_hits
+            base_row["bear_hit_rate"] = bear_hit_rate
 
             # Primary directional metrics at target horizon
             ret_10, ret_50, ret_90 = self._extract_horizon_quantiles(base_row, target_h)
@@ -1352,9 +1479,9 @@ class MultiPassScreener:
 
             last_px = float(base_row.get("last_close") or 0.0)
             if last_px > 0:
-                base_row.setdefault("price_10", round(last_px * math.exp(ret_10), 4))
-                base_row.setdefault("price_50", round(last_px * math.exp(ret_50), 4))
-                base_row.setdefault("price_90", round(last_px * math.exp(ret_90), 4))
+                base_row.setdefault("price_10", round(last_px * math.exp(max(-20.0, min(20.0, ret_10))), 4))
+                base_row.setdefault("price_50", round(last_px * math.exp(max(-20.0, min(20.0, ret_50))), 4))
+                base_row.setdefault("price_90", round(last_px * math.exp(max(-20.0, min(20.0, ret_90))), 4))
             base_row.setdefault("volatility_spread", spread_80)
             sigma_move = self._compute_sigma_move(
                 ret_50=ret_50,
@@ -1367,7 +1494,7 @@ class MultiPassScreener:
             pos_milestones = sorted([m for m in milestones if m > 0])
             if len(pos_milestones) >= 2:
                 m_rets = [
-                    self._first_finite_float(base_row, (f"ret_{m}d_50", f"ret_{m}h_50"), 0.0)
+                    self._first_finite_float(base_row, self._milestone_median_keys(m), 0.0)
                     for m in pos_milestones
                 ]
                 is_bull_traj = all(r > 0 for r in m_rets) and all(m_rets[i] <= m_rets[i+1] for i in range(len(m_rets)-1))
@@ -1394,7 +1521,9 @@ class MultiPassScreener:
             consensus_sign = 1 if ret_50 >= 0 else -1
             pass_sign_consistency = float(np.mean([1.0 if (r >= 0 if consensus_sign > 0 else r < 0) else 0.0 for r in pass_rets]))
 
-            # Conviction score composite (0..100)
+            # Conviction score composite (0..100) — keep bullish conviction_score for parity
+            # and compute directional bear_conviction_score using bear_hit_rate so bearish picks
+            # are not penalized by 35 pts in bearish conviction ranking.
             ens_agree = self._first_finite_float(base_row, ("ensemble_sign_agreement",), 1.0)
             conviction_score = float(
                 compute_conviction_score(
@@ -1402,6 +1531,15 @@ class MultiPassScreener:
                     cone_sharpe=cone_sharpe,
                     sign_consistency=pass_sign_consistency,
                     hit_rate=hit_rate,
+                    ensemble_sign_agreement=ens_agree,
+                )
+            )
+            bear_conviction_score = float(
+                compute_conviction_score(
+                    p_win=p_win,
+                    cone_sharpe=cone_sharpe,
+                    sign_consistency=pass_sign_consistency,
+                    hit_rate=bear_hit_rate,
                     ensemble_sign_agreement=ens_agree,
                 )
             )
@@ -1422,6 +1560,7 @@ class MultiPassScreener:
                 "pass_ret_std": pass_ret_std,
                 "pass_sign_consistency": pass_sign_consistency,
                 "conviction_score": round(conviction_score, 1),
+                "bear_conviction_score": round(bear_conviction_score, 1),
             })
             aggregated_stocks.append(base_row)
 
@@ -1472,15 +1611,15 @@ class MultiPassScreener:
                 cone_sharpe = feats["cone_sharpe"]
                 last_px = float(b.get("last_close") or 0.0)
                 if last_px > 0:
-                    b.setdefault("price_10", round(last_px * math.exp(ret_10), 4))
-                    b.setdefault("price_50", round(last_px * math.exp(ret_50), 4))
-                    b.setdefault("price_90", round(last_px * math.exp(ret_90), 4))
+                    b.setdefault("price_10", round(last_px * math.exp(max(-20.0, min(20.0, ret_10))), 4))
+                    b.setdefault("price_50", round(last_px * math.exp(max(-20.0, min(20.0, ret_50))), 4))
+                    b.setdefault("price_90", round(last_px * math.exp(max(-20.0, min(20.0, ret_90))), 4))
                 b.setdefault("volatility_spread", spread_80)
 
                 pos_milestones = sorted([m for m in milestones if m > 0])
                 if len(pos_milestones) >= 2:
                     m_rets = [
-                        self._first_finite_float(b, (f"ret_{m}d_50", f"ret_{m}h_50"), 0.0)
+                        self._first_finite_float(b, self._milestone_median_keys(m), 0.0)
                         for m in pos_milestones
                     ]
                     if all(r > 0 for r in m_rets) and all(
@@ -1558,7 +1697,8 @@ class MultiPassScreener:
                     if isinstance(v, (np.bool_, bool)):
                         c_r[k] = bool(v)
                     elif isinstance(v, (np.floating, float)):
-                        c_r[k] = round(float(v), 6) if not np.isnan(v) else 0.0
+                        fv = float(v)
+                        c_r[k] = round(fv, 6) if math.isfinite(fv) else 0.0
                     elif isinstance(v, (np.integer, int)):
                         c_r[k] = int(v)
                     else:
@@ -1591,11 +1731,25 @@ class MultiPassScreener:
         clean_macro = clean_records(agg_macros)
 
         # Step 5: Build Hit Predictions
+        is_dual_primary = (
+            self._is_dual_screener(primary_screener)
+            or (
+                DualResMarketQueryPatchTST is not None
+                and isinstance(getattr(primary_screener, "model", None), DualResMarketQueryPatchTST)
+            )
+        )
         is_mq = (
             MarketQueryPatchTST is not None
             and isinstance(getattr(primary_screener, "model", None), MarketQueryPatchTST)
         )
-        model_type = "market_query" if is_mq else "patchtst"
+        if is_ensemble:
+            model_type = "ensemble"
+        elif is_dual_primary:
+            model_type = "dual_market_query"
+        elif is_mq:
+            model_type = "market_query"
+        else:
+            model_type = "patchtst"
         lookback = int(getattr(primary_screener, "lookback", 60))
 
         hit_map: Dict[str, Dict[str, Any]] = {}

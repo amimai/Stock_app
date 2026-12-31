@@ -83,20 +83,101 @@ export function updateJobBannerUI(job, onCancel, uiOpts = {}) {
     ? (hasPosDur ? durNum : (hasPosElap ? elapNum : null))
     : (hasPosElap ? elapNum : (hasPosDur ? durNum : null));
   const elapsed = durVal !== null ? `${durVal.toFixed(1)}s` : "--";
-  const jobId = escapeHtml(job.job_id || job.id || "");
+  const jobIdRaw = job.job_id || job.id || "";
+  const jobId = escapeHtml(jobIdRaw);
   const jobType = job.job_type || job.type || job.title || "TASK";
+  const jobTitleText = String(jobType).replace(/_/g, " ").toUpperCase();
+  const stepText = String(job.message || job.step || job.status || "Processing background task...");
   const isActiveStatus = job.status === "running" || job.status === "pending" || job.status === "queued";
   const cancelling = Boolean(uiOpts?.cancelling);
   const statusCls = job.status === "failed" ? "banner-failed" : job.status === "completed" ? "banner-completed" : "banner-running";
 
   banner.className = `job-banner ${statusCls}`;
+  banner._onCancelJob = typeof onCancel === "function" ? onCancel : null;
+  banner._activeJobId = jobIdRaw;
+
+  const canPatchInPlace = typeof banner.querySelector === "function";
+  if (canPatchInPlace) {
+    if (!banner._clickBound && typeof banner.addEventListener === "function") {
+      banner._clickBound = true;
+      banner.addEventListener("click", (e) => {
+        const target = e.target?.closest ? e.target.closest("#btnCancelActiveJob, #btnDismissJobBanner") : e.target;
+        if (!target) return;
+        if (target.id === "btnCancelActiveJob") {
+          if (typeof banner._onCancelJob === "function") {
+            banner._onCancelJob(banner._activeJobId);
+          }
+        } else if (target.id === "btnDismissJobBanner") {
+          hideJobBanner();
+        }
+      });
+    }
+
+    if (!banner.querySelector(".job-banner-inner")) {
+      banner.innerHTML = `
+        <div class="job-banner-inner">
+          <div class="job-banner-left">
+            <span class="job-spinner"></span>
+            <div class="job-banner-text">
+              <div class="job-banner-title">
+                <strong data-job-el="title"></strong>
+                <span class="job-id-tag" data-job-el="id"></span>
+                <span class="job-elapsed font-mono" data-job-el="elapsed"></span>
+              </div>
+              <div class="job-banner-step" data-job-el="step" role="status" aria-live="polite"></div>
+            </div>
+          </div>
+          <div class="job-banner-center">
+            <div class="job-progress-track">
+              <div class="job-progress-fill" data-job-el="fill"></div>
+            </div>
+            <div class="job-progress-label font-mono" data-job-el="pct"></div>
+          </div>
+          <div class="job-banner-right">
+            <button type="button" data-job-el="action-btn"></button>
+          </div>
+        </div>
+      `;
+    }
+
+    const spinner = banner.querySelector(".job-spinner");
+    if (spinner) spinner.className = `job-spinner ${isActiveStatus ? "spinning" : ""}`.trim();
+    const titleEl = banner.querySelector('[data-job-el="title"]');
+    if (titleEl) titleEl.textContent = jobTitleText;
+    const idEl = banner.querySelector('[data-job-el="id"]');
+    if (idEl) idEl.textContent = `#${jobIdRaw}`;
+    const elapsedEl = banner.querySelector('[data-job-el="elapsed"]');
+    if (elapsedEl) elapsedEl.textContent = `(${elapsed})`;
+    const stepEl = banner.querySelector('[data-job-el="step"]');
+    if (stepEl && stepEl.textContent !== stepText) stepEl.textContent = stepText;
+    const fillEl = banner.querySelector('[data-job-el="fill"]');
+    if (fillEl && fillEl.style) fillEl.style.width = `${progressPct}%`;
+    const pctEl = banner.querySelector('[data-job-el="pct"]');
+    if (pctEl) pctEl.textContent = `${progressPct}%`;
+    const actionBtn = banner.querySelector('[data-job-el="action-btn"]');
+    if (actionBtn) {
+      if (isActiveStatus) {
+        actionBtn.id = "btnCancelActiveJob";
+        actionBtn.className = "btn btn-xs btn-cancel-job";
+        actionBtn.disabled = cancelling;
+        actionBtn.textContent = cancelling ? "Cancelling..." : "Cancel";
+      } else {
+        actionBtn.id = "btnDismissJobBanner";
+        actionBtn.className = "btn btn-xs btn-secondary";
+        actionBtn.disabled = false;
+        actionBtn.textContent = "Dismiss";
+      }
+    }
+    return;
+  }
+
   banner.innerHTML = `
     <div class="job-banner-inner">
       <div class="job-banner-left">
         <span class="job-spinner ${isActiveStatus ? 'spinning' : ''}"></span>
         <div class="job-banner-text">
           <div class="job-banner-title">
-            <strong>${escapeHtml(String(jobType).replace(/_/g, " ").toUpperCase())}</strong>
+            <strong>${escapeHtml(jobTitleText)}</strong>
             <span class="job-id-tag">#${jobId}</span>
             <span class="job-elapsed font-mono">(${elapsed})</span>
           </div>

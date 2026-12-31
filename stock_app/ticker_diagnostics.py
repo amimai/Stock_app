@@ -12,6 +12,7 @@ attribution comparisons.
 from __future__ import annotations
 
 import csv
+import inspect
 import io
 import math
 import re
@@ -1285,6 +1286,17 @@ def ticker_rows_to_csv(rows: Iterable[Dict[str, Any]]) -> str:
     return buf.getvalue()
 
 
+def _finite_metric_or_none(val: Any) -> Optional[float]:
+    """Converts a numeric metric to a finite float, rejecting None, booleans, and NaN/Inf."""
+    if val is None or isinstance(val, (bool, np.bool_)):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
 def filter_tickers_by_reliability(
     db: Any,
     tickers: Sequence[str],
@@ -1297,18 +1309,36 @@ def filter_tickers_by_reliability(
     """Filters candidate equity tickers using persisted per-ticker backtest IC and/or hit rate.
 
     Returns (kept_tickers, filter_metadata). Raises ValueError when thresholds are active and
-    either no persisted diagnostics exist (with keep_unrated=False) or every candidate is excluded.
+    either no persisted diagnostics exist for the requested model (with keep_unrated=False)
+    or every candidate is excluded.
     """
     ticker_list = [str(t) for t in tickers]
+    clean_config_id = (
+        str(config_id).strip() if config_id is not None and str(config_id).strip() else None
+    )
+    req_horizon = (
+        str(horizon).strip() if horizon is not None and str(horizon).strip() else None
+    )
+
     ic_thresh: Optional[float] = None
-    if min_ticker_ic is not None and str(min_ticker_ic).strip() != "":
+    if min_ticker_ic is not None and not (isinstance(min_ticker_ic, str) and min_ticker_ic.strip() == ""):
+        if isinstance(min_ticker_ic, (bool, np.bool_)):
+            raise ValueError(
+                f"min_ticker_ic must be a finite number between -1.0 and 1.0, got bool {min_ticker_ic!r}."
+            )
         ic_val = float(min_ticker_ic)
         if not math.isfinite(ic_val) or ic_val < -1.0 or ic_val > 1.0:
             raise ValueError(f"min_ticker_ic must be between -1.0 and 1.0, got {min_ticker_ic!r}.")
         ic_thresh = ic_val
 
     hr_thresh: Optional[float] = None
-    if min_ticker_hit_rate is not None and str(min_ticker_hit_rate).strip() != "":
+    if min_ticker_hit_rate is not None and not (
+        isinstance(min_ticker_hit_rate, str) and min_ticker_hit_rate.strip() == ""
+    ):
+        if isinstance(min_ticker_hit_rate, (bool, np.bool_)):
+            raise ValueError(
+                f"min_ticker_hit_rate must be a finite number between 0.0 and 1.0, got bool {min_ticker_hit_rate!r}."
+            )
         hr_val = float(min_ticker_hit_rate)
         if not math.isfinite(hr_val) or hr_val < 0.0 or hr_val > 1.0:
             raise ValueError(
@@ -1322,22 +1352,76 @@ def filter_tickers_by_reliability(
             "min_ticker_ic": None,
             "min_ticker_hit_rate": None,
             "keep_unrated": bool(keep_unrated),
+            "matched_config_id": None,
+            "horizon": req_horizon,
             "before_count": len(ticker_list),
             "after_count": len(ticker_list),
             "excluded_count": 0,
         }
 
+    def _filter_active_model_matches(raw_map: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        if not clean_config_id or not raw_map:
+            return raw_map
+        matched: Dict[str, Dict[str, Any]] = {}
+        for k, rec in raw_map.items():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("is_active_model_match") is False:
+                continue
+            rec_cfg = rec.get("config_id")
+            if rec_cfg is not None and str(rec_cfg).strip() and str(rec_cfg).strip() != clean_config_id:
+                continue
+            matched[k] = rec
+        return matched
+
     rel_map: Dict[str, Dict[str, Any]] = {}
     if db is not None and hasattr(db, "get_tickers_reliability_batch") and ticker_list:
-        rel_map = db.get_tickers_reliability_batch(
-            ticker_list, config_id=config_id, horizon=horizon
-        ) or {}
+        batch_fn = db.get_tickers_reliability_batch
+        accepts_fallback_kw = False
+        try:
+            sig = inspect.signature(batch_fn)
+            params = sig.parameters
+            accepts_fallback_kw = (
+                "allow_model_fallback" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_fallback_kw = False
 
-    if not rel_map and not keep_unrated:
+        batch_kwargs: Dict[str, Any] = {
+            "config_id": clean_config_id,
+            "horizon": req_horizon,
+        }
+        if accepts_fallback_kw:
+            batch_kwargs["allow_model_fallback"] = clean_config_id is None
+
+        raw_rel_map = batch_fn(ticker_list, **batch_kwargs) or {}
+        rel_map = _filter_active_model_matches(raw_rel_map)
+
+        # Compatibility fallback when db.get_tickers_reliability_batch predates allow_model_fallback:
+        # if (config_id, req_horizon) fell back to another model and was stripped above, retry same
+        # config_id with horizon=None to use that model's preferred persisted horizon (never another model).
+        if not rel_map and not accepts_fallback_kw and clean_config_id and req_horizon is not None:
+            raw_retry = batch_fn(ticker_list, config_id=clean_config_id, horizon=None) or {}
+            rel_map = _filter_active_model_matches(raw_retry)
+
+    if ticker_list and not rel_map and not keep_unrated:
         raise ValueError(
-            f"No persisted backtest ticker diagnostics found for '{config_id or 'active model'}'. "
+            f"No persisted backtest ticker diagnostics found for '{clean_config_id or 'active model'}'. "
             "Run a rolling backtest first or enable 'Keep stocks without backtest history'."
         )
+
+    matched_config_id: Optional[str] = None
+    matched_horizon: Optional[str] = req_horizon
+    if rel_map:
+        sample_rec = next(iter(rel_map.values()))
+        if isinstance(sample_rec, dict):
+            if sample_rec.get("config_id"):
+                matched_config_id = str(sample_rec["config_id"])
+            elif clean_config_id:
+                matched_config_id = clean_config_id
+            if sample_rec.get("horizon"):
+                matched_horizon = str(sample_rec["horizon"])
 
     kept: List[str] = []
     for sym in ticker_list:
@@ -1347,12 +1431,18 @@ def filter_tickers_by_reliability(
                 kept.append(sym)
             continue
         if ic_thresh is not None:
-            ic_raw = rel.get("ts_ic_spearman")
-            if ic_raw is None or not math.isfinite(float(ic_raw)) or float(ic_raw) < ic_thresh:
+            ic_raw = _finite_metric_or_none(rel.get("ts_ic_spearman"))
+            if ic_raw is None:
+                if not keep_unrated:
+                    continue
+            elif ic_raw + 1e-9 < ic_thresh:
                 continue
         if hr_thresh is not None:
-            hr_raw = rel.get("dir_hit_rate")
-            if hr_raw is None or not math.isfinite(float(hr_raw)) or float(hr_raw) < hr_thresh:
+            hr_raw = _finite_metric_or_none(rel.get("dir_hit_rate"))
+            if hr_raw is None:
+                if not keep_unrated:
+                    continue
+            elif hr_raw + 1e-9 < hr_thresh:
                 continue
         kept.append(sym)
 
@@ -1372,6 +1462,8 @@ def filter_tickers_by_reliability(
         "min_ticker_ic": ic_thresh,
         "min_ticker_hit_rate": hr_thresh,
         "keep_unrated": bool(keep_unrated),
+        "matched_config_id": matched_config_id,
+        "horizon": matched_horizon,
         "before_count": len(ticker_list),
         "after_count": len(kept),
         "excluded_count": len(ticker_list) - len(kept),
